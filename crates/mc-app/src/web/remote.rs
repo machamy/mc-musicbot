@@ -2451,6 +2451,57 @@ const MAX_TRACK_SECONDS_CEILING: i32 = 86_400;
 /// 활동 로그 보관일 상한(10년).
 const AUDIT_RETENTION_DAYS_CEILING: i32 = 3650;
 
+/// 대기열이 받아 줄 수 없는 이유. 길이 제한은 대기열과 무관해 따로 본다([`track_too_long`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum QueueReject {
+    Duplicate,
+    UserFull(i32),
+    GuildFull(i32),
+}
+
+impl QueueReject {
+    pub(super) fn audit_reason(self) -> &'static str {
+        match self {
+            Self::Duplicate => "duplicate",
+            Self::UserFull(_) | Self::GuildFull(_) => "queue_limit",
+        }
+    }
+}
+
+/// 중복·한도 판정 — 웹 리모컨과 음성 비서가 같이 쓴다. `PlayerManager::enqueue_checked`
+/// 안에서 불러야 판정과 삽입 사이에 다른 요청이 끼어들지 못한다.
+///
+/// **`0` 은 무제한이다** (§23.1). 예전의 `.max(1)` 클램프는 `0` 을 조용히 `1` 로 바꿔서
+/// 화면에는 "무제한"이라고 뜨는데 서버는 한 곡만 받는 최악의 조합을 만들었다.
+pub(super) fn queue_admission(
+    track: &TrackRef,
+    player: &crate::models::GuildPlayerState,
+    user_id: u64,
+    settings: &RemoteGuildSettings,
+) -> Result<(), QueueReject> {
+    let cache_key = track.cache_key();
+    if player
+        .current_item
+        .iter()
+        .chain(player.upcoming.iter())
+        .any(|item| item.track.cache_key() == cache_key)
+    {
+        return Err(QueueReject::Duplicate);
+    }
+    let user_count = player
+        .upcoming
+        .iter()
+        .filter(|item| item.requested_by_user_id == Some(user_id))
+        .count();
+    if limit_blocks(settings.max_queue_per_user, user_count + 1) {
+        return Err(QueueReject::UserFull(settings.max_queue_per_user));
+    }
+    if limit_blocks(settings.max_queue_per_guild, player.upcoming.len() + 1) {
+        return Err(QueueReject::GuildFull(settings.max_queue_per_guild));
+    }
+    Ok(())
+}
+
 /// 길이 상한. `0` 이면 아무 곡이나 담을 수 있다 (§23.1).
 pub(super) fn track_too_long(max_seconds: i32, track: &TrackRef) -> bool {
     as_limit(max_seconds).is_some_and(|max| {
@@ -5135,7 +5186,6 @@ async fn api_enqueue(
             ),
         );
     }
-    let player = state.app.player.get_state(guild_id).await;
     // `maxTrackSeconds == 0` 은 무제한이다 (§23.1).
     if track_too_long(ctx.settings.max_track_seconds, &request.track) {
         audit_failure(
@@ -5154,59 +5204,6 @@ async fn api_enqueue(
             ),
         );
     }
-    let cache_key = request.track.cache_key();
-    if player
-        .current_item
-        .iter()
-        .chain(player.upcoming.iter())
-        .any(|item| item.track.cache_key() == cache_key)
-    {
-        audit_failure(
-            &state,
-            guild_id,
-            session,
-            "queue.add",
-            Some(request.track.display_title()),
-            "duplicate",
-        );
-        return json_error(
-            StatusCode::CONFLICT,
-            "이미 지금 재생 중이거나 대기열에 있는 곡이에요.",
-        );
-    }
-    let user_count = player
-        .upcoming
-        .iter()
-        .filter(|item| item.requested_by_user_id == Some(session.user_id))
-        .count();
-    // **`0` 은 무제한이다** (§23.1). 예전의 `.max(1)` 클램프는 `0` 을 조용히 `1` 로 바꿔서
-    // 화면에는 "무제한"이라고 뜨는데 서버는 한 곡만 받는 최악의 조합을 만들었다.
-    let guild_full = limit_blocks(ctx.settings.max_queue_per_guild, player.upcoming.len() + 1);
-    let user_full = limit_blocks(ctx.settings.max_queue_per_user, user_count + 1);
-    if guild_full || user_full {
-        audit_failure(
-            &state,
-            guild_id,
-            session,
-            "queue.add",
-            Some(request.track.display_title()),
-            "queue_limit",
-        );
-        return json_error(
-            StatusCode::CONFLICT,
-            if user_full {
-                format!(
-                    "한 사람이 담을 수 있는 {}곡을 다 채웠어요.",
-                    ctx.settings.max_queue_per_user
-                )
-            } else {
-                format!(
-                    "서버 대기열 {}곡이 꽉 찼어요.",
-                    ctx.settings.max_queue_per_guild
-                )
-            },
-        );
-    }
     let item = QueueItem::new_user(
         request.track.clone(),
         session.display_name.clone(),
@@ -5214,7 +5211,41 @@ async fn api_enqueue(
     );
     let item_id = item.id.clone();
     let title = item.track.display_title().to_string();
-    let queued = state.app.player.enqueue(guild_id, item, false).await;
+    // 중복·한도 판정과 삽입은 **같은 잠금 안에서** 한다 — 연타·동시 요청이 같이 통과하지 않게.
+    let queued = match state
+        .app
+        .player
+        .enqueue_checked(guild_id, item, |player| {
+            queue_admission(&request.track, player, session.user_id, &ctx.settings)
+        })
+        .await
+    {
+        Ok(queued) => queued,
+        Err(reject) => {
+            audit_failure(
+                &state,
+                guild_id,
+                session,
+                "queue.add",
+                Some(request.track.display_title()),
+                reject.audit_reason(),
+            );
+            return json_error(
+                StatusCode::CONFLICT,
+                match reject {
+                    QueueReject::Duplicate => {
+                        "이미 지금 재생 중이거나 대기열에 있는 곡이에요.".to_string()
+                    }
+                    QueueReject::UserFull(limit) => {
+                        format!("한 사람이 담을 수 있는 {limit}곡을 다 채웠어요.")
+                    }
+                    QueueReject::GuildFull(limit) => {
+                        format!("서버 대기열 {limit}곡이 꽉 찼어요.")
+                    }
+                },
+            );
+        }
+    };
     if !session.is_developer {
         state.app.coordinator.sync_guild(&state.app, guild_id).await;
     }

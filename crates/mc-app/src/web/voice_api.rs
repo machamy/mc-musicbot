@@ -21,9 +21,13 @@
 //! 웹 `api_enqueue` 와 같은 차단·길이·중복·대기열 한도를 본 뒤 `QueueItem::new_user`
 //! (실제 요청자 ID)로 넣고 `sync_guild` 한다. 봇이 음성에 없으면 요청자 채널로 들어가고,
 //! **다른 채널에 있으면 옮기지 않고 거부한다.** 바로 재생은 없다.
+//!
+//! **합류는 곡을 담기 전에 실제로 확인한다**(시간 제한 15초). 못 들어가면 `join_failed` 로
+//! 답하고 곡은 담지 않는다. 그래서 200 은 "봇이 요청자 채널에 있고 곡이 대기열에 들어갔다"
+//! 는 뜻이다 — 곡 받기·재생은 응답 뒤에 돌므로, 받기 실패로 넘어가는 것까지는 알려 주지 않는다.
 
 use super::WebState;
-use crate::models::{GuildPlayerState, QueueItem, TrackRef};
+use crate::models::{QueueItem, TrackRef};
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, State};
@@ -219,6 +223,10 @@ pub enum VoiceError {
     TooLong { max_seconds: i32 },
     Duplicate,
     QueueFull(String),
+    /// 재생목록·앨범 링크. 펼치기 전에 거절한다.
+    Unsupported,
+    /// 요청자 채널에 들어가지 못했다(시간 초과 포함). 이때는 곡을 담지 않는다.
+    JoinFailed(String),
 }
 
 impl VoiceError {
@@ -240,6 +248,8 @@ impl VoiceError {
             Self::TooLong { .. } => "too_long",
             Self::Duplicate => "duplicate",
             Self::QueueFull(_) => "queue_full",
+            Self::Unsupported => "unsupported",
+            Self::JoinFailed(_) => "join_failed",
         }
     }
 
@@ -253,7 +263,10 @@ impl VoiceError {
             | Self::Forbidden(_) => StatusCode::FORBIDDEN,
             Self::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
-            Self::Blocked(_) | Self::TooLong { .. } => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::Blocked(_) | Self::TooLong { .. } | Self::Unsupported => {
+                StatusCode::UNPROCESSABLE_ENTITY
+            }
+            Self::JoinFailed(_) => StatusCode::BAD_GATEWAY,
             Self::Replayed
             | Self::NotInVoice
             | Self::OtherChannel
@@ -274,7 +287,9 @@ impl VoiceError {
             | Self::Forbidden(reason)
             | Self::NotFound(reason)
             | Self::Blocked(reason)
-            | Self::QueueFull(reason) => reason.clone(),
+            | Self::QueueFull(reason)
+            | Self::JoinFailed(reason) => reason.clone(),
+            Self::Unsupported => "재생목록은 음성 요청으로 담을 수 없어요. 한 곡을 말해 주세요.".into(),
             Self::NotAllowed => "음성 요청이 허용된 사용자가 아니에요.".into(),
             Self::RateLimited { retry_after_secs } => {
                 format!("너무 자주 불렀어요. {retry_after_secs}초 뒤에 다시 해 주세요.")
@@ -318,9 +333,10 @@ pub struct VoiceGate {
     allow_file: PathBuf,
     seen_requests: Mutex<HashMap<String, Instant>>,
     last_request: Mutex<HashMap<(u64, u64), Instant>>,
-    /// 봇 채널 확인부터 합류·담기까지를 한 줄로 세운다. 서로 다른 채널의 두 요청이
-    /// 동시에 "봇이 없다" 를 보고 각자 봇을 끌어가는 일을 막는다.
-    commit_lock: tokio::sync::Mutex<()>,
+    /// **길드별** 잠금. 봇 채널 확인 → 합류 → 담기를 한 줄로 세운다. 서로 다른 채널의
+    /// 두 요청이 동시에 "봇이 없다" 를 보고 각자 봇을 끌어가는 일을 막는다.
+    /// 검색·다운로드·알림은 이 잠금 밖에서 한다 — 한 서버의 느린 곡이 다른 서버를 막지 않게.
+    guild_locks: Mutex<HashMap<u64, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl std::fmt::Debug for VoiceGate {
@@ -340,8 +356,15 @@ impl VoiceGate {
             allow_file,
             seen_requests: Mutex::new(HashMap::new()),
             last_request: Mutex::new(HashMap::new()),
-            commit_lock: tokio::sync::Mutex::new(()),
+            guild_locks: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn guild_lock(&self, guild_id: u64) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.guild_locks.lock().unwrap();
+        // 아무도 안 쥔 잠금은 치운다(길드 수만큼만 남는다 — 그래도 가볍게 유지).
+        locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+        locks.entry(guild_id).or_default().clone()
     }
 
     /// 서명 → 본문 → 타임스탬프 → 재사용 순. 서명이 맞기 전에는 본문을 믿지 않는다.
@@ -394,8 +417,9 @@ impl VoiceGate {
         last.retain(|_, at| now.duration_since(*at) < RATE_INTERVAL);
         if let Some(at) = last.get(&(guild_id, user_id)) {
             let left = RATE_INTERVAL.saturating_sub(now.duration_since(*at));
+            // 올림한다 — 내림하면 그 초에 다시 불러도 또 막힌다.
             return Err(VoiceError::RateLimited {
-                retry_after_secs: left.as_secs().max(1),
+                retry_after_secs: left.as_millis().div_ceil(1000).max(1) as u64,
             });
         }
         last.insert((guild_id, user_id), now);
@@ -437,22 +461,30 @@ pub trait VoiceHost: Send + Sync {
     fn bot_channel(&self, guild_id: u64) -> BoxFuture<'_, Option<u64>>;
     /// 서버 승인·정지·곡 담기 권한 규칙.
     fn check_access(&self, guild_id: u64, user_id: u64) -> Result<(), VoiceError>;
+    /// 한 곡 검색. 재생목록 링크는 이미 [`reject_collection`] 에서 걸렀다.
     fn resolve<'a>(&'a self, query: &'a str) -> BoxFuture<'a, Result<TrackRef, VoiceError>>;
-    /// 차단·길이·중복·대기열 한도.
-    fn admit<'a>(
+    /// 합류 **전에** 보는 판정 — 차단·길이와, 잠금 없이 읽은 대기열로 본 중복·한도.
+    /// 담을 수 없는 곡 때문에 봇이 괜히 들어오는 일을 막는다. 확정은 [`Self::enqueue`] 가 한다.
+    fn precheck<'a>(
         &'a self,
         guild_id: u64,
         user_id: u64,
         track: &'a TrackRef,
     ) -> BoxFuture<'a, Result<(), VoiceError>>;
-    /// `join` 이 있으면 그 채널에 먼저 묶고, 대기열에 넣고 재생을 맞춘다.
-    fn commit(
+    /// 요청자 채널에 실제로 들어가고(시간 제한), 들어간 것을 확인한 뒤 그 채널로 묶는다.
+    /// 확인하지 못하면 `JoinFailed` 이고 아무것도 남기지 않는다.
+    fn join(&self, guild_id: u64, channel_id: u64) -> BoxFuture<'_, Result<(), VoiceError>>;
+    /// 방금 들어갔는데 곡을 못 담았을 때 되돌린다.
+    fn leave(&self, guild_id: u64) -> BoxFuture<'_, ()>;
+    /// 중복·한도 판정과 삽입을 같은 잠금 안에서 한다(웹 `api_enqueue` 와 같은 길).
+    fn enqueue(
         &self,
         guild_id: u64,
         user_id: u64,
         track: TrackRef,
-        join: Option<u64>,
-    ) -> BoxFuture<'_, Queued>;
+    ) -> BoxFuture<'_, Result<Queued, VoiceError>>;
+    /// 재생 맞추기·대기열 방송·알림. **기다리지 않는다** — 다운로드가 응답을 붙잡지 않게.
+    fn after_enqueue(&self, guild_id: u64, user_id: u64, queued: &Queued);
 }
 
 /// 봇이 어디 있든 요청자 채널과 맞춰 본다. 다른 채널이면 거부, 없으면 합류할 채널.
@@ -464,7 +496,21 @@ fn plan_join(bot: Option<u64>, requester: u64) -> Result<Option<u64>, VoiceError
     }
 }
 
+/// 재생목록·앨범 링크는 **펼치기 전에** 거절한다. 펼치는 것만으로 yt-dlp 가 수십 초를 쓴다.
+fn reject_collection(query: &str) -> Result<(), VoiceError> {
+    use crate::media::resolver::{self, Resolved};
+    if resolver::can_resolve(query)
+        && matches!(resolver::resolve(query), Ok(Resolved::Collection(_)))
+    {
+        return Err(VoiceError::Unsupported);
+    }
+    Ok(())
+}
+
 /// 요청 하나의 전체 판정. HTTP 와 시계를 떼어 내 시험이 그대로 부른다.
+///
+/// 잠금은 **길드별**이고 합류·담기만 감싼다. 검색은 잠금 밖, 재생 맞추기(다운로드)와
+/// 알림은 응답 뒤에 돈다.
 pub async fn handle_play(
     gate: &VoiceGate,
     host: &dyn VoiceHost,
@@ -485,54 +531,52 @@ pub async fn handle_play(
     // 느린 검색 전에 한 번 거른다. 확정은 아래 잠금 안에서 다시 본다.
     plan_join(host.bot_channel(guild_id).await, request.voice_channel_id)?;
     host.check_access(guild_id, user_id)?;
+    reject_collection(&request.query)?;
     let track = host.resolve(&request.query).await?;
+    host.precheck(guild_id, user_id, &track).await?;
 
-    let _serial = gate.commit_lock.lock().await;
+    let lock = gate.guild_lock(guild_id);
+    let held = lock.lock().await;
     let join = plan_join(host.bot_channel(guild_id).await, request.voice_channel_id)?;
-    host.admit(guild_id, user_id, &track).await?;
-    Ok(host.commit(guild_id, user_id, track, join).await)
+    if let Some(channel) = join {
+        host.join(guild_id, channel).await?;
+    }
+    let mut queued = match host.enqueue(guild_id, user_id, track).await {
+        Ok(queued) => queued,
+        Err(error) => {
+            // 들어오자마자 담을 곡이 없어졌다(잠금 밖에서 다른 길로 같은 곡이 들어온 경우).
+            // 빈손으로 채널에 앉아 있지 않게 되돌린다.
+            if join.is_some() {
+                host.leave(guild_id).await;
+            }
+            return Err(error);
+        }
+    };
+    drop(held);
+    queued.joined = join.is_some();
+    host.after_enqueue(guild_id, user_id, &queued);
+    Ok(queued)
 }
 
-/// 웹 `api_enqueue` 와 같은 길이·중복·한도 판정. `0` 은 무제한이다(§23.1).
-pub(crate) fn admission(
-    track: &TrackRef,
-    player: &GuildPlayerState,
-    user_id: u64,
-    max_track_seconds: i32,
-    max_queue_per_guild: i32,
-    max_queue_per_user: i32,
-) -> Result<(), VoiceError> {
-    if super::remote::track_too_long(max_track_seconds, track) {
-        return Err(VoiceError::TooLong {
-            max_seconds: max_track_seconds,
-        });
+/// 대기열 판정 결과를 음성 API 오류로.
+fn queue_error(reject: super::remote::QueueReject) -> VoiceError {
+    use super::remote::QueueReject;
+    match reject {
+        QueueReject::Duplicate => VoiceError::Duplicate,
+        QueueReject::UserFull(limit) => {
+            VoiceError::QueueFull(format!("한 사람이 담을 수 있는 {limit}곡을 다 채웠어요."))
+        }
+        QueueReject::GuildFull(limit) => {
+            VoiceError::QueueFull(format!("서버 대기열 {limit}곡이 꽉 찼어요."))
+        }
     }
-    let cache_key = track.cache_key();
-    if player
-        .current_item
-        .iter()
-        .chain(player.upcoming.iter())
-        .any(|item| item.track.cache_key() == cache_key)
-    {
-        return Err(VoiceError::Duplicate);
-    }
-    let user_count = player
-        .upcoming
-        .iter()
-        .filter(|item| item.requested_by_user_id == Some(user_id))
-        .count();
-    if super::remote::limit_blocks(max_queue_per_user, user_count + 1) {
-        return Err(VoiceError::QueueFull(format!(
-            "한 사람이 담을 수 있는 {max_queue_per_user}곡을 다 채웠어요."
-        )));
-    }
-    if super::remote::limit_blocks(max_queue_per_guild, player.upcoming.len() + 1) {
-        return Err(VoiceError::QueueFull(format!(
-            "서버 대기열 {max_queue_per_guild}곡이 꽉 찼어요."
-        )));
-    }
-    Ok(())
 }
+
+/// 합류를 기다리는 최대 시간. songbird 는 게이트웨이 응답이 안 오면 오래 매달린다.
+const JOIN_TIMEOUT: Duration = Duration::from_secs(15);
+/// 합류 뒤 게이트웨이 캐시가 따라올 때까지 기다리는 시간. 캐시가 "음성에 없음" 이면
+/// `sync_guild` 가 웹 가상 재생 쪽으로 빠질 수 있다.
+const CACHE_SETTLE: Duration = Duration::from_secs(5);
 
 /// 실제 봇에 붙는 판.
 pub struct AppVoiceHost {
@@ -558,6 +602,24 @@ impl AppVoiceHost {
         self.member(guild_id, user_id)
             .map(|member| member.display_name().to_string())
             .unwrap_or_else(|| "음성 요청".into())
+    }
+
+    fn audit_reject(&self, guild_id: u64, user_id: u64, track: &TrackRef, error: &VoiceError) {
+        let reason = match error {
+            VoiceError::Blocked(_) => "blacklisted",
+            VoiceError::TooLong { .. } => "track_too_long",
+            VoiceError::Duplicate => "duplicate",
+            _ => "queue_limit",
+        };
+        super::remote::audit_failure_as(
+            &self.state,
+            guild_id,
+            user_id,
+            &self.display_name(guild_id, user_id),
+            "queue.add",
+            Some(track.display_title()),
+            reason,
+        );
     }
 
     /// 서버 관리자 판정 — 리모컨 멤버 목록과 같은 식(소유자·ADMINISTRATOR·MANAGE_GUILD·관리자 역할).
@@ -678,15 +740,14 @@ impl VoiceHost for AppVoiceHost {
                     track.ensure_source_url();
                     Ok(track)
                 }
-                Ok(ResolveOutcome::Collection(_)) => Err(VoiceError::NotFound(
-                    "재생목록은 음성 요청으로 담을 수 없어요. 한 곡을 말해 주세요.".into(),
-                )),
+                // `reject_collection` 이 못 알아본 모양이라도 여기서 한 번 더 막는다.
+                Ok(ResolveOutcome::Collection(_)) => Err(VoiceError::Unsupported),
                 Err(reason) => Err(VoiceError::NotFound(reason)),
             }
         })
     }
 
-    fn admit<'a>(
+    fn precheck<'a>(
         &'a self,
         guild_id: u64,
         user_id: u64,
@@ -694,70 +755,133 @@ impl VoiceHost for AppVoiceHost {
     ) -> BoxFuture<'a, Result<(), VoiceError>> {
         Box::pin(async move {
             let app = &self.state.app;
+            let settings = app.remote.load_guild_settings(guild_id);
             let verdict = if let Some(rule) = app.blacklist.try_get_blocker(guild_id, track) {
                 Err(VoiceError::Blocked(format!(
                     "차단 규칙 때문에 담을 수 없어요: {}",
                     crate::blacklist::Blacklist::describe_rule(&rule)
                 )))
+            } else if super::remote::track_too_long(settings.max_track_seconds, track) {
+                Err(VoiceError::TooLong {
+                    max_seconds: settings.max_track_seconds,
+                })
             } else {
-                let settings = app.remote.load_guild_settings(guild_id);
                 let player = app.player.get_state(guild_id).await;
-                admission(
-                    track,
-                    &player,
-                    user_id,
-                    settings.max_track_seconds,
-                    settings.max_queue_per_guild,
-                    settings.max_queue_per_user,
-                )
+                super::remote::queue_admission(track, &player, user_id, &settings)
+                    .map_err(queue_error)
             };
             if let Err(error) = &verdict {
-                let reason = match error {
-                    VoiceError::Blocked(_) => "blacklisted",
-                    VoiceError::TooLong { .. } => "track_too_long",
-                    VoiceError::Duplicate => "duplicate",
-                    _ => "queue_limit",
-                };
-                super::remote::audit_failure_as(
-                    &self.state,
-                    guild_id,
-                    user_id,
-                    &self.display_name(guild_id, user_id),
-                    "queue.add",
-                    Some(track.display_title()),
-                    reason,
-                );
+                self.audit_reject(guild_id, user_id, track, error);
             }
             verdict
         })
     }
 
-    fn commit(
+    fn join(&self, guild_id: u64, channel_id: u64) -> BoxFuture<'_, Result<(), VoiceError>> {
+        Box::pin(async move {
+            let app = &self.state.app;
+            let failed = |reason: String| {
+                app.log.warn(
+                    "VoiceApi",
+                    &format!("Voice request could not join channel {channel_id} in guild {guild_id}: {reason}"),
+                );
+                VoiceError::JoinFailed(format!("음성 채널에 들어가지 못했어요: {reason}"))
+            };
+            let Some(manager) = app.songbird.get() else {
+                return Err(failed("음성 엔진이 아직 준비되지 않았어요".into()));
+            };
+            let (Some(gid), Some(cid)) = (
+                std::num::NonZeroU64::new(guild_id),
+                std::num::NonZeroU64::new(channel_id),
+            ) else {
+                return Err(failed("잘못된 ID".into()));
+            };
+            let gid = songbird::id::GuildId(gid);
+            let joined =
+                tokio::time::timeout(JOIN_TIMEOUT, manager.join(gid, songbird::id::ChannelId(cid)))
+                    .await;
+            let problem = match joined {
+                Err(_) => Some(format!("{}초 안에 연결되지 않았어요", JOIN_TIMEOUT.as_secs())),
+                Ok(Err(error)) => Some(error.to_string()),
+                Ok(Ok(_)) => {
+                    // 돌아왔다고 믿지 않고 라이브 연결을 직접 본다.
+                    let live =
+                        crate::commands::handlers::bot_live_voice_channel(app, guild_id).await;
+                    (live != Some(channel_id)).then(|| "연결을 확인하지 못했어요".to_string())
+                }
+            };
+            if let Some(problem) = problem {
+                // 반쯤 붙은 연결을 남기지 않는다.
+                let _ = manager.remove(gid).await;
+                return Err(failed(problem));
+            }
+            // 게이트웨이 캐시가 따라오기를 잠깐 기다린다. `sync_guild` 는 캐시로 "봇이 음성에
+            // 있나" 를 보고, 없다고 보면 웹 가상 재생으로 빠질 수 있다.
+            let settle = Instant::now();
+            while crate::web::remote::bot_voice_status_of(app, guild_id).channel_id
+                != Some(channel_id)
+            {
+                if settle.elapsed() >= CACHE_SETTLE {
+                    app.log.warn(
+                        "VoiceApi",
+                        &format!("Joined {channel_id} in guild {guild_id}, but the gateway cache has not caught up yet."),
+                    );
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            app.player.connect_voice(guild_id, channel_id).await;
+            app.log.info(
+                "VoiceApi",
+                &format!("Joined requester channel {channel_id} in guild {guild_id} (voice request)."),
+            );
+            Ok(())
+        })
+    }
+
+    fn leave(&self, guild_id: u64) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let app = &self.state.app;
+            if let (Some(manager), Some(gid)) =
+                (app.songbird.get(), std::num::NonZeroU64::new(guild_id))
+            {
+                let _ = manager.remove(songbird::id::GuildId(gid)).await;
+            }
+            app.player.disconnect_voice(guild_id).await;
+        })
+    }
+
+    fn enqueue(
         &self,
         guild_id: u64,
         user_id: u64,
         track: TrackRef,
-        join: Option<u64>,
-    ) -> BoxFuture<'_, Queued> {
+    ) -> BoxFuture<'_, Result<Queued, VoiceError>> {
         Box::pin(async move {
             let app = &self.state.app;
-            if let Some(channel) = join {
-                app.log.info(
-                    "VoiceApi",
-                    &format!("Joining requester channel {channel} for guild {guild_id} (voice request)."),
-                );
-                app.player.connect_voice(guild_id, channel).await;
-            }
+            let settings = app.remote.load_guild_settings(guild_id);
             let name = self.display_name(guild_id, user_id);
             let duration_seconds = track
                 .duration
                 .as_ref()
                 .map(|duration| duration.as_secs_f64().round() as u64);
-            let item = QueueItem::new_user(track, name.clone(), Some(user_id));
+            let item = QueueItem::new_user(track.clone(), name.clone(), Some(user_id));
             let item_id = item.id.clone();
             let title = item.track.display_title().to_string();
-            let queued = app.player.enqueue(guild_id, item, false).await;
-            app.coordinator.sync_guild(app, guild_id).await;
+            let queued = app
+                .player
+                .enqueue_checked(guild_id, item, |player| {
+                    super::remote::queue_admission(&track, player, user_id, &settings)
+                })
+                .await
+                .map_err(queue_error);
+            let queued = match queued {
+                Ok(queued) => queued,
+                Err(error) => {
+                    self.audit_reject(guild_id, user_id, &track, &error);
+                    return Err(error);
+                }
+            };
             super::remote::audit_ok_as(
                 &self.state,
                 guild_id,
@@ -767,9 +891,7 @@ impl VoiceHost for AppVoiceHost {
                 Some(&title),
                 Some("voice"),
             );
-            super::remote::broadcast_queue(&self.state, guild_id).await;
-            announce(app, guild_id, user_id, &title).await;
-            Queued {
+            Ok(Queued {
                 queue_position: queued
                     .upcoming
                     .iter()
@@ -778,9 +900,21 @@ impl VoiceHost for AppVoiceHost {
                 item_id,
                 title,
                 duration_seconds,
-                joined: join.is_some(),
-            }
+                joined: false,
+            })
         })
+    }
+
+    fn after_enqueue(&self, guild_id: u64, user_id: u64, queued: &Queued) {
+        let state = self.state.clone();
+        let title = queued.title.clone();
+        tokio::spawn(async move {
+            let app = state.app.clone();
+            super::remote::broadcast_queue(&state, guild_id).await;
+            announce(&app, guild_id, user_id, &title).await;
+            // 곡을 받는 동안(최대 수 분) 걸릴 수 있다. 응답은 이미 나갔다.
+            app.coordinator.sync_guild(&app, guild_id).await;
+        });
     }
 }
 
@@ -951,7 +1085,7 @@ async fn play_route(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{CsTimeSpan, ProviderKind};
+    use crate::models::{CsTimeSpan, GuildPlayerState, ProviderKind};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     const KEY: &[u8] = b"0123456789abcdef0123456789abcdef-test-key";
@@ -996,8 +1130,15 @@ mod tests {
 
     struct FakeHost {
         requester: Option<u64>,
-        bot: Option<u64>,
+        bot: Mutex<Option<u64>>,
+        /// 합류를 시도하면 실패하게 한다(시간 초과 흉내).
+        join_fails: bool,
+        /// 확정 단계에서 이 오류로 거절한다(잠금 밖에서 같은 곡이 먼저 들어온 경우).
+        enqueue_fails: Option<VoiceError>,
+        joins: AtomicUsize,
+        leaves: AtomicUsize,
         commits: AtomicUsize,
+        after: AtomicUsize,
         last_join: Mutex<Option<Option<u64>>>,
     }
 
@@ -1005,8 +1146,13 @@ mod tests {
         fn new(requester: Option<u64>, bot: Option<u64>) -> Self {
             Self {
                 requester,
-                bot,
+                bot: Mutex::new(bot),
+                join_fails: false,
+                enqueue_fails: None,
+                joins: AtomicUsize::new(0),
+                leaves: AtomicUsize::new(0),
                 commits: AtomicUsize::new(0),
+                after: AtomicUsize::new(0),
                 last_join: Mutex::new(None),
             }
         }
@@ -1017,7 +1163,7 @@ mod tests {
             self.requester
         }
         fn bot_channel(&self, _: u64) -> BoxFuture<'_, Option<u64>> {
-            Box::pin(async move { self.bot })
+            Box::pin(async move { *self.bot.lock().unwrap() })
         }
         fn check_access(&self, _: u64, _: u64) -> Result<(), VoiceError> {
             Ok(())
@@ -1031,7 +1177,7 @@ mod tests {
                 }
             })
         }
-        fn admit<'a>(
+        fn precheck<'a>(
             &'a self,
             _: u64,
             _: u64,
@@ -1039,24 +1185,45 @@ mod tests {
         ) -> BoxFuture<'a, Result<(), VoiceError>> {
             Box::pin(async { Ok(()) })
         }
-        fn commit(
+        fn join(&self, _: u64, channel_id: u64) -> BoxFuture<'_, Result<(), VoiceError>> {
+            Box::pin(async move {
+                self.joins.fetch_add(1, Ordering::SeqCst);
+                if self.join_fails {
+                    return Err(VoiceError::JoinFailed("시간 초과".into()));
+                }
+                *self.bot.lock().unwrap() = Some(channel_id);
+                Ok(())
+            })
+        }
+        fn leave(&self, _: u64) -> BoxFuture<'_, ()> {
+            Box::pin(async move {
+                self.leaves.fetch_add(1, Ordering::SeqCst);
+                *self.bot.lock().unwrap() = None;
+            })
+        }
+        fn enqueue(
             &self,
             _: u64,
             _: u64,
             track: TrackRef,
-            join: Option<u64>,
-        ) -> BoxFuture<'_, Queued> {
+        ) -> BoxFuture<'_, Result<Queued, VoiceError>> {
             Box::pin(async move {
+                if let Some(error) = &self.enqueue_fails {
+                    return Err(error.clone());
+                }
                 self.commits.fetch_add(1, Ordering::SeqCst);
-                *self.last_join.lock().unwrap() = Some(join);
-                Queued {
+                *self.last_join.lock().unwrap() = Some(*self.bot.lock().unwrap());
+                Ok(Queued {
                     item_id: "item-1".into(),
                     title: track.display_title().to_string(),
                     duration_seconds: track.duration.map(|d| d.as_secs_f64() as u64),
                     queue_position: Some(1),
-                    joined: join.is_some(),
-                }
+                    joined: false,
+                })
             })
+        }
+        fn after_enqueue(&self, _: u64, _: u64, _: &Queued) {
+            self.after.fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -1287,7 +1454,10 @@ mod tests {
         assert_eq!(queued.title, "곡 abc");
         assert_eq!(queued.duration_seconds, Some(200));
         assert!(queued.joined);
+        assert_eq!(host.joins.load(Ordering::SeqCst), 1);
+        // 담을 때 봇은 이미 요청자 채널에 있다 — 합류가 담기보다 먼저다.
         assert_eq!(*host.last_join.lock().unwrap(), Some(Some(CHANNEL)));
+        assert_eq!(host.after.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -1296,7 +1466,7 @@ mod tests {
         let host = FakeHost::new(Some(CHANNEL), Some(CHANNEL));
         let queued = signed(&gate, &host, "r1", Instant::now()).await.unwrap();
         assert!(!queued.joined);
-        assert_eq!(*host.last_join.lock().unwrap(), Some(None));
+        assert_eq!(host.joins.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
@@ -1309,31 +1479,120 @@ mod tests {
         assert_eq!(result.unwrap_err().code(), "not_found");
     }
 
+    #[tokio::test]
+    async fn join_failure_is_reported_and_nothing_is_queued() {
+        let gate = gate("joinfail", &allow_me());
+        let mut host = FakeHost::new(Some(CHANNEL), None);
+        host.join_fails = true;
+        let error = signed(&gate, &host, "r1", Instant::now()).await.unwrap_err();
+        assert_eq!(error.code(), "join_failed");
+        assert_eq!(error.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(host.commits.load(Ordering::SeqCst), 0);
+        assert_eq!(host.after.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn rejected_after_joining_leaves_the_channel_again() {
+        let gate = gate("joinedthenfull", &allow_me());
+        let mut host = FakeHost::new(Some(CHANNEL), None);
+        host.enqueue_fails = Some(VoiceError::Duplicate);
+        let error = signed(&gate, &host, "r1", Instant::now()).await.unwrap_err();
+        assert_eq!(error, VoiceError::Duplicate);
+        assert_eq!(host.joins.load(Ordering::SeqCst), 1);
+        assert_eq!(host.leaves.load(Ordering::SeqCst), 1);
+        assert_eq!(*host.bot.lock().unwrap(), None);
+        // 원래 같은 채널에 있었으면 나가지 않는다.
+        let gate = gate_named_ok("joinedthenfull2");
+        let mut host = FakeHost::new(Some(CHANNEL), Some(CHANNEL));
+        host.enqueue_fails = Some(VoiceError::Duplicate);
+        assert!(signed(&gate, &host, "r1", Instant::now()).await.is_err());
+        assert_eq!(host.leaves.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_busy_guild_does_not_block_another_guild() {
+        let gate = gate("perguild", &format!(r#"{{"guilds": {{"{GUILD}": ["{USER}"], "101": ["{USER}"]}}}}"#));
+        let host = FakeHost::new(Some(CHANNEL), Some(CHANNEL));
+        // 다른 길드(101)의 잠금을 쥔 채로도 이 길드 요청은 끝난다.
+        let other = gate.guild_lock(101);
+        let _held = other.lock().await;
+        let done = tokio::time::timeout(
+            Duration::from_secs(2),
+            signed(&gate, &host, "r1", Instant::now()),
+        )
+        .await;
+        assert!(done.expect("다른 길드 잠금에 묶이면 안 된다").is_ok());
+        // 같은 길드는 같은 잠금을 받는다.
+        assert!(Arc::ptr_eq(&gate.guild_lock(GUILD), &gate.guild_lock(GUILD)));
+    }
+
+    #[tokio::test]
+    async fn playlist_links_are_rejected_before_resolving() {
+        let gate = gate("playlist", &allow_me());
+        let host = FakeHost::new(Some(CHANNEL), None);
+        let body = make_body(
+            "r1",
+            NOW,
+            "https://www.youtube.com/playlist?list=PL0123456789abcdef",
+        );
+        let signature = sign(KEY, &NOW.to_string(), &body);
+        let result = call(&gate, &host, &body, NOW, Some(signature), NOW, Instant::now()).await;
+        assert_eq!(result, Err(VoiceError::Unsupported));
+        assert_eq!(host.joins.load(Ordering::SeqCst), 0);
+        // 단곡 링크·검색어는 통과한다.
+        assert_eq!(reject_collection("https://youtu.be/dQw4w9WgXcQ"), Ok(()));
+        assert_eq!(reject_collection("아이유 밤편지"), Ok(()));
+    }
+
     #[test]
-    fn admission_mirrors_api_enqueue_limits() {
+    fn retry_after_rounds_up() {
+        let gate = gate_named_ok("ceil");
+        let start = Instant::now();
+        gate.take_rate(GUILD, USER, start).unwrap();
+        let error = gate
+            .take_rate(GUILD, USER, start + Duration::from_millis(9_100))
+            .unwrap_err();
+        assert_eq!(error, VoiceError::RateLimited { retry_after_secs: 1 });
+        let error = gate
+            .take_rate(GUILD, USER, start + Duration::from_millis(2_500))
+            .unwrap_err();
+        assert_eq!(error, VoiceError::RateLimited { retry_after_secs: 8 });
+    }
+
+    #[test]
+    fn queue_admission_mirrors_api_enqueue_limits() {
+        use super::super::remote::{QueueReject, queue_admission};
+        let mut settings = crate::remote::RemoteGuildSettings {
+            max_queue_per_guild: 0,
+            max_queue_per_user: 0,
+            ..Default::default()
+        };
         let mut player = GuildPlayerState::default();
         let new = track("new", Some(200.0));
-        assert_eq!(admission(&new, &player, USER, 0, 0, 0), Ok(()));
-        assert_eq!(
-            admission(&track("long", Some(601.0)), &player, USER, 600, 0, 0),
-            Err(VoiceError::TooLong { max_seconds: 600 })
-        );
+        assert_eq!(queue_admission(&new, &player, USER, &settings), Ok(()));
         player
             .upcoming
             .push(QueueItem::new_user(track("new", None), "a".into(), Some(1)));
         assert_eq!(
-            admission(&new, &player, USER, 0, 0, 0),
-            Err(VoiceError::Duplicate)
+            queue_admission(&new, &player, USER, &settings),
+            Err(QueueReject::Duplicate)
         );
+        assert_eq!(queue_error(QueueReject::Duplicate).code(), "duplicate");
         player.upcoming.push(QueueItem::new_user(
             track("mine", None),
             "me".into(),
             Some(USER),
         ));
         let other = track("other", None);
-        assert_eq!(admission(&other, &player, USER, 0, 3, 2), Ok(()));
-        assert_eq!(admission(&other, &player, USER, 0, 0, 1).unwrap_err().code(), "queue_full");
-        assert_eq!(admission(&other, &player, USER, 0, 2, 0).unwrap_err().code(), "queue_full");
+        settings.max_queue_per_user = 1;
+        assert_eq!(
+            queue_admission(&other, &player, USER, &settings),
+            Err(QueueReject::UserFull(1))
+        );
+        settings.max_queue_per_user = 0;
+        settings.max_queue_per_guild = 2;
+        let reject = queue_admission(&other, &player, USER, &settings).unwrap_err();
+        assert_eq!(queue_error(reject).code(), "queue_full");
     }
 
     #[test]

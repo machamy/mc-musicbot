@@ -249,6 +249,40 @@ impl PlayerManager {
         self.enqueue_inner(guild_id, item, priority, false).await
     }
 
+    /// 판정과 삽입을 **같은 잠금 안에서** 한다. 읽고 → 잠금 밖에서 판정하고 → 넣으면
+    /// 그 사이에 같은 곡·같은 사람의 요청이 끼어들어 중복·한도를 같이 통과한다.
+    ///
+    /// `check` 는 막 읽은 대기열을 보고 거절할 수 있다. 거절하면 아무것도 바뀌지 않는다
+    /// (미리보기·통계도 그대로다). 넣는 자리는 언제나 맨 뒤다.
+    pub async fn enqueue_checked<E>(
+        &self,
+        guild_id: u64,
+        item: QueueItem,
+        check: impl FnOnce(&GuildPlayerState) -> Result<(), E>,
+    ) -> Result<GuildPlayerState, E> {
+        let _g = self.gate.lock().await;
+        let eff = self.effective_settings(guild_id);
+        let mut state =
+            self.db
+                .load_guild_state(guild_id, eff.effective_volume, eff.autoplay_default);
+        self.prepare_scored_queue(&mut state);
+        check(&state)?;
+        if item.request_kind == PlaybackRequestKind::User {
+            self.clear_preview(guild_id);
+        }
+        self.record_queued(guild_id, &item, false);
+        let title = item.track.display_title().to_string();
+        state.upcoming.push(item);
+        promote_if_idle(&mut state);
+        self.prepare_scored_queue(&mut state);
+        self.db.save_guild_state(&state);
+        self.log
+            .info("Queue", &format!("Queued {title} for guild {guild_id}."));
+        self.attach_preview(&mut state);
+        self.attach_virtual_flag(&mut state);
+        Ok(state)
+    }
+
     /// `한 번에 담기`로 들어온 곡. 곡 수는 같이 세지만 `queued_bulk` 로 갈라 남는다 (§22.3).
     pub async fn enqueue_bulk(
         &self,
@@ -1434,6 +1468,32 @@ mod tests {
         );
         item.id = content_id.into();
         item
+    }
+
+    #[tokio::test]
+    async fn enqueue_checked_rejects_without_touching_the_queue() {
+        let (player, remote, root) = temp_player("enqueue-checked");
+        let guild_id = 77;
+        let first = player
+            .enqueue_checked(guild_id, user_item("a", 1), |_| Ok::<(), ()>(()))
+            .await
+            .unwrap();
+        assert_eq!(first.current_item.as_ref().map(|item| item.id.as_str()), Some("a"));
+        // 판정 함수는 방금 넣은 곡이 보이는 상태를 받는다 — 같은 잠금 안에서 읽었다.
+        let rejected = player
+            .enqueue_checked(guild_id, user_item("b", 2), |state| {
+                if state.current_item.is_some() { Err("busy") } else { Ok(()) }
+            })
+            .await;
+        assert_eq!(rejected.err(), Some("busy"));
+        let state = player.get_state(guild_id).await;
+        assert!(queue_ids(&state).is_empty());
+        let second = player
+            .enqueue_checked(guild_id, user_item("c", 2), |_| Ok::<(), ()>(()))
+            .await
+            .unwrap();
+        assert_eq!(queue_ids(&second), vec!["c"]);
+        cleanup(player, remote, root);
     }
 
     fn queue_ids(state: &GuildPlayerState) -> Vec<&str> {
