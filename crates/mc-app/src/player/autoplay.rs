@@ -13,6 +13,7 @@ use crate::blacklist::Blacklist;
 use crate::logging::LogService;
 use crate::media::ytdlp::YtDlp;
 use crate::models::TrackRef;
+use crate::player::drift_filter::{DriftFilter, DriftVerdict, JUDGE_LIMIT};
 use crate::remote::{AutoplayMode, AutoplayPolicy};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -221,6 +222,9 @@ pub struct AutoplayContext<'a> {
     /// 시드 목록이 어느 방식에서 왔는지 (폴백까지 내려간 뒤의 최종 방식).
     /// `recent` 면 커서 없이 맨 앞부터 쓴다(`pick_seed_at`). `None` 은 옛 호출부다.
     pub seed_mode: Option<AutoplayMode>,
+    /// 흐름 보정 필터의 기준 곡 (사람이 고른 최근 곡, 없으면 등록된 기준 곡).
+    /// 비어 있으면 필터를 안 돌린다 (`drift_filter`).
+    pub anchors: &'a [TrackRef],
 }
 
 impl<'a> AutoplayContext<'a> {
@@ -236,6 +240,7 @@ impl<'a> AutoplayContext<'a> {
             tuning: AutoplayTuning::default(),
             salt: 0,
             seed_mode: None,
+            anchors: &[],
         }
     }
 }
@@ -265,9 +270,83 @@ pub struct AutoplayEngine {
     pub ytdlp: YtDlp,
     pub blacklist: Arc<Blacklist>,
     pub log: Arc<LogService>,
+    /// 시작 분위기에서 벗어난 후보를 거르는 선택 기능. 기본은 꺼짐(`DriftFilter::disabled`).
+    pub drift: DriftFilter,
 }
 
 impl AutoplayEngine {
+    /// 흐름 보정 (`drift_filter`). 후보 묶음을 **한 번** 심사받아 확실히 어긋난 곡을 뺀다.
+    ///
+    /// 어차피 못 뽑힐 곡(재생 중·대기열·`이 곡 말고`·너무 긴 곡)은 심사에 보내지 않고,
+    /// 남은 것 중 앞쪽(유사도 상위) `JUDGE_LIMIT` 곡만 보낸다. 심사를 받았으면 **통과한 곡만**
+    /// 남긴다 — 심사 안 받은 뒤쪽 곡이 그대로 섞이면 거른 의미가 없다.
+    ///
+    /// 꺼져 있거나, 실패·시간 초과거나, 전부 빼라는 답이면 **받은 목록 그대로** 돌려준다.
+    async fn filter_drift(
+        &self,
+        candidates: Vec<TrackRef>,
+        ctx: &AutoplayContext<'_>,
+    ) -> Vec<TrackRef> {
+        if !self.drift.is_enabled() || ctx.anchors.is_empty() {
+            return candidates;
+        }
+        let subset: Vec<TrackRef> = candidates
+            .iter()
+            .filter(|track| {
+                let key = track.cache_key();
+                !ctx.excluded.contains(&key) && !ctx.blocked.contains(&key) && !is_overlong(track)
+            })
+            .take(JUDGE_LIMIT)
+            .cloned()
+            .collect();
+        match self.drift.review(ctx.anchors, &subset).await {
+            DriftVerdict::Off => candidates,
+            DriftVerdict::Failed(reason) => {
+                self.log.warn(
+                    "Autoplay",
+                    &format!("흐름 보정 필터를 못 써서 거르지 않고 골라요: {reason}"),
+                );
+                candidates
+            }
+            DriftVerdict::Drop(drop) => {
+                let (kept, dropped): (Vec<_>, Vec<_>) = subset
+                    .into_iter()
+                    .enumerate()
+                    .partition(|(position, _)| !drop.contains(position));
+                if kept.is_empty() {
+                    self.log.info(
+                        "Autoplay",
+                        &format!(
+                            "흐름 보정 필터가 후보 {}곡을 전부 빼라고 해서 무시하고 그대로 골라요.",
+                            dropped.len()
+                        ),
+                    );
+                    return candidates;
+                }
+                let dropped_titles: Vec<&str> = dropped
+                    .iter()
+                    .take(5)
+                    .map(|(_, track)| track.display_title())
+                    .collect();
+                self.log.info(
+                    "Autoplay",
+                    &format!(
+                        "흐름 보정 필터: 후보 {}곡 중 {}곡을 남겼어요 (기준 곡 {}곡).{}",
+                        kept.len() + dropped.len(),
+                        kept.len(),
+                        ctx.anchors.len(),
+                        if dropped_titles.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" 뺀 곡: {}", dropped_titles.join(" · "))
+                        }
+                    ),
+                );
+                kept.into_iter().map(|(_, track)| track).collect()
+            }
+        }
+    }
+
     /// 시드의 라디오 + 검색 결과를 한 목록으로 모은다. **순서가 유사도 순위**라 그대로 유지한다.
     async fn gather_candidates(&self, seed: &TrackRef) -> Vec<TrackRef> {
         let seed_key = seed.cache_key();
@@ -549,6 +628,9 @@ impl AutoplayEngine {
         let mut policy = ctx.tuning.policy;
         // 기준 곡을 몇 번 갈아탔는지 — 한 곡이 막혔다고 자동 재생이 멈추면 안 된다.
         let mut rotations = 0usize;
+        // 흐름 보정은 추천 한 번에 **한 번만** 부른다 (비용·지연을 묶어 둔다).
+        // 그 뒤의 재시도는 거르지 않은 후보로 간다 — 자동 재생이 멈추는 것보다 낫다.
+        let mut drift_checked = false;
         for attempt in 1..=MAX_ATTEMPTS {
             self.log.info(
                 "Autoplay",
@@ -559,7 +641,11 @@ impl AutoplayEngine {
                     ctx.excluded.len() + ctx.blocked.len()
                 ),
             );
-            let candidates = self.gather_candidates(&seed).await;
+            let mut candidates = self.gather_candidates(&seed).await;
+            if !drift_checked && !candidates.is_empty() && self.drift.is_enabled() {
+                drift_checked = true;
+                candidates = self.filter_drift(candidates, ctx).await;
+            }
             let picks = self.choose_many(guild_id, &seed, &candidates, ctx, policy, want);
             if let Some(next) = picks.first().cloned() {
                 let dur_txt = next
@@ -767,6 +853,7 @@ mod tests {
             },
             blacklist: Arc::new(Blacklist::new(db)),
             log: Arc::new(LogService::new(root.join("logs"))),
+            drift: DriftFilter::disabled(),
         };
         (engine, root)
     }
@@ -997,6 +1084,7 @@ mod tests {
             },
             salt: 0,
             seed_mode: None,
+            anchors: &[],
         };
         let survivors = |ctx: &AutoplayContext<'_>, relax| -> Vec<usize> {
             engine
@@ -1052,4 +1140,96 @@ mod tests {
         assert_eq!(plain, draw(0));
     }
 
+    // ───────── 흐름 보정 필터 ─────────
+
+    use crate::player::drift_filter::tests::FixedJudge;
+    use crate::player::drift_filter::{CandidateJudge, DriftFilter};
+
+    fn drift_engine(
+        tag: &str,
+        judge: Option<Arc<dyn CandidateJudge>>,
+    ) -> (AutoplayEngine, std::path::PathBuf) {
+        let (mut engine, root) = temp_engine(tag);
+        if let Some(judge) = judge {
+            engine.drift = DriftFilter::with_judge(judge, std::time::Duration::from_secs(1));
+        }
+        (engine, root)
+    }
+
+    fn drift_ctx<'a>(
+        excluded: &'a HashSet<String>,
+        empty: &'a HashSet<String>,
+        ages: &'a HashMap<String, f64>,
+        anchors: &'a [TrackRef],
+    ) -> AutoplayContext<'a> {
+        AutoplayContext {
+            anchors,
+            ..AutoplayContext {
+                blocked: empty,
+                recent_ages: ages,
+                ..AutoplayContext::legacy(excluded)
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn drift_filter_off_keeps_every_candidate() {
+        let (engine, root) = drift_engine("drift-off", None);
+        let candidates = vec![track("a"), track("b"), track("c")];
+        let (excluded, empty, ages) = (HashSet::new(), HashSet::new(), HashMap::new());
+        let anchors = vec![track("anchor")];
+        let ctx = drift_ctx(&excluded, &empty, &ages, &anchors);
+        let out = engine.filter_drift(candidates.clone(), &ctx).await;
+        assert_eq!(out.len(), 3);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 켜져 있으면 심사자가 뺀 곡만 빠진다. 재생 중인 곡은 심사에 안 보내므로 번호가 그만큼 당겨진다.
+    #[tokio::test]
+    async fn drift_filter_on_drops_what_the_judge_rejects() {
+        // 심사 목록은 [b, c, d] (a 는 재생 중이라 제외) → 1번(c) 을 뺀다.
+        let (engine, root) = drift_engine("drift-on", Some(Arc::new(FixedJudge(Ok([1].into())))));
+        let candidates = vec![track("a"), track("b"), track("c"), track("d")];
+        let excluded: HashSet<String> = [track("a").cache_key()].into();
+        let (empty, ages) = (HashSet::new(), HashMap::new());
+        let anchors = vec![track("anchor")];
+        let ctx = drift_ctx(&excluded, &empty, &ages, &anchors);
+        let out = engine.filter_drift(candidates, &ctx).await;
+        let ids: Vec<&str> = out.iter().map(|t| t.content_id.as_str()).collect();
+        assert_eq!(ids, vec!["b", "d"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 실패하거나, 전부 빼라고 하거나, 기준 곡이 없으면 **받은 목록 그대로** 간다.
+    #[tokio::test]
+    async fn drift_filter_falls_back_to_the_original_list() {
+        let candidates = vec![track("a"), track("b"), track("c")];
+        let (excluded, empty, ages) = (HashSet::new(), HashSet::new(), HashMap::new());
+        let anchors = vec![track("anchor")];
+
+        let (failing, root1) = drift_engine(
+            "drift-fail",
+            Some(Arc::new(FixedJudge(Err("HTTP 529".into())))),
+        );
+        let ctx = drift_ctx(&excluded, &empty, &ages, &anchors);
+        assert_eq!(
+            failing.filter_drift(candidates.clone(), &ctx).await.len(),
+            3
+        );
+
+        let (greedy, root2) = drift_engine(
+            "drift-all",
+            Some(Arc::new(FixedJudge(Ok([0, 1, 2].into())))),
+        );
+        assert_eq!(greedy.filter_drift(candidates.clone(), &ctx).await.len(), 3);
+
+        let no_anchor = drift_ctx(&excluded, &empty, &ages, &[]);
+        let (picky, root3) =
+            drift_engine("drift-noanchor", Some(Arc::new(FixedJudge(Ok([0].into())))));
+        assert_eq!(picky.filter_drift(candidates, &no_anchor).await.len(), 3);
+
+        for root in [root1, root2, root3] {
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
 }

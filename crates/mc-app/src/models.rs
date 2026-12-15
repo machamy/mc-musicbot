@@ -275,6 +275,9 @@ pub struct QueueItem {
     pub loudness_profile: Option<serde_json::Value>, // 사용 안 하지만 round-trip 보존
 }
 
+/// 자동추천 곡의 요청자 표시. 재생 기록에는 요청 종류가 없어서 이 값으로 가른다.
+pub const AUTOPLAY_REQUESTER_DISPLAY: &str = "(자동추천)";
+
 impl QueueItem {
     pub fn new_user(track: TrackRef, requester: String, user_id: Option<u64>) -> Self {
         QueueItem {
@@ -292,7 +295,7 @@ impl QueueItem {
         QueueItem {
             id: uuid_like(),
             track,
-            requested_by_display: "(자동추천)".to_string(),
+            requested_by_display: AUTOPLAY_REQUESTER_DISPLAY.to_string(),
             requested_by_user_id: None,
             request_kind: PlaybackRequestKind::Autoplay,
             requested_at: chrono::Utc::now().to_rfc3339(),

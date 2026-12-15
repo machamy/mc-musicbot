@@ -17,9 +17,10 @@ use crate::player::autoplay::{AutoplayContext, AutoplayTuning};
  * 라디오를 통째로 다시 긁어서 10초 안팎이 든다. */
 const AUTOPLAY_OPTION_COUNT: usize = 10;
 use crate::player::coordinator::Coordinator;
+use crate::player::drift_filter::ANCHOR_LIMIT;
 use crate::player::manager::PlayerManager;
-use crate::remote::models::AutoplaySource;
 use crate::remote::AutoplayMode;
+use crate::remote::models::{AutoplaySource, RecentTrack};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -103,6 +104,8 @@ struct AutoplayPlan {
     salt: u64,
     /// `seeds` 가 실제로 나온 방식. 폴백 사슬을 타면 설정값과 다르다.
     mode: AutoplayMode,
+    /// 흐름 보정 필터의 기준 곡. 필터가 꺼져 있으면 늘 비어 있다(DB 를 안 본다).
+    anchors: Vec<TrackRef>,
 }
 
 impl AutoplayPlan {
@@ -115,6 +118,7 @@ impl AutoplayPlan {
             tuning: self.tuning,
             salt: self.salt,
             seed_mode: Some(self.mode),
+            anchors: &self.anchors,
         }
     }
 
@@ -176,6 +180,20 @@ fn build_autoplay_plan(app: &Arc<App>, guild_id: u64, state: &GuildPlayerState) 
         .map(|item| item.track.clone())
         .or_else(|| state.recent_tracks.first().cloned());
 
+    // 흐름 보정은 선택 기능이다. 꺼져 있으면 재생 기록을 한 번 더 읽지 않는다.
+    let anchors = if app.autoplay.drift.is_enabled() {
+        session_anchors(
+            state.current_item.as_ref(),
+            &state.upcoming,
+            &app.remote.list_recent(guild_id, ANCHOR_HISTORY_SCAN),
+            chrono::Utc::now(),
+            &seeds,
+            mode,
+        )
+    } else {
+        Vec::new()
+    };
+
     AutoplayPlan {
         seeds,
         fallback,
@@ -190,7 +208,63 @@ fn build_autoplay_plan(app: &Arc<App>, guild_id: u64, state: &GuildPlayerState) 
         },
         salt: app.player.reroll_salt(guild_id),
         mode,
+        anchors,
     }
+}
+
+/// 기준 곡을 찾을 때 훑어볼 재생 기록 수.
+const ANCHOR_HISTORY_SCAN: usize = 200;
+/// 이보다 오래된 재생 기록은 기준 곡으로 안 쓴다. 어제 세션의 취향이 오늘 섞이면 안 된다.
+const ANCHOR_MAX_AGE_HOURS: i64 = 12;
+
+/// 흐름 보정의 **기준 곡** (`drift_filter`).
+///
+/// 자동추천이 고른 곡은 기준이 될 수 없다 — 그게 바로 미끄러지는 원인이다. 그래서
+/// **사람이 고른 곡**만 모은다: 지금 곡·대기열 중 사람이 넣은 곡, 그다음 최근
+/// `ANCHOR_MAX_AGE_HOURS` 시간 안에 사람이 고른 재생 기록(최신순). 오래 자동 재생만 돌았다면
+/// 이게 곧 세션을 시작한 곡들이다.
+///
+/// 사람이 고른 곡이 하나도 없으면 `seed`·`genre` 모드는 그 시드 목록(사람이 등록한 것)을
+/// 기준으로 삼고, `recent` 모드는 빈 목록 — 기준이 없으면 필터를 안 돌린다.
+fn session_anchors(
+    current: Option<&QueueItem>,
+    upcoming: &[QueueItem],
+    history: &[RecentTrack],
+    now: chrono::DateTime<chrono::Utc>,
+    seeds: &[TrackRef],
+    mode: AutoplayMode,
+) -> Vec<TrackRef> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut anchors: Vec<TrackRef> = Vec::new();
+    let mut push = |track: &TrackRef, anchors: &mut Vec<TrackRef>| {
+        if anchors.len() < ANCHOR_LIMIT && seen.insert(track.cache_key().to_lowercase()) {
+            anchors.push(track.clone());
+        }
+    };
+    for item in current.into_iter().chain(upcoming.iter()) {
+        if item.request_kind == PlaybackRequestKind::User {
+            push(&item.track, &mut anchors);
+        }
+    }
+    for entry in history {
+        if entry.requested_by_display == AUTOPLAY_REQUESTER_DISPLAY {
+            continue;
+        }
+        let fresh = chrono::DateTime::parse_from_rfc3339(&entry.played_utc)
+            .map(|played| {
+                (now - played.with_timezone(&chrono::Utc)).num_hours() < ANCHOR_MAX_AGE_HOURS
+            })
+            .unwrap_or(false);
+        if fresh {
+            push(&entry.track, &mut anchors);
+        }
+    }
+    if anchors.is_empty() && mode != AutoplayMode::Recent {
+        for seed in seeds {
+            push(seed, &mut anchors);
+        }
+    }
+    anchors
 }
 
 /// 모드별 시드 목록 (§8.2). 엔진이 이 목록을 길드별 커서로 라운드로빈한다.
@@ -680,6 +754,51 @@ mod tests {
 
     fn ids(tracks: &[TrackRef]) -> Vec<&str> {
         tracks.iter().map(|t| t.content_id.as_str()).collect()
+    }
+
+    fn history(id: &str, requester: &str, hours_ago: i64) -> RecentTrack {
+        RecentTrack {
+            id: 0,
+            guild_id: 1,
+            track: track(id),
+            requested_by_user_id: None,
+            requested_by_display: requester.into(),
+            played_utc: (chrono::Utc::now() - chrono::Duration::hours(hours_ago)).to_rfc3339(),
+            end_reason: "completed".into(),
+        }
+    }
+
+    /// 흐름 보정의 기준 곡은 **사람이 고른 곡**뿐이다. 자동추천 곡과 오래된 기록은 빠진다.
+    #[test]
+    fn anchors_are_recent_human_picks_only() {
+        let current = QueueItem::new_autoplay(track("auto-now"));
+        let upcoming = vec![QueueItem::new_user(track("queued"), "철수".into(), Some(7))];
+        let history = vec![
+            history("auto-1", AUTOPLAY_REQUESTER_DISPLAY, 0),
+            history("start-2", "영희", 2),
+            history("queued", "철수", 3),
+            history("start-1", "영희", 3),
+            history("yesterday", "영희", 30),
+        ];
+        let anchors = session_anchors(
+            Some(&current),
+            &upcoming,
+            &history,
+            chrono::Utc::now(),
+            &[track("seed")],
+            AutoplayMode::Recent,
+        );
+        assert_eq!(ids(&anchors), vec!["queued", "start-2", "start-1"]);
+    }
+
+    /// 사람이 고른 곡이 없으면 `seed` 모드는 등록된 기준 곡을, `recent` 모드는 빈 목록(필터 안 돔)을 쓴다.
+    #[test]
+    fn anchors_fall_back_to_registered_seeds_except_in_recent_mode() {
+        let seeds: Vec<TrackRef> = (0..8).map(|i| track(&format!("s{i}"))).collect();
+        let now = chrono::Utc::now();
+        let seeded = session_anchors(None, &[], &[], now, &seeds, AutoplayMode::Seed);
+        assert_eq!(seeded.len(), ANCHOR_LIMIT);
+        assert!(session_anchors(None, &[], &[], now, &seeds, AutoplayMode::Recent).is_empty());
     }
 
     /// 최근 N곡: 지금 나오는 곡이 맨 앞이고 중복은 안 들어간다 (§8.2).

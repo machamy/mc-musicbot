@@ -220,10 +220,15 @@ impl App {
             cookie_file: global.cookie_file_path.clone(),
             retry_rounds: crate::media::ytdlp::retry_rounds(0),
         };
+        // 흐름 보정 필터 (선택). 기본은 꺼짐이고, 켜졌는지·키를 어디서 읽었는지만 찍는다(값은 안 찍는다).
+        let (drift, drift_status) =
+            crate::player::drift_filter::DriftFilter::from_env(&config.data_root);
+        log.info("Autoplay", &drift_status);
         let autoplay = Arc::new(AutoplayEngine {
             ytdlp: ytdlp.clone(),
             blacklist: blacklist.clone(),
             log: log.clone(),
+            drift,
         });
         let coordinator = Arc::new(Coordinator::new(virtual_guilds));
 
