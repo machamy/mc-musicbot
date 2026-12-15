@@ -328,6 +328,55 @@ API 키는 **키 파일이나 환경변수로만** 받습니다. 위에서부터
 
 실제 토큰 수는 제목 길이·언어에 따라 달라집니다. 정확한 사용량은 Claude Console의 사용량 화면에서 확인하세요.
 
+## 음성 비서 내부 API (선택 · 기본 꺼짐)
+
+같은 PC에서 도는 음성 비서가 "○○ 틀어 줘" 를 받아 곡을 대기열에 넣을 때 쓰는 내부 API입니다. 웹(`0.0.0.0:8693`)·터널과 섞지 않고 **`127.0.0.1` 에만 따로 리스너를 엽니다.**
+
+**켜는 법**
+
+1. 키 파일 `<dataRoot>/voice-api-key.secret` 에 32바이트 이상 무작위 문자열을 한 줄로 넣습니다(경로는 `MUSICBOT_VOICE_API_KEY_FILE` 로 바꿀 수 있음). 음성 비서도 같은 키를 씁니다.
+2. 허용 사용자 목록 `<dataRoot>/voice-api-allow.json` (경로: `MUSICBOT_VOICE_API_ALLOW_FILE`). **요청마다 다시 읽어서** 고치면 재시작 없이 바로 먹습니다. 없거나 깨졌으면 전부 거부합니다.
+   ```json
+   { "guilds": { "<guild_id>": ["<user_id>", "<user_id>"] } }
+   ```
+3. `MUSICBOT_VOICE_API=1` (포트는 `MUSICBOT_VOICE_API_PORT`, 기본 `8695`) 로 기동합니다. 기동 로그에 `음성 비서 내부 API: 켜짐 (http://127.0.0.1:8695/internal/voice/play, 루프백 전용)` 이 보이면 켜진 것입니다. 키 값은 찍지 않습니다.
+
+**요청** — `POST /internal/voice/play`, 본문 JSON (ID는 문자열 권장, 숫자도 받음)
+
+```json
+{ "guild_id": "…", "user_id": "…", "voice_channel_id": "…", "query": "아이유 밤편지", "request_id": "uuid", "ts": 1800000000 }
+```
+
+헤더 두 개를 붙입니다.
+
+```
+X-Voice-Timestamp: <ts 와 같은 unix 초>
+X-Voice-Signature: hex(HMAC-SHA256(key, "v1:" + <X-Voice-Timestamp> + ":" + <보낸 본문 바이트 그대로>))
+```
+
+서명 비교는 상수 시간이고, 타임스탬프가 30초 넘게 어긋나거나 같은 `request_id` 를 다시 쓰면 거부합니다. 통과하면 허용 목록 → 사용자당 10초 1회 → 요청자가 실제로 그 음성 채널에 있는지 → 봇 위치(없으면 요청자 채널로 들어감, **다른 채널이면 옮기지 않고 거부**) → 서버 승인·정지·`곡 담기` 권한 규칙 → yt-dlp 단곡 검색 → 차단 목록·곡 길이·중복·대기열 한도(웹 리모컨과 같은 판정) 순으로 보고 대기열 끝에 넣습니다. 바로 재생은 없습니다. 알림 채널이 기록돼 있으면 `🎵 @사람 음성 요청: 곡명` 한 줄을 남깁니다(멘션 알림은 울리지 않음).
+
+**응답** — 성공 `200 {"ok":true,"title","durationSeconds","queuePosition","itemId","joined"}`, 실패 `{"ok":false,"code","message"}`:
+
+| code | HTTP | 뜻 |
+|------|------|----|
+| `unauthorized` | 401 | 서명 없음·틀림, 헤더와 본문 `ts` 불일치 |
+| `expired` | 401 | 타임스탬프가 ±30초 밖 |
+| `replayed` | 409 | 이미 쓴 `request_id` |
+| `bad_request` | 400 | 본문 형식 오류(필드 누락, `query` 1~200자 아님 등) |
+| `not_allowed` | 403 | 허용 목록에 없음 |
+| `rate_limited` | 429 | 10초 안에 다시 부름 (`retryAfterSeconds` 포함) |
+| `guild_unavailable` | 403 | 봇이 서버에 없거나 서버가 승인 전 |
+| `not_in_voice` | 409 | 요청자가 그 음성 채널에 없음 |
+| `other_channel` | 409 | 봇이 다른 음성 채널에 있음 |
+| `suspended` | 403 | 대기열(또는 전체) 정지 중 |
+| `forbidden` | 403 | 서버의 `곡 담기` 권한 규칙에 막힘 |
+| `not_found` | 404 | 검색 결과 없음(재생목록 링크도 여기) |
+| `blocked` | 422 | 차단 목록에 걸림 |
+| `too_long` | 422 | 서버 곡 길이 제한 초과 |
+| `duplicate` | 409 | 이미 재생 중이거나 대기열에 있음 |
+| `queue_full` | 409 | 서버·1인 대기열 한도 |
+
 ---
 
 ## 웹 관리자 패널

@@ -1110,10 +1110,31 @@ fn audit_failure(
     target: Option<&str>,
     reason: &str,
 ) {
-    let _ = state.app.remote.add_audit(
+    audit_failure_as(
+        state,
         guild_id,
         session.user_id,
         &session.display_name,
+        action,
+        target,
+        reason,
+    );
+}
+
+/// 세션 없이 들어온 요청(음성 비서 내부 API)도 같은 활동 로그에 남긴다.
+pub(super) fn audit_failure_as(
+    state: &WebState,
+    guild_id: u64,
+    user_id: u64,
+    display_name: &str,
+    action: &str,
+    target: Option<&str>,
+    reason: &str,
+) {
+    let _ = state.app.remote.add_audit(
+        guild_id,
+        user_id,
+        display_name,
         action,
         target,
         None,
@@ -1131,10 +1152,31 @@ fn audit_ok(
     target: Option<&str>,
     after: Option<&str>,
 ) {
-    let id = state.app.remote.add_audit(
+    audit_ok_as(
+        state,
         guild_id,
         session.user_id,
         &session.display_name,
+        action,
+        target,
+        after,
+    );
+}
+
+/// [`audit_ok`] 의 세션 없는 판. 음성 비서 내부 API 가 쓴다.
+pub(super) fn audit_ok_as(
+    state: &WebState,
+    guild_id: u64,
+    user_id: u64,
+    display_name: &str,
+    action: &str,
+    target: Option<&str>,
+    after: Option<&str>,
+) {
+    let id = state.app.remote.add_audit(
+        guild_id,
+        user_id,
+        display_name,
         action,
         target,
         None,
@@ -1422,7 +1464,7 @@ fn to_oauth_guilds(rows: Vec<DiscordGuildResponse>) -> Vec<OAuthGuild> {
         .collect()
 }
 
-fn bot_in_guild(state: &WebState, guild_id: u64) -> bool {
+pub(super) fn bot_in_guild(state: &WebState, guild_id: u64) -> bool {
     state
         .app
         .discord_cache
@@ -1431,7 +1473,7 @@ fn bot_in_guild(state: &WebState, guild_id: u64) -> bool {
         .is_some()
 }
 
-fn is_owner_user(state: &WebState, user_id: u64) -> bool {
+pub(super) fn is_owner_user(state: &WebState, user_id: u64) -> bool {
     state
         .app
         .owner_user_ids
@@ -2384,7 +2426,7 @@ const OURS_CHART_LIMIT: usize = 50;
 ///
 /// 예전 코드는 `max_queue_per_guild.max(1)` 처럼 클램프를 걸어서 `0` 이 조용히 `1` 이 됐다.
 /// 그러면 화면에는 "무제한"이라고 뜨는데 서버는 한 곡만 받는 최악의 조합이 된다.
-fn limit_blocks(limit: i32, would_be: usize) -> bool {
+pub(super) fn limit_blocks(limit: i32, would_be: usize) -> bool {
     as_limit(limit).is_some_and(|limit| would_be > limit as usize)
 }
 
@@ -2410,7 +2452,7 @@ const MAX_TRACK_SECONDS_CEILING: i32 = 86_400;
 const AUDIT_RETENTION_DAYS_CEILING: i32 = 3650;
 
 /// 길이 상한. `0` 이면 아무 곡이나 담을 수 있다 (§23.1).
-fn track_too_long(max_seconds: i32, track: &TrackRef) -> bool {
+pub(super) fn track_too_long(max_seconds: i32, track: &TrackRef) -> bool {
     as_limit(max_seconds).is_some_and(|max| {
         track
             .duration
@@ -2993,7 +3035,7 @@ pub fn spawn_queue_broadcast(state: &Arc<WebState>, guild_id: u64) {
 }
 
 /// 대기열 전체를 한 프레임으로 밀어 준다. 클라이언트는 FLIP으로 자리를 옮긴다.
-async fn broadcast_queue(state: &Arc<WebState>, guild_id: u64) {
+pub(super) async fn broadcast_queue(state: &Arc<WebState>, guild_id: u64) {
     let player = state.app.player.get_state(guild_id).await;
     let settings = state.app.remote.load_guild_settings(guild_id);
     let mut scores = state.app.remote.queue_scores(guild_id);

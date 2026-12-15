@@ -1,0 +1,1361 @@
+//! 음성 비서 내부 재생 API — `POST /internal/voice/play` 하나.
+//!
+//! **같은 PC 의 음성 비서만 부르는 길이다.** 웹(`0.0.0.0:8693`)·Cloudflare 터널과 섞지 않으려고
+//! 루프백(`127.0.0.1`)에만 따로 리스너를 연다. 바깥 라우터에 붙이면 `host_scope_guard` ·
+//! 터널 경로를 하나라도 잘못 건드리는 순간 인터넷에서 곡을 넣을 수 있게 된다.
+//!
+//! **기본은 꺼짐이다.** `MUSICBOT_VOICE_API=1` 이고 키 파일이 있을 때만 뜬다.
+//!
+//! 인증은 공유 비밀 키의 HMAC-SHA256 서명이다.
+//!
+//! ```text
+//! X-Voice-Timestamp: <unix 초>
+//! X-Voice-Signature: hex(HMAC_SHA256(key, "v1:" + <timestamp> + ":" + <원문 본문 바이트>))
+//! ```
+//!
+//! 서명이 맞아도 타임스탬프가 30초 넘게 어긋나거나 같은 `request_id` 를 다시 쓰면 거부한다.
+//! 서명이 통과한 뒤에도 **길드별 허용 사용자 목록**(매 요청마다 파일을 다시 읽는다)·
+//! 기존 승인/정지/권한 규칙·사용자당 속도 제한을 차례로 거친다.
+//!
+//! 곡 처리는 디스코드 `/재생` 과 같은 길이다 — `resolve_input` 으로 한 곡을 찾고,
+//! 웹 `api_enqueue` 와 같은 차단·길이·중복·대기열 한도를 본 뒤 `QueueItem::new_user`
+//! (실제 요청자 ID)로 넣고 `sync_guild` 한다. 봇이 음성에 없으면 요청자 채널로 들어가고,
+//! **다른 채널에 있으면 옮기지 않고 거부한다.** 바로 재생은 없다.
+
+use super::WebState;
+use crate::models::{GuildPlayerState, QueueItem, TrackRef};
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::{ConnectInfo, DefaultBodyLimit, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use futures_util::future::BoxFuture;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// 켜는 스위치. `1`/`true`/`on` 이면 켠다.
+pub const ENV_ENABLE: &str = "MUSICBOT_VOICE_API";
+/// 루프백 포트. 없으면 [`DEFAULT_PORT`].
+pub const ENV_PORT: &str = "MUSICBOT_VOICE_API_PORT";
+/// 키 파일 경로를 바꿀 때. 없으면 `<data_root>/voice-api-key.secret`.
+/// **키 값 자체를 환경변수로 받지 않는다** — 프로세스 목록·덤프에 남는다.
+pub const ENV_KEY_FILE: &str = "MUSICBOT_VOICE_API_KEY_FILE";
+pub const DEFAULT_KEY_FILE: &str = "voice-api-key.secret";
+/// 허용 사용자 목록 파일 경로를 바꿀 때. 없으면 `<data_root>/voice-api-allow.json`.
+pub const ENV_ALLOW_FILE: &str = "MUSICBOT_VOICE_API_ALLOW_FILE";
+pub const DEFAULT_ALLOW_FILE: &str = "voice-api-allow.json";
+pub const DEFAULT_PORT: u16 = 8695;
+pub const PLAY_PATH: &str = "/internal/voice/play";
+pub const HEADER_TIMESTAMP: &str = "x-voice-timestamp";
+pub const HEADER_SIGNATURE: &str = "x-voice-signature";
+
+/// 이보다 짧은 키는 받지 않는다(바이트 수). 32자 무작위 문자열이면 충분하다.
+const MIN_KEY_BYTES: usize = 32;
+/// 타임스탬프 허용 오차.
+const MAX_SKEW: Duration = Duration::from_secs(30);
+/// 같은 사람이 이 간격 안에 다시 부르면 거부한다.
+const RATE_INTERVAL: Duration = Duration::from_secs(10);
+const MAX_BODY_BYTES: usize = 8 * 1024;
+const MAX_QUERY_CHARS: usize = 200;
+const MAX_REQUEST_ID_CHARS: usize = 128;
+
+// ───────────────────────── 서명 ─────────────────────────
+
+/// RFC 2104 HMAC-SHA256. 의존성을 늘리지 않으려고 `sha2` 위에 직접 짰다(블록 64바이트).
+fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+    const BLOCK: usize = 64;
+    let mut block = [0u8; BLOCK];
+    if key.len() > BLOCK {
+        block[..32].copy_from_slice(&Sha256::digest(key));
+    } else {
+        block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Sha256::new();
+    inner.update(block.map(|byte| byte ^ 0x36));
+    inner.update(message);
+    let inner = inner.finalize();
+    let mut outer = Sha256::new();
+    outer.update(block.map(|byte| byte ^ 0x5c));
+    outer.update(inner);
+    outer.finalize().into()
+}
+
+/// 길이가 같으면 내용과 무관하게 같은 시간이 걸리는 비교.
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    left.iter()
+        .zip(right)
+        .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+        == 0
+}
+
+fn signing_input(timestamp: &str, body: &[u8]) -> Vec<u8> {
+    let mut input = Vec::with_capacity(body.len() + timestamp.len() + 4);
+    input.extend_from_slice(b"v1:");
+    input.extend_from_slice(timestamp.as_bytes());
+    input.push(b':');
+    input.extend_from_slice(body);
+    input
+}
+
+/// 보내는 쪽이 붙일 서명(소문자 hex). 음성 비서가 같은 식을 쓴다 — 여기서는 시험만 부른다.
+#[cfg(test)]
+fn sign(key: &[u8], timestamp: &str, body: &[u8]) -> String {
+    hmac_sha256(key, &signing_input(timestamp, body))
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn decode_hex(value: &str) -> Option<Vec<u8>> {
+    let value = value.trim();
+    if !value.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..value.len())
+        .step_by(2)
+        .map(|index| u8::from_str_radix(value.get(index..index + 2)?, 16).ok())
+        .collect()
+}
+
+// ───────────────────────── 요청·거부 ─────────────────────────
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlayRequest {
+    pub guild_id: u64,
+    pub user_id: u64,
+    pub voice_channel_id: u64,
+    pub query: String,
+    pub request_id: String,
+    pub ts: i64,
+}
+
+/// Discord ID 는 JS 안전 정수를 넘으니 문자열로도 받는다.
+fn id_field(body: &Value, key: &str) -> Result<u64, VoiceError> {
+    let value = body
+        .get(key)
+        .ok_or_else(|| VoiceError::BadRequest(format!("{key} 가 없어요.")))?;
+    let parsed = match value {
+        Value::String(text) => text.trim().parse().ok(),
+        Value::Number(number) => number.as_u64(),
+        _ => None,
+    };
+    parsed
+        .filter(|id| *id != 0)
+        .ok_or_else(|| VoiceError::BadRequest(format!("{key} 가 올바른 ID 가 아니에요.")))
+}
+
+fn parse_request(body: &[u8]) -> Result<PlayRequest, VoiceError> {
+    let value: Value = serde_json::from_slice(body)
+        .map_err(|_| VoiceError::BadRequest("본문이 JSON 이 아니에요.".into()))?;
+    let text = |key: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string()
+    };
+    let query = text("query");
+    if query.is_empty() || query.chars().count() > MAX_QUERY_CHARS {
+        return Err(VoiceError::BadRequest(format!(
+            "query 는 1~{MAX_QUERY_CHARS}자여야 해요."
+        )));
+    }
+    let request_id = text("request_id");
+    if request_id.is_empty() || request_id.chars().count() > MAX_REQUEST_ID_CHARS {
+        return Err(VoiceError::BadRequest(format!(
+            "request_id 는 1~{MAX_REQUEST_ID_CHARS}자여야 해요."
+        )));
+    }
+    let ts = match value.get("ts") {
+        Some(Value::Number(number)) => number.as_i64(),
+        Some(Value::String(text)) => text.trim().parse().ok(),
+        _ => None,
+    }
+    .ok_or_else(|| VoiceError::BadRequest("ts 가 없어요.".into()))?;
+    Ok(PlayRequest {
+        guild_id: id_field(&value, "guild_id")?,
+        user_id: id_field(&value, "user_id")?,
+        voice_channel_id: id_field(&value, "voice_channel_id")?,
+        query,
+        request_id,
+        ts,
+    })
+}
+
+/// 거부 사유. `code()` 가 음성 비서와 맞춘 계약이다 — 바꾸면 그쪽도 같이 바꾼다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VoiceError {
+    /// 서명 없음·틀림·헤더와 본문 타임스탬프 불일치.
+    Unauthorized,
+    /// 타임스탬프가 허용 오차 밖.
+    Expired,
+    /// 같은 `request_id` 재사용.
+    Replayed,
+    BadRequest(String),
+    /// 허용 사용자 목록에 없음.
+    NotAllowed,
+    RateLimited { retry_after_secs: u64 },
+    /// 봇이 그 서버에 없거나 서버가 승인되지 않음.
+    GuildUnavailable(String),
+    /// 요청자가 음성 채널에 없거나, 보낸 채널이 실제 채널과 다름.
+    NotInVoice,
+    /// 봇이 이미 다른 음성 채널에 있다. 옮기지 않는다.
+    OtherChannel,
+    Suspended(String),
+    /// 서버 권한 규칙(곡 담기)에 막힘.
+    Forbidden(String),
+    NotFound(String),
+    Blocked(String),
+    TooLong { max_seconds: i32 },
+    Duplicate,
+    QueueFull(String),
+}
+
+impl VoiceError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Unauthorized => "unauthorized",
+            Self::Expired => "expired",
+            Self::Replayed => "replayed",
+            Self::BadRequest(_) => "bad_request",
+            Self::NotAllowed => "not_allowed",
+            Self::RateLimited { .. } => "rate_limited",
+            Self::GuildUnavailable(_) => "guild_unavailable",
+            Self::NotInVoice => "not_in_voice",
+            Self::OtherChannel => "other_channel",
+            Self::Suspended(_) => "suspended",
+            Self::Forbidden(_) => "forbidden",
+            Self::NotFound(_) => "not_found",
+            Self::Blocked(_) => "blocked",
+            Self::TooLong { .. } => "too_long",
+            Self::Duplicate => "duplicate",
+            Self::QueueFull(_) => "queue_full",
+        }
+    }
+
+    pub fn status(&self) -> StatusCode {
+        match self {
+            Self::Unauthorized | Self::Expired => StatusCode::UNAUTHORIZED,
+            Self::BadRequest(_) => StatusCode::BAD_REQUEST,
+            Self::NotAllowed
+            | Self::GuildUnavailable(_)
+            | Self::Suspended(_)
+            | Self::Forbidden(_) => StatusCode::FORBIDDEN,
+            Self::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
+            Self::NotFound(_) => StatusCode::NOT_FOUND,
+            Self::Blocked(_) | Self::TooLong { .. } => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::Replayed
+            | Self::NotInVoice
+            | Self::OtherChannel
+            | Self::Duplicate
+            | Self::QueueFull(_) => StatusCode::CONFLICT,
+        }
+    }
+
+    /// 사람에게 읽어 줄 수 있는 한 문장.
+    pub fn message(&self) -> String {
+        match self {
+            Self::Unauthorized => "서명이 없거나 틀렸어요.".into(),
+            Self::Expired => "요청 시각이 너무 오래됐어요.".into(),
+            Self::Replayed => "이미 처리한 요청이에요.".into(),
+            Self::BadRequest(reason)
+            | Self::GuildUnavailable(reason)
+            | Self::Suspended(reason)
+            | Self::Forbidden(reason)
+            | Self::NotFound(reason)
+            | Self::Blocked(reason)
+            | Self::QueueFull(reason) => reason.clone(),
+            Self::NotAllowed => "음성 요청이 허용된 사용자가 아니에요.".into(),
+            Self::RateLimited { retry_after_secs } => {
+                format!("너무 자주 불렀어요. {retry_after_secs}초 뒤에 다시 해 주세요.")
+            }
+            Self::NotInVoice => "먼저 음성 채널에 들어가 주세요.".into(),
+            Self::OtherChannel => "봇이 다른 음성 채널에서 재생 중이에요.".into(),
+            Self::TooLong { max_seconds } => format!("허용 곡 길이({max_seconds}초)를 넘었어요."),
+            Self::Duplicate => "이미 지금 재생 중이거나 대기열에 있는 곡이에요.".into(),
+        }
+    }
+
+    fn into_response(self) -> Response {
+        let mut body = json!({
+            "ok": false,
+            "code": self.code(),
+            "message": self.message(),
+        });
+        if let Self::RateLimited { retry_after_secs } = &self {
+            body["retryAfterSeconds"] = json!(retry_after_secs);
+        }
+        (self.status(), axum::Json(body)).into_response()
+    }
+}
+
+/// 담긴 결과.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Queued {
+    pub item_id: String,
+    pub title: String,
+    pub duration_seconds: Option<u64>,
+    pub queue_position: Option<usize>,
+    /// 이번 요청으로 봇이 요청자 채널에 들어갔는가.
+    pub joined: bool,
+}
+
+// ───────────────────────── 문지기 ─────────────────────────
+
+/// 서명·재사용·허용 목록·속도 제한. 디스코드와 무관한 부분이라 그대로 시험한다.
+pub struct VoiceGate {
+    key: Vec<u8>,
+    allow_file: PathBuf,
+    seen_requests: Mutex<HashMap<String, Instant>>,
+    last_request: Mutex<HashMap<(u64, u64), Instant>>,
+    /// 봇 채널 확인부터 합류·담기까지를 한 줄로 세운다. 서로 다른 채널의 두 요청이
+    /// 동시에 "봇이 없다" 를 보고 각자 봇을 끌어가는 일을 막는다.
+    commit_lock: tokio::sync::Mutex<()>,
+}
+
+impl std::fmt::Debug for VoiceGate {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // 키는 절대 찍지 않는다.
+        formatter
+            .debug_struct("VoiceGate")
+            .field("allow_file", &self.allow_file)
+            .finish_non_exhaustive()
+    }
+}
+
+impl VoiceGate {
+    pub fn new(key: Vec<u8>, allow_file: PathBuf) -> Self {
+        Self {
+            key,
+            allow_file,
+            seen_requests: Mutex::new(HashMap::new()),
+            last_request: Mutex::new(HashMap::new()),
+            commit_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    /// 서명 → 본문 → 타임스탬프 → 재사용 순. 서명이 맞기 전에는 본문을 믿지 않는다.
+    fn verify(
+        &self,
+        timestamp: Option<&str>,
+        signature: Option<&str>,
+        body: &[u8],
+        now_unix: i64,
+        now: Instant,
+    ) -> Result<PlayRequest, VoiceError> {
+        let timestamp = timestamp.map(str::trim).ok_or(VoiceError::Unauthorized)?;
+        let given = signature
+            .and_then(decode_hex)
+            .ok_or(VoiceError::Unauthorized)?;
+        let expected = hmac_sha256(&self.key, &signing_input(timestamp, body));
+        if !constant_time_eq(&given, &expected) {
+            return Err(VoiceError::Unauthorized);
+        }
+        let header_ts: i64 = timestamp.parse().map_err(|_| VoiceError::Unauthorized)?;
+        let request = parse_request(body)?;
+        if request.ts != header_ts {
+            return Err(VoiceError::Unauthorized);
+        }
+        if now_unix.abs_diff(header_ts) > MAX_SKEW.as_secs() {
+            return Err(VoiceError::Expired);
+        }
+        let mut seen = self.seen_requests.lock().unwrap();
+        // 허용 오차 두 배가 지난 ID 는 어차피 타임스탬프에서 걸린다.
+        seen.retain(|_, at| now.duration_since(*at) <= MAX_SKEW * 2);
+        if seen.contains_key(&request.request_id) {
+            return Err(VoiceError::Replayed);
+        }
+        seen.insert(request.request_id.clone(), now);
+        Ok(request)
+    }
+
+    /// 매 요청마다 파일을 다시 읽는다 — 목록을 고치면 재시작 없이 바로 먹는다.
+    fn check_allowed(&self, guild_id: u64, user_id: u64) -> Result<(), VoiceError> {
+        match load_allow_list(&self.allow_file) {
+            Ok(list) if list.get(&guild_id).is_some_and(|users| users.contains(&user_id)) => {
+                Ok(())
+            }
+            _ => Err(VoiceError::NotAllowed),
+        }
+    }
+
+    fn take_rate(&self, guild_id: u64, user_id: u64, now: Instant) -> Result<(), VoiceError> {
+        let mut last = self.last_request.lock().unwrap();
+        last.retain(|_, at| now.duration_since(*at) < RATE_INTERVAL);
+        if let Some(at) = last.get(&(guild_id, user_id)) {
+            let left = RATE_INTERVAL.saturating_sub(now.duration_since(*at));
+            return Err(VoiceError::RateLimited {
+                retry_after_secs: left.as_secs().max(1),
+            });
+        }
+        last.insert((guild_id, user_id), now);
+        Ok(())
+    }
+}
+
+/// `{"guilds": {"<guild_id>": ["<user_id>", ...]}}`. ID 는 문자열·숫자 둘 다 받는다.
+fn load_allow_list(path: &Path) -> Result<HashMap<u64, Vec<u64>>, String> {
+    let text = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
+    let text = text.trim_start_matches('\u{feff}');
+    let value: Value = serde_json::from_str(text).map_err(|error| error.to_string())?;
+    let guilds = value
+        .get("guilds")
+        .and_then(Value::as_object)
+        .ok_or("guilds 객체가 없어요.")?;
+    let as_id = |value: &Value| match value {
+        Value::String(text) => text.trim().parse::<u64>().ok(),
+        Value::Number(number) => number.as_u64(),
+        _ => None,
+    };
+    Ok(guilds
+        .iter()
+        .filter_map(|(guild, users)| {
+            let guild = guild.trim().parse::<u64>().ok()?;
+            let users = users.as_array()?.iter().filter_map(as_id).collect();
+            Some((guild, users))
+        })
+        .collect())
+}
+
+// ───────────────────────── 디스코드 쪽 ─────────────────────────
+
+/// 디스코드·플레이어와 닿는 부분. 실제로는 [`AppVoiceHost`], 시험에서는 가짜를 꽂는다.
+pub trait VoiceHost: Send + Sync {
+    /// 요청자가 **지금** 들어가 있는 음성 채널(게이트웨이 캐시).
+    fn requester_channel(&self, guild_id: u64, user_id: u64) -> Option<u64>;
+    /// 봇이 실제로 연결된 음성 채널(songbird 라이브 연결).
+    fn bot_channel(&self, guild_id: u64) -> BoxFuture<'_, Option<u64>>;
+    /// 서버 승인·정지·곡 담기 권한 규칙.
+    fn check_access(&self, guild_id: u64, user_id: u64) -> Result<(), VoiceError>;
+    fn resolve<'a>(&'a self, query: &'a str) -> BoxFuture<'a, Result<TrackRef, VoiceError>>;
+    /// 차단·길이·중복·대기열 한도.
+    fn admit<'a>(
+        &'a self,
+        guild_id: u64,
+        user_id: u64,
+        track: &'a TrackRef,
+    ) -> BoxFuture<'a, Result<(), VoiceError>>;
+    /// `join` 이 있으면 그 채널에 먼저 묶고, 대기열에 넣고 재생을 맞춘다.
+    fn commit(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        track: TrackRef,
+        join: Option<u64>,
+    ) -> BoxFuture<'_, Queued>;
+}
+
+/// 봇이 어디 있든 요청자 채널과 맞춰 본다. 다른 채널이면 거부, 없으면 합류할 채널.
+fn plan_join(bot: Option<u64>, requester: u64) -> Result<Option<u64>, VoiceError> {
+    match bot {
+        Some(channel) if channel == requester => Ok(None),
+        Some(_) => Err(VoiceError::OtherChannel),
+        None => Ok(Some(requester)),
+    }
+}
+
+/// 요청 하나의 전체 판정. HTTP 와 시계를 떼어 내 시험이 그대로 부른다.
+pub async fn handle_play(
+    gate: &VoiceGate,
+    host: &dyn VoiceHost,
+    timestamp: Option<&str>,
+    signature: Option<&str>,
+    body: &[u8],
+    now_unix: i64,
+    now: Instant,
+) -> Result<Queued, VoiceError> {
+    let request = gate.verify(timestamp, signature, body, now_unix, now)?;
+    let (guild_id, user_id) = (request.guild_id, request.user_id);
+    gate.check_allowed(guild_id, user_id)?;
+    gate.take_rate(guild_id, user_id, now)?;
+    // 음성 비서가 본 채널과 디스코드가 아는 채널이 다르면 받지 않는다.
+    if host.requester_channel(guild_id, user_id) != Some(request.voice_channel_id) {
+        return Err(VoiceError::NotInVoice);
+    }
+    // 느린 검색 전에 한 번 거른다. 확정은 아래 잠금 안에서 다시 본다.
+    plan_join(host.bot_channel(guild_id).await, request.voice_channel_id)?;
+    host.check_access(guild_id, user_id)?;
+    let track = host.resolve(&request.query).await?;
+
+    let _serial = gate.commit_lock.lock().await;
+    let join = plan_join(host.bot_channel(guild_id).await, request.voice_channel_id)?;
+    host.admit(guild_id, user_id, &track).await?;
+    Ok(host.commit(guild_id, user_id, track, join).await)
+}
+
+/// 웹 `api_enqueue` 와 같은 길이·중복·한도 판정. `0` 은 무제한이다(§23.1).
+pub(crate) fn admission(
+    track: &TrackRef,
+    player: &GuildPlayerState,
+    user_id: u64,
+    max_track_seconds: i32,
+    max_queue_per_guild: i32,
+    max_queue_per_user: i32,
+) -> Result<(), VoiceError> {
+    if super::remote::track_too_long(max_track_seconds, track) {
+        return Err(VoiceError::TooLong {
+            max_seconds: max_track_seconds,
+        });
+    }
+    let cache_key = track.cache_key();
+    if player
+        .current_item
+        .iter()
+        .chain(player.upcoming.iter())
+        .any(|item| item.track.cache_key() == cache_key)
+    {
+        return Err(VoiceError::Duplicate);
+    }
+    let user_count = player
+        .upcoming
+        .iter()
+        .filter(|item| item.requested_by_user_id == Some(user_id))
+        .count();
+    if super::remote::limit_blocks(max_queue_per_user, user_count + 1) {
+        return Err(VoiceError::QueueFull(format!(
+            "한 사람이 담을 수 있는 {max_queue_per_user}곡을 다 채웠어요."
+        )));
+    }
+    if super::remote::limit_blocks(max_queue_per_guild, player.upcoming.len() + 1) {
+        return Err(VoiceError::QueueFull(format!(
+            "서버 대기열 {max_queue_per_guild}곡이 꽉 찼어요."
+        )));
+    }
+    Ok(())
+}
+
+/// 실제 봇에 붙는 판.
+pub struct AppVoiceHost {
+    pub state: Arc<WebState>,
+}
+
+impl AppVoiceHost {
+    /// 캐시에서 이 사람의 멤버 정보 — 특권 인텐트가 없으면 음성 상태에 실린 것으로 대신한다.
+    fn member(&self, guild_id: u64, user_id: u64) -> Option<serenity::all::Member> {
+        use serenity::all::{GuildId, UserId};
+        let cache = self.state.app.discord_cache.get()?;
+        let guild = cache.guild(GuildId::new(guild_id))?;
+        let user = UserId::new(user_id);
+        guild.members.get(&user).cloned().or_else(|| {
+            guild
+                .voice_states
+                .get(&user)
+                .and_then(|voice| voice.member.clone())
+        })
+    }
+
+    fn display_name(&self, guild_id: u64, user_id: u64) -> String {
+        self.member(guild_id, user_id)
+            .map(|member| member.display_name().to_string())
+            .unwrap_or_else(|| "음성 요청".into())
+    }
+
+    /// 서버 관리자 판정 — 리모컨 멤버 목록과 같은 식(소유자·ADMINISTRATOR·MANAGE_GUILD·관리자 역할).
+    fn member_context(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        settings: &crate::remote::RemoteGuildSettings,
+    ) -> (super::remote::MemberContext, bool) {
+        use serenity::all::{GuildId, Permissions, RoleId};
+        let member = self.member(guild_id, user_id);
+        let roles_known = member.is_some();
+        let role_ids: Vec<u64> = member
+            .as_ref()
+            .map(|member| member.roles.iter().map(|role| role.get()).collect())
+            .unwrap_or_default();
+        let guild_admin = self
+            .state
+            .app
+            .discord_cache
+            .get()
+            .and_then(|cache| cache.guild(GuildId::new(guild_id)))
+            .is_some_and(|guild| {
+                guild.owner_id.get() == user_id
+                    || role_ids.iter().chain(std::iter::once(&guild_id)).any(|role| {
+                        guild.roles.get(&RoleId::new(*role)).is_some_and(|role| {
+                            role.permissions.contains(Permissions::ADMINISTRATOR)
+                                || role.permissions.contains(Permissions::MANAGE_GUILD)
+                        })
+                    })
+            });
+        let is_admin = super::remote::is_owner_user(&self.state, user_id)
+            || guild_admin
+            || role_ids
+                .iter()
+                .any(|role| settings.manager_roles().contains(role));
+        (
+            super::remote::MemberContext {
+                is_admin,
+                // 요청자 채널 = 봇 채널(또는 봇이 곧 그 채널로 들어간다)은 위에서 이미 확인했다.
+                same_voice_channel: true,
+                bot_in_voice: true,
+                role_ids,
+            },
+            roles_known,
+        )
+    }
+}
+
+impl VoiceHost for AppVoiceHost {
+    fn requester_channel(&self, guild_id: u64, user_id: u64) -> Option<u64> {
+        use serenity::all::{GuildId, UserId};
+        let cache = self.state.app.discord_cache.get()?;
+        let guild = cache.guild(GuildId::new(guild_id))?;
+        guild
+            .voice_states
+            .get(&UserId::new(user_id))
+            .and_then(|voice| voice.channel_id)
+            .map(|channel| channel.get())
+    }
+
+    fn bot_channel(&self, guild_id: u64) -> BoxFuture<'_, Option<u64>> {
+        Box::pin(crate::commands::handlers::bot_live_voice_channel(
+            &self.state.app,
+            guild_id,
+        ))
+    }
+
+    fn check_access(&self, guild_id: u64, user_id: u64) -> Result<(), VoiceError> {
+        use crate::remote::SuspensionScope;
+        let app = &self.state.app;
+        if !super::remote::bot_in_guild(&self.state, guild_id) {
+            return Err(VoiceError::GuildUnavailable("봇이 이 Discord 서버에 없어요.".into()));
+        }
+        if !super::remote::is_owner_user(&self.state, user_id) {
+            let approval = app
+                .remote
+                .guild_approval(guild_id)
+                .map(|row| row.status)
+                .unwrap_or_default();
+            if !approval.is_usable() {
+                return Err(VoiceError::GuildUnavailable(approval.reason().into()));
+            }
+        }
+        if let Some(hit) = app
+            .remote
+            .active_suspensions(guild_id, user_id)
+            .into_iter()
+            .find(|item| matches!(item.scope, SuspensionScope::Queue | SuspensionScope::All))
+        {
+            return Err(VoiceError::Suspended(format!(
+                "{} 정지 중이에요.{}",
+                hit.scope.label(),
+                hit.reason
+                    .as_deref()
+                    .map(|reason| format!(" 사유: {reason}"))
+                    .unwrap_or_default()
+            )));
+        }
+        let settings = app.remote.load_guild_settings(guild_id);
+        let (member, roles_known) = self.member_context(guild_id, user_id, &settings);
+        let rule = settings.search_rule;
+        if super::remote::permission_allowed("search", rule, &settings, &member) {
+            return Ok(());
+        }
+        Err(VoiceError::Forbidden(if !roles_known && rule.needs_roles() {
+            "역할을 확인하지 못해 곡 담기 권한을 판정할 수 없어요.".into()
+        } else {
+            "이 서버에서 대기열에 곡을 담을 권한이 없어요.".into()
+        }))
+    }
+
+    fn resolve<'a>(&'a self, query: &'a str) -> BoxFuture<'a, Result<TrackRef, VoiceError>> {
+        use crate::commands::handlers::{ResolveOutcome, resolve_input};
+        Box::pin(async move {
+            match resolve_input(&self.state.app, query).await {
+                Ok(ResolveOutcome::Single(mut track)) => {
+                    track.ensure_source_url();
+                    Ok(track)
+                }
+                Ok(ResolveOutcome::Collection(_)) => Err(VoiceError::NotFound(
+                    "재생목록은 음성 요청으로 담을 수 없어요. 한 곡을 말해 주세요.".into(),
+                )),
+                Err(reason) => Err(VoiceError::NotFound(reason)),
+            }
+        })
+    }
+
+    fn admit<'a>(
+        &'a self,
+        guild_id: u64,
+        user_id: u64,
+        track: &'a TrackRef,
+    ) -> BoxFuture<'a, Result<(), VoiceError>> {
+        Box::pin(async move {
+            let app = &self.state.app;
+            let verdict = if let Some(rule) = app.blacklist.try_get_blocker(guild_id, track) {
+                Err(VoiceError::Blocked(format!(
+                    "차단 규칙 때문에 담을 수 없어요: {}",
+                    crate::blacklist::Blacklist::describe_rule(&rule)
+                )))
+            } else {
+                let settings = app.remote.load_guild_settings(guild_id);
+                let player = app.player.get_state(guild_id).await;
+                admission(
+                    track,
+                    &player,
+                    user_id,
+                    settings.max_track_seconds,
+                    settings.max_queue_per_guild,
+                    settings.max_queue_per_user,
+                )
+            };
+            if let Err(error) = &verdict {
+                let reason = match error {
+                    VoiceError::Blocked(_) => "blacklisted",
+                    VoiceError::TooLong { .. } => "track_too_long",
+                    VoiceError::Duplicate => "duplicate",
+                    _ => "queue_limit",
+                };
+                super::remote::audit_failure_as(
+                    &self.state,
+                    guild_id,
+                    user_id,
+                    &self.display_name(guild_id, user_id),
+                    "queue.add",
+                    Some(track.display_title()),
+                    reason,
+                );
+            }
+            verdict
+        })
+    }
+
+    fn commit(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        track: TrackRef,
+        join: Option<u64>,
+    ) -> BoxFuture<'_, Queued> {
+        Box::pin(async move {
+            let app = &self.state.app;
+            if let Some(channel) = join {
+                app.log.info(
+                    "VoiceApi",
+                    &format!("Joining requester channel {channel} for guild {guild_id} (voice request)."),
+                );
+                app.player.connect_voice(guild_id, channel).await;
+            }
+            let name = self.display_name(guild_id, user_id);
+            let duration_seconds = track
+                .duration
+                .as_ref()
+                .map(|duration| duration.as_secs_f64().round() as u64);
+            let item = QueueItem::new_user(track, name.clone(), Some(user_id));
+            let item_id = item.id.clone();
+            let title = item.track.display_title().to_string();
+            let queued = app.player.enqueue(guild_id, item, false).await;
+            app.coordinator.sync_guild(app, guild_id).await;
+            super::remote::audit_ok_as(
+                &self.state,
+                guild_id,
+                user_id,
+                &name,
+                "queue.add",
+                Some(&title),
+                Some("voice"),
+            );
+            super::remote::broadcast_queue(&self.state, guild_id).await;
+            announce(app, guild_id, user_id, &title).await;
+            Queued {
+                queue_position: queued
+                    .upcoming
+                    .iter()
+                    .position(|item| item.id == item_id)
+                    .map(|index| index + 1),
+                item_id,
+                title,
+                duration_seconds,
+                joined: join.is_some(),
+            }
+        })
+    }
+}
+
+/// 알림 채널이 기록돼 있으면 한 줄 남긴다. 멘션은 보이되 알림(핑)은 울리지 않게 한다.
+async fn announce(app: &Arc<crate::app::App>, guild_id: u64, user_id: u64, title: &str) {
+    let Some(http) = app.http.get() else { return };
+    let Some(channel) = app.announce_channels.lock().unwrap().get(&guild_id).copied() else {
+        return;
+    };
+    let message = serenity::builder::CreateMessage::new()
+        .content(format!("🎵 <@{user_id}> 음성 요청: {title}"))
+        .allowed_mentions(serenity::builder::CreateAllowedMentions::new());
+    let _ = serenity::model::id::ChannelId::new(channel)
+        .send_message(http, message)
+        .await;
+}
+
+// ───────────────────────── 리스너 ─────────────────────────
+
+#[derive(Clone)]
+struct ListenerState {
+    gate: Arc<VoiceGate>,
+    host: Arc<AppVoiceHost>,
+}
+
+fn switch_on(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "on" | "yes"
+    )
+}
+
+fn path_from_env(key: &str, data_root: &Path, default_name: &str) -> PathBuf {
+    std::env::var(key)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| data_root.join(default_name))
+}
+
+/// 켜져 있으면 루프백 리스너를 띄운다. 꺼져 있거나 키가 없으면 로그 한 줄만 남긴다.
+pub fn spawn(state: Arc<WebState>) {
+    let app = state.app.clone();
+    if !std::env::var(ENV_ENABLE).ok().is_some_and(|value| switch_on(&value)) {
+        app.log.info("VoiceApi", "음성 비서 내부 API: 꺼짐");
+        return;
+    }
+    let data_root = app.config.data_root.clone();
+    let key_path = path_from_env(ENV_KEY_FILE, &data_root, DEFAULT_KEY_FILE);
+    let key = match std::fs::read_to_string(&key_path) {
+        Ok(text) => text.trim().trim_start_matches('\u{feff}').as_bytes().to_vec(),
+        Err(error) => {
+            app.log.warn(
+                "VoiceApi",
+                &format!(
+                    "음성 비서 내부 API 를 켜지 않습니다 — 키 파일을 못 읽었어요 ({}): {error}",
+                    key_path.display()
+                ),
+            );
+            return;
+        }
+    };
+    if key.len() < MIN_KEY_BYTES {
+        app.log.warn(
+            "VoiceApi",
+            &format!("음성 비서 내부 API 를 켜지 않습니다 — 키가 {MIN_KEY_BYTES}바이트보다 짧아요."),
+        );
+        return;
+    }
+    let allow_file = path_from_env(ENV_ALLOW_FILE, &data_root, DEFAULT_ALLOW_FILE);
+    if let Err(error) = load_allow_list(&allow_file) {
+        app.log.warn(
+            "VoiceApi",
+            &format!(
+                "허용 사용자 목록을 못 읽었어요 ({}): {error} — 고칠 때까지 모든 요청이 not_allowed 로 거부됩니다.",
+                allow_file.display()
+            ),
+        );
+    }
+    let port = std::env::var(ENV_PORT)
+        .ok()
+        .and_then(|value| value.trim().parse::<u16>().ok())
+        .unwrap_or(DEFAULT_PORT);
+    // **언제나 루프백에만 묶는다.** 주소는 설정으로 받지 않는다.
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let listener_state = ListenerState {
+        gate: Arc::new(VoiceGate::new(key, allow_file)),
+        host: Arc::new(AppVoiceHost { state }),
+    };
+    let router = Router::new()
+        .route(PLAY_PATH, post(play_route))
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .with_state(listener_state);
+    tokio::spawn(async move {
+        match tokio::net::TcpListener::bind(addr).await {
+            Ok(listener) => {
+                app.log.info(
+                    "VoiceApi",
+                    &format!("음성 비서 내부 API: 켜짐 (http://{addr}{PLAY_PATH}, 루프백 전용)"),
+                );
+                if let Err(error) = axum::serve(
+                    listener,
+                    router.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .await
+                {
+                    app.log
+                        .error("VoiceApi", &format!("음성 비서 내부 API 가 멈췄어요: {error}"));
+                }
+            }
+            Err(error) => app.log.error(
+                "VoiceApi",
+                &format!("음성 비서 내부 API 바인드 실패 ({addr}): {error}"),
+            ),
+        }
+    });
+}
+
+async fn play_route(
+    State(listener): State<ListenerState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    // 루프백에만 묶었지만 한 번 더 본다.
+    if !peer.ip().is_loopback() {
+        return VoiceError::Unauthorized.into_response();
+    }
+    let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+    let result = handle_play(
+        &listener.gate,
+        listener.host.as_ref(),
+        header(HEADER_TIMESTAMP),
+        header(HEADER_SIGNATURE),
+        &body,
+        chrono::Utc::now().timestamp(),
+        Instant::now(),
+    )
+    .await;
+    let log = &listener.host.state.app.log;
+    match result {
+        Ok(queued) => {
+            log.info(
+                "VoiceApi",
+                &format!("Voice request queued '{}' (joined: {}).", queued.title, queued.joined),
+            );
+            (
+                StatusCode::OK,
+                axum::Json(json!({
+                    "ok": true,
+                    "itemId": queued.item_id,
+                    "title": queued.title,
+                    "durationSeconds": queued.duration_seconds,
+                    "queuePosition": queued.queue_position,
+                    "joined": queued.joined,
+                })),
+            )
+                .into_response()
+        }
+        Err(error) => {
+            log.info("VoiceApi", &format!("Voice request rejected: {}.", error.code()));
+            error.into_response()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{CsTimeSpan, ProviderKind};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const KEY: &[u8] = b"0123456789abcdef0123456789abcdef-test-key";
+    const GUILD: u64 = 100;
+    const USER: u64 = 200;
+    const CHANNEL: u64 = 300;
+    const NOW: i64 = 1_800_000_000;
+
+    /// RFC 4231 테스트 케이스 2 — 손으로 짠 HMAC 이 표준과 같은지.
+    #[test]
+    fn hmac_matches_rfc_4231() {
+        let mac = hmac_sha256(b"Jefe", b"what do ya want for nothing?");
+        let hex: String = mac.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(
+            hex,
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+        // 블록보다 긴 키는 먼저 해시한다 (케이스 6).
+        let long = hmac_sha256(
+            &[0xaa; 131],
+            b"Test Using Larger Than Block-Size Key - Hash Key First",
+        );
+        let hex: String = long.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(
+            hex,
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+        );
+    }
+
+    fn track(id: &str, seconds: Option<f64>) -> TrackRef {
+        TrackRef {
+            provider: ProviderKind::YouTube,
+            content_id: id.into(),
+            source_url: format!("https://www.youtube.com/watch?v={id}"),
+            title: Some(format!("곡 {id}")),
+            artist: None,
+            duration: seconds.map(CsTimeSpan::from_secs_f64),
+            variant_key: None,
+            is_live: false,
+        }
+    }
+
+    struct FakeHost {
+        requester: Option<u64>,
+        bot: Option<u64>,
+        commits: AtomicUsize,
+        last_join: Mutex<Option<Option<u64>>>,
+    }
+
+    impl FakeHost {
+        fn new(requester: Option<u64>, bot: Option<u64>) -> Self {
+            Self {
+                requester,
+                bot,
+                commits: AtomicUsize::new(0),
+                last_join: Mutex::new(None),
+            }
+        }
+    }
+
+    impl VoiceHost for FakeHost {
+        fn requester_channel(&self, _: u64, _: u64) -> Option<u64> {
+            self.requester
+        }
+        fn bot_channel(&self, _: u64) -> BoxFuture<'_, Option<u64>> {
+            Box::pin(async move { self.bot })
+        }
+        fn check_access(&self, _: u64, _: u64) -> Result<(), VoiceError> {
+            Ok(())
+        }
+        fn resolve<'a>(&'a self, query: &'a str) -> BoxFuture<'a, Result<TrackRef, VoiceError>> {
+            Box::pin(async move {
+                if query == "없는 곡" {
+                    Err(VoiceError::NotFound("찾은 곡이 없어요.".into()))
+                } else {
+                    Ok(track("abc", Some(200.0)))
+                }
+            })
+        }
+        fn admit<'a>(
+            &'a self,
+            _: u64,
+            _: u64,
+            _: &'a TrackRef,
+        ) -> BoxFuture<'a, Result<(), VoiceError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn commit(
+            &self,
+            _: u64,
+            _: u64,
+            track: TrackRef,
+            join: Option<u64>,
+        ) -> BoxFuture<'_, Queued> {
+            Box::pin(async move {
+                self.commits.fetch_add(1, Ordering::SeqCst);
+                *self.last_join.lock().unwrap() = Some(join);
+                Queued {
+                    item_id: "item-1".into(),
+                    title: track.display_title().to_string(),
+                    duration_seconds: track.duration.map(|d| d.as_secs_f64() as u64),
+                    queue_position: Some(1),
+                    joined: join.is_some(),
+                }
+            })
+        }
+    }
+
+    /// 시험마다 자기 허용 목록 파일을 쓴다.
+    fn gate(name: &str, allow: &str) -> VoiceGate {
+        let dir = std::env::temp_dir().join(format!(
+            "mc-voice-api-{}-{name}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(DEFAULT_ALLOW_FILE);
+        std::fs::write(&path, allow).unwrap();
+        VoiceGate::new(KEY.to_vec(), path)
+    }
+
+    fn allow_me() -> String {
+        format!(r#"{{"guilds": {{"{GUILD}": ["{USER}"]}}}}"#)
+    }
+
+    fn make_body(request_id: &str, ts: i64, query: &str) -> Vec<u8> {
+        json!({
+            "guild_id": GUILD.to_string(),
+            "user_id": USER.to_string(),
+            "voice_channel_id": CHANNEL.to_string(),
+            "query": query,
+            "request_id": request_id,
+            "ts": ts,
+        })
+        .to_string()
+        .into_bytes()
+    }
+
+    async fn call(
+        gate: &VoiceGate,
+        host: &FakeHost,
+        body: &[u8],
+        ts: i64,
+        signature: Option<String>,
+        now_unix: i64,
+        now: Instant,
+    ) -> Result<Queued, VoiceError> {
+        let ts = ts.to_string();
+        handle_play(
+            gate,
+            host,
+            Some(&ts),
+            signature.as_deref(),
+            body,
+            now_unix,
+            now,
+        )
+        .await
+    }
+
+    async fn signed(
+        gate: &VoiceGate,
+        host: &FakeHost,
+        request_id: &str,
+        now: Instant,
+    ) -> Result<Queued, VoiceError> {
+        let body = make_body(request_id, NOW, "아이유 밤편지");
+        let signature = sign(KEY, &NOW.to_string(), &body);
+        call(gate, host, &body, NOW, Some(signature), NOW, now).await
+    }
+
+    #[tokio::test]
+    async fn missing_signature_is_unauthorized() {
+        let gate = gate("missing", &allow_me());
+        let host = FakeHost::new(Some(CHANNEL), None);
+        let body = make_body("r1", NOW, "곡");
+        let result = call(&gate, &host, &body, NOW, None, NOW, Instant::now()).await;
+        assert_eq!(result, Err(VoiceError::Unauthorized));
+        assert_eq!(host.commits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn wrong_signature_is_unauthorized() {
+        let gate = gate("wrong", &allow_me());
+        let host = FakeHost::new(Some(CHANNEL), None);
+        let body = make_body("r1", NOW, "곡");
+        let other_key = sign(b"another-key-another-key-another-key", &NOW.to_string(), &body);
+        let result = call(&gate, &host, &body, NOW, Some(other_key), NOW, Instant::now()).await;
+        assert_eq!(result, Err(VoiceError::Unauthorized));
+        // 본문을 한 글자라도 바꾸면 같은 서명이 안 맞는다.
+        let good = sign(KEY, &NOW.to_string(), &body);
+        let tampered = String::from_utf8(body.clone()).unwrap().replace("곡", "딴곡");
+        let result = call(
+            &gate,
+            &host,
+            tampered.as_bytes(),
+            NOW,
+            Some(good),
+            NOW,
+            Instant::now(),
+        )
+        .await;
+        assert_eq!(result, Err(VoiceError::Unauthorized));
+    }
+
+    #[tokio::test]
+    async fn header_and_body_timestamp_must_agree() {
+        let gate = gate("tsmismatch", &allow_me());
+        let host = FakeHost::new(Some(CHANNEL), None);
+        // 본문은 NOW-100 인데 헤더(서명 포함)는 NOW — 오래된 본문을 새 헤더로 되살리는 시도.
+        let body = make_body("r1", NOW - 100, "곡");
+        let signature = sign(KEY, &NOW.to_string(), &body);
+        let result = call(&gate, &host, &body, NOW, Some(signature), NOW, Instant::now()).await;
+        assert_eq!(result, Err(VoiceError::Unauthorized));
+    }
+
+    #[tokio::test]
+    async fn stale_timestamp_is_expired() {
+        let gate = gate("expired", &allow_me());
+        let host = FakeHost::new(Some(CHANNEL), None);
+        let old = NOW - 31;
+        let body = make_body("r1", old, "곡");
+        let signature = sign(KEY, &old.to_string(), &body);
+        let result = call(&gate, &host, &body, old, Some(signature), NOW, Instant::now()).await;
+        assert_eq!(result, Err(VoiceError::Expired));
+        // 미래 쪽도 같다.
+        let future = NOW + 31;
+        let body = make_body("r2", future, "곡");
+        let signature = sign(KEY, &future.to_string(), &body);
+        let result = call(&gate, &host, &body, future, Some(signature), NOW, Instant::now()).await;
+        assert_eq!(result, Err(VoiceError::Expired));
+    }
+
+    #[tokio::test]
+    async fn reused_request_id_is_replayed() {
+        let gate = gate("replay", &allow_me());
+        let host = FakeHost::new(Some(CHANNEL), None);
+        let body = make_body("same-id", NOW, "곡");
+        let signature = sign(KEY, &NOW.to_string(), &body);
+        let now = Instant::now();
+        let first = call(&gate, &host, &body, NOW, Some(signature.clone()), NOW, now).await;
+        assert!(first.is_ok());
+        let again = call(&gate, &host, &body, NOW, Some(signature), NOW, now).await;
+        assert_eq!(again, Err(VoiceError::Replayed));
+        assert_eq!(host.commits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn user_outside_allow_list_is_rejected() {
+        let gate = gate("notallowed", r#"{"guilds": {"100": ["999"]}}"#);
+        let host = FakeHost::new(Some(CHANNEL), None);
+        let result = signed(&gate, &host, "r1", Instant::now()).await;
+        assert_eq!(result, Err(VoiceError::NotAllowed));
+        // 목록 파일이 없거나 깨져도 막는다.
+        let broken = gate_with_missing_file();
+        let result = signed(&broken, &host, "r2", Instant::now()).await;
+        assert_eq!(result, Err(VoiceError::NotAllowed));
+    }
+
+    fn gate_with_missing_file() -> VoiceGate {
+        VoiceGate::new(
+            KEY.to_vec(),
+            std::env::temp_dir().join("mc-voice-api-definitely-missing.json"),
+        )
+    }
+
+    #[tokio::test]
+    async fn allow_list_is_reread_every_request() {
+        let gate = gate("reread", r#"{"guilds": {}}"#);
+        let host = FakeHost::new(Some(CHANNEL), None);
+        assert_eq!(
+            signed(&gate, &host, "r1", Instant::now()).await,
+            Err(VoiceError::NotAllowed)
+        );
+        std::fs::write(&gate.allow_file, allow_me()).unwrap();
+        assert!(signed(&gate, &host, "r2", Instant::now()).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn bot_in_other_channel_is_rejected_without_moving() {
+        let gate = gate("otherchannel", &allow_me());
+        let host = FakeHost::new(Some(CHANNEL), Some(CHANNEL + 1));
+        let result = signed(&gate, &host, "r1", Instant::now()).await;
+        assert_eq!(result, Err(VoiceError::OtherChannel));
+        assert_eq!(host.commits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn requester_must_really_be_in_the_channel() {
+        let gate = gate("notinvoice", &allow_me());
+        let host = FakeHost::new(Some(CHANNEL + 5), None);
+        assert_eq!(
+            signed(&gate, &host, "r1", Instant::now()).await,
+            Err(VoiceError::NotInVoice)
+        );
+        let gate = gate_named_ok("notinvoice2");
+        let host = FakeHost::new(None, None);
+        assert_eq!(
+            signed(&gate, &host, "r1", Instant::now()).await,
+            Err(VoiceError::NotInVoice)
+        );
+    }
+
+    fn gate_named_ok(name: &str) -> VoiceGate {
+        gate(name, &allow_me())
+    }
+
+    #[tokio::test]
+    async fn second_request_within_ten_seconds_is_rate_limited() {
+        let gate = gate("rate", &allow_me());
+        let host = FakeHost::new(Some(CHANNEL), Some(CHANNEL));
+        let start = Instant::now();
+        assert!(signed(&gate, &host, "r1", start).await.is_ok());
+        let result = signed(&gate, &host, "r2", start + Duration::from_secs(3)).await;
+        assert_eq!(
+            result,
+            Err(VoiceError::RateLimited {
+                retry_after_secs: 7
+            })
+        );
+        assert!(
+            signed(&gate, &host, "r3", start + Duration::from_secs(11))
+                .await
+                .is_ok()
+        );
+        assert_eq!(host.commits.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn valid_request_joins_requester_channel_and_enqueues() {
+        let gate = gate("ok", &allow_me());
+        let host = FakeHost::new(Some(CHANNEL), None);
+        let queued = signed(&gate, &host, "r1", Instant::now()).await.unwrap();
+        assert_eq!(queued.title, "곡 abc");
+        assert_eq!(queued.duration_seconds, Some(200));
+        assert!(queued.joined);
+        assert_eq!(*host.last_join.lock().unwrap(), Some(Some(CHANNEL)));
+    }
+
+    #[tokio::test]
+    async fn bot_already_in_same_channel_does_not_rejoin() {
+        let gate = gate("same", &allow_me());
+        let host = FakeHost::new(Some(CHANNEL), Some(CHANNEL));
+        let queued = signed(&gate, &host, "r1", Instant::now()).await.unwrap();
+        assert!(!queued.joined);
+        assert_eq!(*host.last_join.lock().unwrap(), Some(None));
+    }
+
+    #[tokio::test]
+    async fn resolver_miss_is_not_found() {
+        let gate = gate("notfound", &allow_me());
+        let host = FakeHost::new(Some(CHANNEL), None);
+        let body = make_body("r1", NOW, "없는 곡");
+        let signature = sign(KEY, &NOW.to_string(), &body);
+        let result = call(&gate, &host, &body, NOW, Some(signature), NOW, Instant::now()).await;
+        assert_eq!(result.unwrap_err().code(), "not_found");
+    }
+
+    #[test]
+    fn admission_mirrors_api_enqueue_limits() {
+        let mut player = GuildPlayerState::default();
+        let new = track("new", Some(200.0));
+        assert_eq!(admission(&new, &player, USER, 0, 0, 0), Ok(()));
+        assert_eq!(
+            admission(&track("long", Some(601.0)), &player, USER, 600, 0, 0),
+            Err(VoiceError::TooLong { max_seconds: 600 })
+        );
+        player
+            .upcoming
+            .push(QueueItem::new_user(track("new", None), "a".into(), Some(1)));
+        assert_eq!(
+            admission(&new, &player, USER, 0, 0, 0),
+            Err(VoiceError::Duplicate)
+        );
+        player.upcoming.push(QueueItem::new_user(
+            track("mine", None),
+            "me".into(),
+            Some(USER),
+        ));
+        let other = track("other", None);
+        assert_eq!(admission(&other, &player, USER, 0, 3, 2), Ok(()));
+        assert_eq!(admission(&other, &player, USER, 0, 0, 1).unwrap_err().code(), "queue_full");
+        assert_eq!(admission(&other, &player, USER, 0, 2, 0).unwrap_err().code(), "queue_full");
+    }
+
+    #[test]
+    fn body_ids_accept_strings_and_numbers() {
+        let request = parse_request(
+            br#"{"guild_id":"123456789012345678","user_id":5,"voice_channel_id":"7","query":" q ","request_id":"x","ts":"10"}"#,
+        )
+        .unwrap();
+        assert_eq!(request.guild_id, 123_456_789_012_345_678);
+        assert_eq!(request.user_id, 5);
+        assert_eq!(request.query, "q");
+        assert_eq!(request.ts, 10);
+        assert_eq!(
+            parse_request(br#"{"guild_id":"0"}"#).unwrap_err().code(),
+            "bad_request"
+        );
+    }
+
+    #[test]
+    fn debug_never_prints_the_key() {
+        let gate = VoiceGate::new(KEY.to_vec(), PathBuf::from("x.json"));
+        let text = format!("{gate:?}");
+        assert!(!text.contains("0123456789abcdef"));
+    }
+}

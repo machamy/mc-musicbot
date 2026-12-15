@@ -320,7 +320,7 @@ fn requester_voice_channel(ctx: &Context, guild_id: u64, user_id: u64) -> Option
 /// 봇이 **실제로** 연결된 음성 채널 — songbird 의 라이브 연결 상태가 권위 소스다.
 /// 게이트웨이 `voice_states` 캐시는 stale 할 수 있어("봇이 방에 있나" 가 틀릴 수 있음)
 /// 채널 이동 여부 판단에는 반드시 이 함수를 쓴다. 미연결이면 `None`.
-async fn bot_live_voice_channel(app: &Arc<App>, guild_id: u64) -> Option<u64> {
+pub(crate) async fn bot_live_voice_channel(app: &Arc<App>, guild_id: u64) -> Option<u64> {
     let manager = app.songbird.get()?;
     let gid = songbird::id::GuildId(std::num::NonZeroU64::new(guild_id)?);
     let call = manager.get(gid)?;
@@ -765,12 +765,12 @@ fn parse_time(input: &str) -> Option<Duration> {
 
 // ───────── 트랙 해석 (URL/검색) ─────────
 
-enum ResolveOutcome {
+pub(crate) enum ResolveOutcome {
     Single(TrackRef),
     Collection(Vec<TrackRef>),
 }
 
-async fn resolve_input(app: &Arc<App>, input: &str) -> Result<ResolveOutcome, String> {
+pub(crate) async fn resolve_input(app: &Arc<App>, input: &str) -> Result<ResolveOutcome, String> {
     let ytdlp = app.ytdlp();
     if !resolver::can_resolve(input) {
         let results = ytdlp.search(input, 1).await;

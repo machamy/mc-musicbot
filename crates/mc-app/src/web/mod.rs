@@ -8,6 +8,8 @@ pub mod pages;
 pub mod remote;
 pub mod remote_page;
 pub mod stream;
+/// 음성 비서 내부 재생 API — 루프백 전용 별도 리스너. 기본 꺼짐.
+pub mod voice_api;
 mod owner_settings;
 
 use crate::app::App;
@@ -379,6 +381,9 @@ pub async fn serve(app: Arc<App>) {
             remote::spawn_chart_prefetch(&hook_state);
         }));
     }
+
+    // 음성 비서 내부 API (기본 꺼짐). **이 라우터에 붙이지 않는다** — 루프백 전용 리스너를 따로 연다.
+    voice_api::spawn(state.clone());
 
     let router = Router::new()
         .route("/", get(pages::index))
