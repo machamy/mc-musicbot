@@ -339,7 +339,7 @@ API 키는 **키 파일이나 환경변수로만** 받습니다. 위에서부터
    ```json
    { "guilds": { "<guild_id>": ["<user_id>", "<user_id>"] } }
    ```
-3. `MUSICBOT_VOICE_API=1` (포트는 `MUSICBOT_VOICE_API_PORT`, 기본 `8695`) 로 기동합니다. 기동 로그에 `음성 비서 내부 API: 켜짐 (http://127.0.0.1:8695/internal/voice/play, 루프백 전용)` 이 보이면 켜진 것입니다. 키 값은 찍지 않습니다.
+3. `MUSICBOT_VOICE_API=1` (포트는 `MUSICBOT_VOICE_API_PORT`, 기본 `8696`) 로 기동합니다. 기동 로그에 `음성 비서 내부 API: 켜짐 (http://127.0.0.1:8696/internal/voice/play, 루프백 전용)` 이 보이면 켜진 것입니다. 키 값은 찍지 않습니다.
 
 **요청** — `POST /internal/voice/play`, 본문 JSON (ID는 문자열 권장, 숫자도 받음)
 

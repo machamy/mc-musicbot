@@ -54,7 +54,8 @@ pub const DEFAULT_KEY_FILE: &str = "voice-api-key.secret";
 /// 허용 사용자 목록 파일 경로를 바꿀 때. 없으면 `<data_root>/voice-api-allow.json`.
 pub const ENV_ALLOW_FILE: &str = "MUSICBOT_VOICE_API_ALLOW_FILE";
 pub const DEFAULT_ALLOW_FILE: &str = "voice-api-allow.json";
-pub const DEFAULT_PORT: u16 = 8695;
+/// 8695 는 같은 PC 의 음성 비서 STT 사이드카가 쓴다 — 겹치면 이쪽 바인드가 실패한다.
+pub const DEFAULT_PORT: u16 = 8696;
 pub const PLAY_PATH: &str = "/internal/voice/play";
 pub const HEADER_TIMESTAMP: &str = "x-voice-timestamp";
 pub const HEADER_SIGNATURE: &str = "x-voice-signature";
@@ -1609,6 +1610,12 @@ mod tests {
             parse_request(br#"{"guild_id":"0"}"#).unwrap_err().code(),
             "bad_request"
         );
+    }
+
+    #[test]
+    fn default_port_avoids_the_stt_sidecar() {
+        // 8695 는 음성 비서 STT 사이드카 자리다.
+        assert_eq!(DEFAULT_PORT, 8696);
     }
 
     #[test]
