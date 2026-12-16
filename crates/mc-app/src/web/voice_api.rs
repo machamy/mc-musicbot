@@ -62,6 +62,8 @@ pub const DEFAULT_ALLOW_FILE: &str = "voice-api-allow.json";
 /// 8695 는 같은 PC 의 음성 비서 STT 사이드카가 쓴다 — 겹치면 이쪽 바인드가 실패한다.
 pub const DEFAULT_PORT: u16 = 8696;
 pub const PLAY_PATH: &str = "/internal/voice/play";
+/// 음성 비서가 서버별 켜짐·호출어를 읽어 가는 곳(같은 서명). 설정은 음악봇 콘솔 한 곳에만 있다.
+pub const CONFIG_PATH: &str = "/internal/voice/config";
 pub const HEADER_TIMESTAMP: &str = "x-voice-timestamp";
 pub const HEADER_SIGNATURE: &str = "x-voice-signature";
 
@@ -146,6 +148,93 @@ pub struct PlayRequest {
     pub query: String,
     pub request_id: String,
     pub ts: i64,
+}
+
+/// 서명된 본문이 공통으로 가져야 하는 두 칸.
+pub trait Envelope {
+    fn ts(&self) -> i64;
+    fn request_id(&self) -> &str;
+}
+
+impl Envelope for PlayRequest {
+    fn ts(&self) -> i64 {
+        self.ts
+    }
+    fn request_id(&self) -> &str {
+        &self.request_id
+    }
+}
+
+/// `POST /internal/voice/config` 본문 — 음성 비서 봇의 사용자 ID 와 그 봇이 들어가 있는 서버들.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigRequest {
+    /// 음성 비서 봇 계정. 음악봇은 같은 채널에 이 봇이 있으면 직접 듣기를 양보한다.
+    pub bot_user_id: u64,
+    pub guild_ids: Vec<u64>,
+    pub request_id: String,
+    pub ts: i64,
+}
+
+impl Envelope for ConfigRequest {
+    fn ts(&self) -> i64 {
+        self.ts
+    }
+    fn request_id(&self) -> &str {
+        &self.request_id
+    }
+}
+
+/// 서버 수 상한 — 본문 8 KiB 안에서 넉넉하다.
+const MAX_CONFIG_GUILDS: usize = 200;
+
+fn parse_config_request(body: &[u8]) -> Result<ConfigRequest, VoiceError> {
+    let value: Value = serde_json::from_slice(body)
+        .map_err(|_| VoiceError::BadRequest("본문이 JSON 이 아니에요.".into()))?;
+    let request_id = value
+        .get("request_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string();
+    if request_id.is_empty() || request_id.chars().count() > MAX_REQUEST_ID_CHARS {
+        return Err(VoiceError::BadRequest(format!(
+            "request_id 는 1~{MAX_REQUEST_ID_CHARS}자여야 해요."
+        )));
+    }
+    let ts = match value.get("ts") {
+        Some(Value::Number(number)) => number.as_i64(),
+        Some(Value::String(text)) => text.trim().parse().ok(),
+        _ => None,
+    }
+    .ok_or_else(|| VoiceError::BadRequest("ts 가 없어요.".into()))?;
+    let guilds = value
+        .get("guild_ids")
+        .and_then(Value::as_array)
+        .ok_or_else(|| VoiceError::BadRequest("guild_ids 배열이 없어요.".into()))?;
+    if guilds.len() > MAX_CONFIG_GUILDS {
+        return Err(VoiceError::BadRequest(format!(
+            "guild_ids 는 {MAX_CONFIG_GUILDS}개까지예요."
+        )));
+    }
+    let mut guild_ids = Vec::with_capacity(guilds.len());
+    for guild in guilds {
+        let id = match guild {
+            Value::String(text) => text.trim().parse::<u64>().ok(),
+            Value::Number(number) => number.as_u64(),
+            _ => None,
+        }
+        .filter(|id| *id != 0)
+        .ok_or_else(|| VoiceError::BadRequest("guild_ids 에 올바르지 않은 ID 가 있어요.".into()))?;
+        if !guild_ids.contains(&id) {
+            guild_ids.push(id);
+        }
+    }
+    Ok(ConfigRequest {
+        bot_user_id: id_field(&value, "bot_user_id")?,
+        guild_ids,
+        request_id,
+        ts,
+    })
 }
 
 /// Discord ID 는 JS 안전 정수를 넘으니 문자열로도 받는다.
@@ -233,6 +322,10 @@ pub enum VoiceError {
     Unsupported,
     /// 요청자 채널에 들어가지 못했다(시간 초과 포함). 이때는 곡을 담지 않는다.
     JoinFailed(String),
+    /// 서버 관리 콘솔에서 이 서버의 「헤이 음악봇」을 꺼 두었다.
+    Disabled,
+    /// 같은 사람의 같은 말을 다른 길(음성 비서 경유 ↔ 직접 듣기)이 방금 받았다. 계약상 `duplicate`.
+    RecentDuplicate,
 }
 
 impl VoiceError {
@@ -256,6 +349,8 @@ impl VoiceError {
             Self::QueueFull(_) => "queue_full",
             Self::Unsupported => "unsupported",
             Self::JoinFailed(_) => "join_failed",
+            Self::Disabled => "disabled",
+            Self::RecentDuplicate => "duplicate",
         }
     }
 
@@ -266,7 +361,8 @@ impl VoiceError {
             Self::NotAllowed
             | Self::GuildUnavailable(_)
             | Self::Suspended(_)
-            | Self::Forbidden(_) => StatusCode::FORBIDDEN,
+            | Self::Forbidden(_)
+            | Self::Disabled => StatusCode::FORBIDDEN,
             Self::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
             Self::Blocked(_) | Self::TooLong { .. } | Self::Unsupported => {
@@ -277,6 +373,7 @@ impl VoiceError {
             | Self::NotInVoice
             | Self::OtherChannel
             | Self::Duplicate
+            | Self::RecentDuplicate
             | Self::QueueFull(_) => StatusCode::CONFLICT,
         }
     }
@@ -297,6 +394,7 @@ impl VoiceError {
             | Self::JoinFailed(reason) => reason.clone(),
             Self::Unsupported => "재생목록은 음성 요청으로 담을 수 없어요. 한 곡을 말해 주세요.".into(),
             Self::NotAllowed => "이 서버에서 음성으로 곡을 담을 수 있게 허용되지 않았어요.".into(),
+            Self::Disabled => "이 서버는 서버 관리 콘솔에서 음성으로 곡 담기를 꺼 두었어요.".into(),
             Self::RateLimited { retry_after_secs } => {
                 format!("너무 자주 불렀어요. {retry_after_secs}초 뒤에 다시 해 주세요.")
             }
@@ -304,6 +402,7 @@ impl VoiceError {
             Self::OtherChannel => "봇이 다른 음성 채널에서 재생 중이에요.".into(),
             Self::TooLong { max_seconds } => format!("허용 곡 길이({max_seconds}초)를 넘었어요."),
             Self::Duplicate => "이미 지금 재생 중이거나 대기열에 있는 곡이에요.".into(),
+            Self::RecentDuplicate => "방금 같은 요청을 이미 받았어요.".into(),
         }
     }
 
@@ -333,37 +432,32 @@ pub struct Queued {
 
 // ───────────────────────── 문지기 ─────────────────────────
 
-/// 서명·재사용·허용 목록·속도 제한. 디스코드와 무관한 부분이라 그대로 시험한다.
-pub struct VoiceGate {
-    key: Vec<u8>,
-    allow_file: PathBuf,
-    seen_requests: Mutex<HashMap<String, Instant>>,
+/// 음성으로 곡 담기의 **공통 판정 상태** — 속도 제한·길드 잠금·방금 담은 요청 기억.
+///
+/// 음성 비서 경유(8696)와 음악봇 직접 듣기(`voice_listen`)가 **같은 것**을 쓴다. 같은 사람의 같은
+/// 말을 두 길이 동시에 처리해도 하나만 담기게 하는 마지막 그물이다([`VoicePolicy::claim_recent`]).
+#[derive(Default)]
+pub struct VoicePolicy {
     last_request: Mutex<HashMap<(u64, u64), Instant>>,
     /// **길드별** 잠금. 봇 채널 확인 → 합류 → 담기를 한 줄로 세운다. 서로 다른 채널의
     /// 두 요청이 동시에 "봇이 없다" 를 보고 각자 봇을 끌어가는 일을 막는다.
     /// 검색·다운로드·알림은 이 잠금 밖에서 한다 — 한 서버의 느린 곡이 다른 서버를 막지 않게.
     guild_locks: Mutex<HashMap<u64, Arc<tokio::sync::Mutex<()>>>>,
+    /// (서버, 사람, 정규화한 검색어) → 처리를 시작한 시각. 두 길이 같은 발화를 각각 받아써도
+    /// 먼저 온 쪽만 담고 뒤쪽은 `duplicate` 로 끝난다.
+    recent: Mutex<HashMap<(u64, u64, String), Instant>>,
 }
 
-impl std::fmt::Debug for VoiceGate {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // 키는 절대 찍지 않는다.
-        formatter
-            .debug_struct("VoiceGate")
-            .field("allow_file", &self.allow_file)
-            .finish_non_exhaustive()
-    }
-}
+/// 같은 요청을 같은 것으로 보는 시간. 두 받아쓰기가 끝나는 시각 차이(수 초)를 넉넉히 덮는다.
+const RECENT_WINDOW: Duration = Duration::from_secs(20);
 
-impl VoiceGate {
-    pub fn new(key: Vec<u8>, allow_file: PathBuf) -> Self {
-        Self {
-            key,
-            allow_file,
-            seen_requests: Mutex::new(HashMap::new()),
-            last_request: Mutex::new(HashMap::new()),
-            guild_locks: Mutex::new(HashMap::new()),
-        }
+impl VoicePolicy {
+    /// 프로세스 하나에 하나 — 두 길이 같은 상태를 보게.
+    pub fn shared() -> Arc<VoicePolicy> {
+        static SHARED: std::sync::OnceLock<Arc<VoicePolicy>> = std::sync::OnceLock::new();
+        SHARED
+            .get_or_init(|| Arc::new(VoicePolicy::default()))
+            .clone()
     }
 
     fn guild_lock(&self, guild_id: u64) -> Arc<tokio::sync::Mutex<()>> {
@@ -371,47 +465,6 @@ impl VoiceGate {
         // 아무도 안 쥔 잠금은 치운다(길드 수만큼만 남는다 — 그래도 가볍게 유지).
         locks.retain(|_, lock| Arc::strong_count(lock) > 1);
         locks.entry(guild_id).or_default().clone()
-    }
-
-    /// 서명 → 본문 → 타임스탬프 → 재사용 순. 서명이 맞기 전에는 본문을 믿지 않는다.
-    fn verify(
-        &self,
-        timestamp: Option<&str>,
-        signature: Option<&str>,
-        body: &[u8],
-        now_unix: i64,
-        now: Instant,
-    ) -> Result<PlayRequest, VoiceError> {
-        let timestamp = timestamp.map(str::trim).ok_or(VoiceError::Unauthorized)?;
-        let given = signature
-            .and_then(decode_hex)
-            .ok_or(VoiceError::Unauthorized)?;
-        let expected = hmac_sha256(&self.key, &signing_input(timestamp, body));
-        if !constant_time_eq(&given, &expected) {
-            return Err(VoiceError::Unauthorized);
-        }
-        let header_ts: i64 = timestamp.parse().map_err(|_| VoiceError::Unauthorized)?;
-        let request = parse_request(body)?;
-        if request.ts != header_ts {
-            return Err(VoiceError::Unauthorized);
-        }
-        if now_unix.abs_diff(header_ts) > MAX_SKEW.as_secs() {
-            return Err(VoiceError::Expired);
-        }
-        let mut seen = self.seen_requests.lock().unwrap();
-        // 허용 오차 두 배가 지난 ID 는 어차피 타임스탬프에서 걸린다.
-        seen.retain(|_, at| now.duration_since(*at) <= MAX_SKEW * 2);
-        if seen.contains_key(&request.request_id) {
-            return Err(VoiceError::Replayed);
-        }
-        seen.insert(request.request_id.clone(), now);
-        Ok(request)
-    }
-
-    /// 예전 허용 목록 파일의 이 서버 사용자들. 매 요청마다 다시 읽는다.
-    /// 파일이 없거나 깨졌으면 빈 목록 — 그때는 콘솔 설정(과 기본값)만으로 판정한다.
-    fn legacy_users(&self, guild_id: u64) -> Vec<u64> {
-        legacy_users_in(&self.allow_file, guild_id)
     }
 
     fn take_rate(&self, guild_id: u64, user_id: u64, now: Instant) -> Result<(), VoiceError> {
@@ -426,6 +479,143 @@ impl VoiceGate {
         }
         last.insert((guild_id, user_id), now);
         Ok(())
+    }
+
+    /// 같은 사람의 같은 검색어를 방금 다른 길에서 받았으면 `Duplicate`. 아니면 자리를 잡는다.
+    pub fn claim_recent(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        query: &str,
+        now: Instant,
+    ) -> Result<(), VoiceError> {
+        let key = (guild_id, user_id, recent_key(query));
+        let mut recent = self.recent.lock().unwrap();
+        recent.retain(|_, at| now.duration_since(*at) < RECENT_WINDOW);
+        if recent.contains_key(&key) {
+            return Err(VoiceError::RecentDuplicate);
+        }
+        recent.insert(key, now);
+        Ok(())
+    }
+
+    /// 담기에 실패했으면 자리를 돌려준다(다른 길이 다시 시도할 수 있게).
+    fn release_recent(&self, guild_id: u64, user_id: u64, query: &str) {
+        self.recent
+            .lock()
+            .unwrap()
+            .remove(&(guild_id, user_id, recent_key(query)));
+    }
+}
+
+/// 띄어쓰기·문장부호·대소문자 차이는 같은 요청으로 본다(두 받아쓰기가 조금 다르게 적는다).
+fn recent_key(query: &str) -> String {
+    query
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// 서명·재사용·허용 목록. 디스코드와 무관한 부분이라 그대로 시험한다.
+pub struct VoiceGate {
+    key: Vec<u8>,
+    allow_file: PathBuf,
+    seen_requests: Mutex<HashMap<String, Instant>>,
+    policy: Arc<VoicePolicy>,
+}
+
+impl std::fmt::Debug for VoiceGate {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // 키는 절대 찍지 않는다.
+        formatter
+            .debug_struct("VoiceGate")
+            .field("allow_file", &self.allow_file)
+            .finish_non_exhaustive()
+    }
+}
+
+impl VoiceGate {
+    /// 시험용 — 판정 상태를 따로 갖는다.
+    #[cfg(test)]
+    pub fn new(key: Vec<u8>, allow_file: PathBuf) -> Self {
+        Self::with_policy(key, allow_file, Arc::new(VoicePolicy::default()))
+    }
+
+    pub fn with_policy(key: Vec<u8>, allow_file: PathBuf, policy: Arc<VoicePolicy>) -> Self {
+        Self {
+            key,
+            allow_file,
+            seen_requests: Mutex::new(HashMap::new()),
+            policy,
+        }
+    }
+
+    #[cfg(test)]
+    fn guild_lock(&self, guild_id: u64) -> Arc<tokio::sync::Mutex<()>> {
+        self.policy.guild_lock(guild_id)
+    }
+
+    #[cfg(test)]
+    fn take_rate(&self, guild_id: u64, user_id: u64, now: Instant) -> Result<(), VoiceError> {
+        self.policy.take_rate(guild_id, user_id, now)
+    }
+
+    /// 서명 → 본문 → 타임스탬프 → 재사용 순. 서명이 맞기 전에는 본문을 믿지 않는다.
+    fn verify(
+        &self,
+        timestamp: Option<&str>,
+        signature: Option<&str>,
+        body: &[u8],
+        now_unix: i64,
+        now: Instant,
+    ) -> Result<PlayRequest, VoiceError> {
+        self.verify_with(timestamp, signature, body, now_unix, now, parse_request)
+    }
+
+    /// 서명·시각·재사용 검사는 모든 내부 경로가 같다. 본문 해석만 경로마다 다르다.
+    fn verify_with<T>(
+        &self,
+        timestamp: Option<&str>,
+        signature: Option<&str>,
+        body: &[u8],
+        now_unix: i64,
+        now: Instant,
+        parse: impl Fn(&[u8]) -> Result<T, VoiceError>,
+    ) -> Result<T, VoiceError>
+    where
+        T: Envelope,
+    {
+        let timestamp = timestamp.map(str::trim).ok_or(VoiceError::Unauthorized)?;
+        let given = signature
+            .and_then(decode_hex)
+            .ok_or(VoiceError::Unauthorized)?;
+        let expected = hmac_sha256(&self.key, &signing_input(timestamp, body));
+        if !constant_time_eq(&given, &expected) {
+            return Err(VoiceError::Unauthorized);
+        }
+        let header_ts: i64 = timestamp.parse().map_err(|_| VoiceError::Unauthorized)?;
+        let request = parse(body)?;
+        if request.ts() != header_ts {
+            return Err(VoiceError::Unauthorized);
+        }
+        if now_unix.abs_diff(header_ts) > MAX_SKEW.as_secs() {
+            return Err(VoiceError::Expired);
+        }
+        let mut seen = self.seen_requests.lock().unwrap();
+        // 허용 오차 두 배가 지난 ID 는 어차피 타임스탬프에서 걸린다.
+        seen.retain(|_, at| now.duration_since(*at) <= MAX_SKEW * 2);
+        if seen.contains_key(request.request_id()) {
+            return Err(VoiceError::Replayed);
+        }
+        seen.insert(request.request_id().to_string(), now);
+        Ok(request)
+    }
+
+    /// 예전 허용 목록 파일의 이 서버 사용자들. 매 요청마다 다시 읽는다.
+    /// 파일이 없거나 깨졌으면 빈 목록 — 그때는 콘솔 설정(과 기본값)만으로 판정한다.
+    fn legacy_users(&self, guild_id: u64) -> Vec<u64> {
+        legacy_users_in(&self.allow_file, guild_id)
     }
 }
 
@@ -470,6 +660,10 @@ fn load_allow_list(path: &Path) -> Result<HashMap<u64, Vec<u64>>, String> {
 
 /// 디스코드·플레이어와 닿는 부분. 실제로는 [`AppVoiceHost`], 시험에서는 가짜를 꽂는다.
 pub trait VoiceHost: Send + Sync {
+    /// 음성 비서 경유 요청을 받는 서버인가(콘솔의 「헤이 음악봇」 켜기). 직접 듣기는 따로 거른다.
+    fn relay_enabled(&self, _guild_id: u64) -> bool {
+        true
+    }
     /// 요청자가 **지금** 들어가 있는 음성 채널(게이트웨이 캐시).
     fn requester_channel(&self, guild_id: u64, user_id: u64) -> Option<u64>;
     /// 봇이 실제로 연결된 음성 채널(songbird 라이브 연결).
@@ -525,9 +719,6 @@ fn reject_collection(query: &str) -> Result<(), VoiceError> {
 }
 
 /// 요청 하나의 전체 판정. HTTP 와 시계를 떼어 내 시험이 그대로 부른다.
-///
-/// 잠금은 **길드별**이고 합류·담기만 감싼다. 검색은 잠금 밖, 재생 맞추기(다운로드)와
-/// 알림은 응답 뒤에 돈다.
 pub async fn handle_play(
     gate: &VoiceGate,
     host: &dyn VoiceHost,
@@ -538,10 +729,45 @@ pub async fn handle_play(
     now: Instant,
 ) -> Result<Queued, VoiceError> {
     let request = gate.verify(timestamp, signature, body, now_unix, now)?;
+    if !host.relay_enabled(request.guild_id) {
+        return Err(VoiceError::Disabled);
+    }
+    let legacy = gate.legacy_users(request.guild_id);
+    handle_request(&gate.policy, host, &legacy, request, now).await
+}
+
+/// 서명이 끝난(또는 서명이 필요 없는 같은 프로세스의) 요청 판정 — 음성 비서 경유와 음악봇 직접
+/// 듣기가 **같은 함수**를 지난다. 권한·속도 제한·같은 채널·대기열 한도가 한 곳에만 있다.
+///
+/// 잠금은 **길드별**이고 합류·담기만 감싼다. 검색은 잠금 밖, 재생 맞추기(다운로드)와
+/// 알림은 응답 뒤에 돈다.
+pub async fn handle_request(
+    policy: &VoicePolicy,
+    host: &dyn VoiceHost,
+    legacy: &[u64],
+    request: PlayRequest,
+    now: Instant,
+) -> Result<Queued, VoiceError> {
     let (guild_id, user_id) = (request.guild_id, request.user_id);
-    host.voice_allowed(guild_id, user_id, &gate.legacy_users(guild_id))?;
-    gate.take_rate(guild_id, user_id, now)?;
-    // 음성 비서가 본 채널과 디스코드가 아는 채널이 다르면 받지 않는다.
+    host.voice_allowed(guild_id, user_id, legacy)?;
+    // 다른 길이 방금 같은 말을 받았으면 여기서 끝(속도 제한보다 먼저 — 이쪽이 더 정확한 답이다).
+    policy.claim_recent(guild_id, user_id, &request.query, now)?;
+    let result = admit(policy, host, &request, now).await;
+    if result.is_err() {
+        policy.release_recent(guild_id, user_id, &request.query);
+    }
+    result
+}
+
+async fn admit(
+    policy: &VoicePolicy,
+    host: &dyn VoiceHost,
+    request: &PlayRequest,
+    now: Instant,
+) -> Result<Queued, VoiceError> {
+    let (guild_id, user_id) = (request.guild_id, request.user_id);
+    policy.take_rate(guild_id, user_id, now)?;
+    // 음성이 들린 채널과 디스코드가 아는 채널이 다르면 받지 않는다.
     if host.requester_channel(guild_id, user_id) != Some(request.voice_channel_id) {
         return Err(VoiceError::NotInVoice);
     }
@@ -552,7 +778,7 @@ pub async fn handle_play(
     let track = host.resolve(&request.query).await?;
     host.precheck(guild_id, user_id, &track).await?;
 
-    let lock = gate.guild_lock(guild_id);
+    let lock = policy.guild_lock(guild_id);
     let held = lock.lock().await;
     let join = plan_join(host.bot_channel(guild_id).await, request.voice_channel_id)?;
     if let Some(channel) = join {
@@ -573,6 +799,25 @@ pub async fn handle_play(
     queued.joined = join.is_some();
     host.after_enqueue(guild_id, user_id, &queued);
     Ok(queued)
+}
+
+/// `POST /internal/voice/config` 판정 — 서명 확인 뒤 비서 봇을 기억하고 서버별 설정을 돌려준다.
+pub fn handle_config(
+    gate: &VoiceGate,
+    timestamp: Option<&str>,
+    signature: Option<&str>,
+    body: &[u8],
+    now_unix: i64,
+    now: Instant,
+) -> Result<ConfigRequest, VoiceError> {
+    gate.verify_with(
+        timestamp,
+        signature,
+        body,
+        now_unix,
+        now,
+        parse_config_request,
+    )
 }
 
 /// 대기열 판정 결과를 음성 API 오류로.
@@ -687,6 +932,11 @@ impl AppVoiceHost {
 }
 
 impl VoiceHost for AppVoiceHost {
+    fn relay_enabled(&self, guild_id: u64) -> bool {
+        let settings = self.state.app.remote.load_guild_settings(guild_id);
+        crate::remote::voice_acl::relay_enabled(settings.voice_listen.as_ref())
+    }
+
     fn requester_channel(&self, guild_id: u64, user_id: u64) -> Option<u64> {
         use serenity::all::{GuildId, UserId};
         let cache = self.state.app.discord_cache.get()?;
@@ -844,6 +1094,7 @@ impl VoiceHost for AppVoiceHost {
                 return Err(failed("잘못된 ID".into()));
             };
             let gid = songbird::id::GuildId(gid);
+            crate::web::voice_listen::prepare_call(app, guild_id).await;
             let joined =
                 tokio::time::timeout(JOIN_TIMEOUT, manager.join(gid, songbird::id::ChannelId(cid)))
                     .await;
@@ -1052,11 +1303,16 @@ pub fn spawn(state: Arc<WebState>) {
     // **언제나 루프백에만 묶는다.** 주소는 설정으로 받지 않는다.
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
     let listener_state = ListenerState {
-        gate: Arc::new(VoiceGate::new(key, allow_file)),
+        gate: Arc::new(VoiceGate::with_policy(
+            key,
+            allow_file,
+            VoicePolicy::shared(),
+        )),
         host: Arc::new(AppVoiceHost { state }),
     };
     let router = Router::new()
         .route(PLAY_PATH, post(play_route))
+        .route(CONFIG_PATH, post(config_route))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(listener_state);
     tokio::spawn(async move {
@@ -1064,7 +1320,7 @@ pub fn spawn(state: Arc<WebState>) {
             Ok(listener) => {
                 app.log.info(
                     "VoiceApi",
-                    &format!("음성 비서 내부 API: 켜짐 (http://{addr}{PLAY_PATH}, 루프백 전용)"),
+                    &format!("음성 비서 내부 API: 켜짐 (http://{addr}{PLAY_PATH}, {CONFIG_PATH}, 루프백 전용)"),
                 );
                 if let Err(error) = axum::serve(
                     listener,
@@ -1130,6 +1386,64 @@ async fn play_route(
             error.into_response()
         }
     }
+}
+
+/// 음성 비서가 30초마다 부른다. 서버별 켜짐·호출어를 돌려주고, 부른 비서 봇을 기억한다
+/// (같은 채널에 그 봇이 있으면 음악봇 직접 듣기가 양보한다 — `voice_listen`).
+async fn config_route(
+    State(listener): State<ListenerState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !peer.ip().is_loopback() {
+        return VoiceError::Unauthorized.into_response();
+    }
+    let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+    let request = match handle_config(
+        &listener.gate,
+        header(HEADER_TIMESTAMP),
+        header(HEADER_SIGNATURE),
+        &body,
+        chrono::Utc::now().timestamp(),
+        Instant::now(),
+    ) {
+        Ok(request) => request,
+        Err(error) => {
+            listener.host.state.app.log.info(
+                "VoiceApi",
+                &format!("Voice config request rejected: {}.", error.code()),
+            );
+            return error.into_response();
+        }
+    };
+    let state = &listener.host.state;
+    super::voice_listen::note_assistant(request.bot_user_id, &request.guild_ids);
+    let base = state.app.public_base_url.get().cloned();
+    let guilds: serde_json::Map<String, Value> = request
+        .guild_ids
+        .iter()
+        .map(|guild_id| {
+            let settings = state.app.remote.load_guild_settings(*guild_id);
+            let mut entry =
+                crate::remote::voice_acl::listen_config_json(settings.voice_listen.as_ref());
+            entry["consoleUrl"] = base
+                .as_ref()
+                .map(|base| json!(format!("{base}/music/guilds/{guild_id}/admin")))
+                .unwrap_or(Value::Null);
+            (guild_id.to_string(), entry)
+        })
+        .collect();
+    (
+        StatusCode::OK,
+        axum::Json(json!({
+            "ok": true,
+            "defaultWake": super::voice_listen::intent::DEFAULT_WAKE,
+            "pollSeconds": super::voice_listen::ASSISTANT_POLL_SECONDS,
+            "guilds": guilds,
+        })),
+    )
+        .into_response()
 }
 
 #[cfg(test)]
@@ -1348,7 +1662,17 @@ mod tests {
         request_id: &str,
         now: Instant,
     ) -> Result<Queued, VoiceError> {
-        let body = make_body(request_id, NOW, "아이유 밤편지");
+        signed_query(gate, host, request_id, now, "아이유 밤편지").await
+    }
+
+    async fn signed_query(
+        gate: &VoiceGate,
+        host: &FakeHost,
+        request_id: &str,
+        now: Instant,
+        query: &str,
+    ) -> Result<Queued, VoiceError> {
+        let body = make_body(request_id, NOW, query);
         let signature = sign(KEY, &NOW.to_string(), &body);
         call(gate, host, &body, NOW, Some(signature), NOW, now).await
     }
@@ -1520,8 +1844,13 @@ mod tests {
         let gate = gate("rate", &allow_me());
         let host = FakeHost::new(Some(CHANNEL), Some(CHANNEL));
         let start = Instant::now();
-        assert!(signed(&gate, &host, "r1", start).await.is_ok());
-        let result = signed(&gate, &host, "r2", start + Duration::from_secs(3)).await;
+        assert!(
+            signed_query(&gate, &host, "r1", start, "밤편지")
+                .await
+                .is_ok()
+        );
+        let result =
+            signed_query(&gate, &host, "r2", start + Duration::from_secs(3), "좋은날").await;
         assert_eq!(
             result,
             Err(VoiceError::RateLimited {
@@ -1529,9 +1858,15 @@ mod tests {
             })
         );
         assert!(
-            signed(&gate, &host, "r3", start + Duration::from_secs(11))
-                .await
-                .is_ok()
+            signed_query(
+                &gate,
+                &host,
+                "r3",
+                start + Duration::from_secs(11),
+                "좋은날"
+            )
+            .await
+            .is_ok()
         );
         assert_eq!(host.commits.load(Ordering::SeqCst), 2);
     }
@@ -1712,5 +2047,185 @@ mod tests {
         let gate = VoiceGate::new(KEY.to_vec(), PathBuf::from("x.json"));
         let text = format!("{gate:?}");
         assert!(!text.contains("0123456789abcdef"));
+    }
+
+    /// 음성 비서 경유와 직접 듣기가 같은 사람의 같은 말을 각각 받아써도 한 번만 담긴다.
+    #[tokio::test]
+    async fn relay_and_direct_share_one_duplicate_guard() {
+        let policy = Arc::new(VoicePolicy::default());
+        let path =
+            std::env::temp_dir().join(format!("mc-voice-shared-{}.json", std::process::id()));
+        std::fs::write(&path, allow_me()).unwrap();
+        let gate = VoiceGate::with_policy(KEY.to_vec(), path.clone(), policy.clone());
+        let host = FakeHost::new(Some(CHANNEL), Some(CHANNEL));
+        let now = Instant::now();
+        // 직접 듣기가 먼저 담는다(띄어쓰기만 다른 받아쓰기).
+        let direct = PlayRequest {
+            guild_id: GUILD,
+            user_id: USER,
+            voice_channel_id: CHANNEL,
+            query: "아이유 밤편지".into(),
+            request_id: "direct-1".into(),
+            ts: NOW,
+        };
+        let legacy = legacy_users_in(&path, GUILD);
+        assert!(
+            handle_request(&policy, &host, &legacy, direct.clone(), now)
+                .await
+                .is_ok()
+        );
+        // 비서가 1.2초 뒤 같은 말을 보낸다 → duplicate(속도 제한보다 먼저).
+        let relay = signed_query(
+            &gate,
+            &host,
+            "relay-1",
+            now + Duration::from_millis(1200),
+            "아이유밤편지!",
+        )
+        .await;
+        assert_eq!(relay, Err(VoiceError::RecentDuplicate));
+        assert_eq!(
+            VoiceError::RecentDuplicate.code(),
+            "duplicate",
+            "비서와의 계약 코드는 그대로"
+        );
+        assert_eq!(host.commits.load(Ordering::SeqCst), 1);
+        // 실패한 요청은 자리를 돌려준다 — 같은 말을 다시 해도 받는다.
+        let other = PlayRequest {
+            query: "없는 곡".into(),
+            request_id: "direct-2".into(),
+            user_id: USER + 1,
+            ..direct
+        };
+        assert!(
+            handle_request(&policy, &host, &[USER + 1], other.clone(), now)
+                .await
+                .is_err()
+        );
+        assert!(policy.claim_recent(GUILD, USER + 1, "없는 곡", now).is_ok());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn disabled_server_rejects_relay() {
+        struct Off(FakeHost);
+        impl VoiceHost for Off {
+            fn relay_enabled(&self, _: u64) -> bool {
+                false
+            }
+            fn requester_channel(&self, g: u64, u: u64) -> Option<u64> {
+                self.0.requester_channel(g, u)
+            }
+            fn bot_channel(&self, g: u64) -> BoxFuture<'_, Option<u64>> {
+                self.0.bot_channel(g)
+            }
+            fn voice_allowed(&self, g: u64, u: u64, l: &[u64]) -> Result<(), VoiceError> {
+                self.0.voice_allowed(g, u, l)
+            }
+            fn check_access(&self, g: u64, u: u64) -> Result<(), VoiceError> {
+                self.0.check_access(g, u)
+            }
+            fn resolve<'a>(&'a self, q: &'a str) -> BoxFuture<'a, Result<TrackRef, VoiceError>> {
+                self.0.resolve(q)
+            }
+            fn precheck<'a>(
+                &'a self,
+                g: u64,
+                u: u64,
+                t: &'a TrackRef,
+            ) -> BoxFuture<'a, Result<(), VoiceError>> {
+                self.0.precheck(g, u, t)
+            }
+            fn join(&self, g: u64, c: u64) -> BoxFuture<'_, Result<(), VoiceError>> {
+                self.0.join(g, c)
+            }
+            fn leave(&self, g: u64) -> BoxFuture<'_, ()> {
+                self.0.leave(g)
+            }
+            fn enqueue(
+                &self,
+                g: u64,
+                u: u64,
+                t: TrackRef,
+            ) -> BoxFuture<'_, Result<Queued, VoiceError>> {
+                self.0.enqueue(g, u, t)
+            }
+            fn after_enqueue(&self, g: u64, u: u64, q: &Queued) {
+                self.0.after_enqueue(g, u, q)
+            }
+        }
+        let gate = gate("disabled", &allow_me());
+        let host = Off(FakeHost::new(Some(CHANNEL), Some(CHANNEL)));
+        let body = make_body("r1", NOW, "밤편지");
+        let signature = sign(KEY, &NOW.to_string(), &body);
+        let result = handle_play(
+            &gate,
+            &host,
+            Some(&NOW.to_string()),
+            Some(&signature),
+            &body,
+            NOW,
+            Instant::now(),
+        )
+        .await;
+        assert_eq!(result, Err(VoiceError::Disabled));
+        assert_eq!(VoiceError::Disabled.code(), "disabled");
+        assert_eq!(host.0.commits.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn config_request_is_signed_and_parsed() {
+        let gate = VoiceGate::new(KEY.to_vec(), PathBuf::from("x.json"));
+        let body = serde_json::to_vec(&json!({
+            "bot_user_id": "777",
+            "guild_ids": ["100", 101, "100"],
+            "request_id": "cfg-1",
+            "ts": NOW,
+        }))
+        .unwrap();
+        let signature = sign(KEY, &NOW.to_string(), &body);
+        let now = Instant::now();
+        let parsed = handle_config(
+            &gate,
+            Some(&NOW.to_string()),
+            Some(&signature),
+            &body,
+            NOW,
+            now,
+        )
+        .unwrap();
+        assert_eq!(parsed.bot_user_id, 777);
+        assert_eq!(parsed.guild_ids, vec![100, 101]);
+        // 같은 request_id 재사용·서명 틀림은 막는다.
+        assert_eq!(
+            handle_config(
+                &gate,
+                Some(&NOW.to_string()),
+                Some(&signature),
+                &body,
+                NOW,
+                now
+            ),
+            Err(VoiceError::Replayed)
+        );
+        assert_eq!(
+            handle_config(&gate, Some(&NOW.to_string()), Some("00"), &body, NOW, now),
+            Err(VoiceError::Unauthorized)
+        );
+        let bad =
+            serde_json::to_vec(&json!({"bot_user_id": "1", "request_id": "cfg-2", "ts": NOW}))
+                .unwrap();
+        let signature = sign(KEY, &NOW.to_string(), &bad);
+        assert!(matches!(
+            handle_config(
+                &gate,
+                Some(&NOW.to_string()),
+                Some(&signature),
+                &bad,
+                NOW,
+                now
+            ),
+            Err(VoiceError::BadRequest(_))
+        ));
     }
 }

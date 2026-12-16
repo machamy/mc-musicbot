@@ -1,0 +1,1027 @@
+//! 음악봇이 **직접** 음성 채널을 듣고 「헤이 음악봇 ○○ 틀어줘」를 처리한다.
+//!
+//! 음성 비서 없이도 된다. 받아쓰기는 같은 PC 의 사이드카(`stt`, 기본 `127.0.0.1:8695`)를 찾아 쓰고,
+//! 호출어·의도는 음성 비서와 같은 규칙(`intent`)으로 판정한 뒤, 곡 담기는 음성 비서 경유와
+//! **같은 함수**(`voice_api::handle_request`)를 지난다 — 권한·속도 제한·대기열 한도가 한 곳에만 있다.
+//!
+//! ## 언제 듣나
+//!
+//! 전부 맞아야 듣는다([`compute_live`]).
+//! 1. 봇 주인이 전역 「음악봇이 직접 듣기 허용」을 켰다(`GlobalSettings::voice_listen_allowed`).
+//! 2. 이 서버 콘솔에서 「헤이 음악봇」을 켰고 「음악봇이 직접 듣기」가 켜져 있다(`VoiceListenSettings`).
+//! 3. 봇이 음성 채널에 있고, **그 연결이 듣기용으로 열렸다**(입장 전에 Decode 로 준비). 켜기 전에
+//!    이미 들어가 있던 연결은 다음 입장부터 듣는다 — 재생을 끊지 않으려고 강제로 다시 붙지 않는다.
+//! 4. 같은 채널에 음성 비서 봇이 없다. 있으면 **양보한다**(받아쓰기를 두 번 하지 않고, 같은 곡을
+//!    두 번 담지 않게). 음성 비서는 `/internal/voice/config` 를 부를 때 자기 봇 ID 를 알려 준다.
+//! 5. 받아쓰기 서버가 응답한다.
+//!
+//! ## 보조 PC 부담을 줄이는 순서
+//!
+//! 틱(20ms)에서 **봇·권한 없는 사람의 소리는 바로 버린다**(ACL 은 `remote::voice_acl` 그대로) →
+//! 길이·음량 VAD(`segmenter`) → 사람당 분당 12회·서버당 대기 2개·4초 지난 발화 버리기 →
+//! 받아쓰기는 한 번에 하나. 받아쓴 글·녹음은 저장하지 않는다(로그에는 길이·시간·결과 종류만).
+
+pub mod intent;
+pub mod segmenter;
+pub mod stt;
+
+use super::WebState;
+use super::voice_api::{AppVoiceHost, PlayRequest, VoiceError, VoiceHost, VoicePolicy};
+use segmenter::{SegmentConfig, Segmenter, Utterance};
+use serde_json::{Value, json};
+use songbird::events::{CoreEvent, Event, EventContext, EventHandler as VoiceEventHandler};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant};
+use stt::Health;
+use tokio::sync::{Notify, mpsc};
+
+/// 음성 비서가 설정을 다시 읽는 간격(초). 응답에 실어 보낸다.
+pub const ASSISTANT_POLL_SECONDS: u64 = 30;
+/// 이만큼 소식이 없으면 그 비서 봇은 꺼진 것으로 본다(양보 해제).
+const ASSISTANT_TTL: Duration = Duration::from_secs(ASSISTANT_POLL_SECONDS * 5);
+const REFRESH_EVERY: Duration = Duration::from_secs(2);
+const HEALTH_EVERY: Duration = Duration::from_secs(30);
+/// 콘솔이 열려 있을 때 이보다 오래된 상태면 다시 본다.
+const HEALTH_STALE_FOR_CONSOLE: Duration = Duration::from_secs(10);
+/// 권한 판정 캐시. 콘솔에서 저장하면 즉시 지운다.
+const ALLOW_TTL: Duration = Duration::from_secs(30);
+/// 말이 끝나고 이보다 오래 줄 서 있던 발화는 버린다(늦은 명령은 헷갈린다).
+const STALE_AFTER: Duration = Duration::from_secs(4);
+const PER_GUILD_PENDING: usize = 2;
+/// 스피커 소리가 마이크로 새는 사람 등 — 한 사람이 받아쓰기를 독차지하지 않게.
+const PER_USER_PER_MINUTE: usize = 12;
+const NOTICE_COOLDOWN: Duration = Duration::from_secs(30);
+const QUEUE_CAPACITY: usize = 16;
+
+// ───────────────────────── 음성 비서 기억 ─────────────────────────
+
+fn assistants() -> &'static Mutex<HashMap<u64, Instant>> {
+    static SEEN: OnceLock<Mutex<HashMap<u64, Instant>>> = OnceLock::new();
+    SEEN.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 음성 비서가 설정을 읽어 갔다 — 그 봇 계정을 기억한다(양보 판정용).
+pub fn note_assistant(bot_user_id: u64, _guild_ids: &[u64]) {
+    let mut seen = assistants().lock().unwrap();
+    seen.retain(|_, at| at.elapsed() < ASSISTANT_TTL);
+    seen.insert(bot_user_id, Instant::now());
+}
+
+fn live_assistants() -> Vec<u64> {
+    let seen = assistants().lock().unwrap();
+    seen.iter()
+        .filter(|(_, at)| at.elapsed() < ASSISTANT_TTL)
+        .map(|(id, _)| *id)
+        .collect()
+}
+
+// ───────────────────────── 상태 판정 ─────────────────────────
+
+/// 지금 이 서버에서 듣고 있나 — 콘솔 표시와 틱 거르기가 같은 값을 쓴다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Live {
+    /// 이 서버에서 「헤이 음악봇」이 꺼졌거나 직접 듣기를 껐다.
+    Off,
+    /// 봇 주인이 직접 듣기를 허용하지 않았다.
+    GlobalOff,
+    /// 봇이 음성 채널에 없다(들어오면 듣는다).
+    NotConnected,
+    /// 지금 연결은 켜기 전에 열렸다. 다음 입장부터 듣는다.
+    NextJoin,
+    /// 같은 채널에 음성 비서가 있어 양보 중.
+    Yielding,
+    /// 받아쓰기 서버를 쓸 수 없다.
+    SttDown,
+    Listening,
+}
+
+impl Live {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::GlobalOff => "global_off",
+            Self::NotConnected => "not_connected",
+            Self::NextJoin => "next_join",
+            Self::Yielding => "yielding",
+            Self::SttDown => "stt_down",
+            Self::Listening => "listening",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LiveInputs {
+    /// 서버 설정: 켜짐 + 직접 듣기.
+    pub guild_direct: bool,
+    pub global_allowed: bool,
+    pub bot_in_voice: bool,
+    /// 지금 연결이 듣기용(Decode)으로 열렸나.
+    pub connection_ready: bool,
+    pub assistant_in_channel: bool,
+    pub stt_usable: bool,
+}
+
+pub fn compute_live(inputs: LiveInputs) -> Live {
+    if !inputs.guild_direct {
+        Live::Off
+    } else if !inputs.global_allowed {
+        Live::GlobalOff
+    } else if !inputs.bot_in_voice {
+        Live::NotConnected
+    } else if !inputs.connection_ready {
+        Live::NextJoin
+    } else if inputs.assistant_in_channel {
+        Live::Yielding
+    } else if !inputs.stt_usable {
+        Live::SttDown
+    } else {
+        Live::Listening
+    }
+}
+
+// ───────────────────────── 세션 ─────────────────────────
+
+#[derive(Debug, Default, Clone, Copy)]
+struct Counters {
+    utterances: u64,
+    dropped_short: u64,
+    dropped_quiet: u64,
+    dropped_busy: u64,
+    dropped_stale: u64,
+    transcribed: u64,
+    woke: u64,
+    near_miss: u64,
+    queued: u64,
+}
+
+struct Inner {
+    ssrc_user: HashMap<u32, u64>,
+    segmenter: Segmenter,
+    /// 사용자 → (허용, 판정 시각). 봇·권한 없는 사람은 false.
+    allowed: HashMap<u64, (bool, Instant)>,
+    fetching: HashSet<u64>,
+    wake_words: Vec<String>,
+    user_hits: HashMap<u64, VecDeque<Instant>>,
+    notices: HashMap<u64, Instant>,
+    counters: Counters,
+}
+
+/// 한 음성 연결 동안의 상태. 입장할 때마다 새로 만든다.
+struct Session {
+    guild_id: u64,
+    epoch: u64,
+    active: AtomicBool,
+    announced: AtomicBool,
+    pending: AtomicUsize,
+    /// 지금 듣는 채널(0 = 모름).
+    channel: AtomicU64,
+    live: Mutex<Live>,
+    inner: Mutex<Inner>,
+}
+
+impl Session {
+    fn new(guild_id: u64, epoch: u64) -> Self {
+        Self {
+            guild_id,
+            epoch,
+            active: AtomicBool::new(false),
+            announced: AtomicBool::new(false),
+            pending: AtomicUsize::new(0),
+            channel: AtomicU64::new(0),
+            live: Mutex::new(Live::NotConnected),
+            inner: Mutex::new(Inner {
+                ssrc_user: HashMap::new(),
+                segmenter: Segmenter::new(SegmentConfig::default()),
+                allowed: HashMap::new(),
+                fetching: HashSet::new(),
+                wake_words: Vec::new(),
+                user_hits: HashMap::new(),
+                notices: HashMap::new(),
+                counters: Counters::default(),
+            }),
+        }
+    }
+}
+
+struct Job {
+    guild_id: u64,
+    epoch: u64,
+    user_id: u64,
+    channel_id: u64,
+    pcm: Vec<i16>,
+    ended: Instant,
+}
+
+// ───────────────────────── 허브 ─────────────────────────
+
+pub struct Hub {
+    state: Arc<WebState>,
+    http: reqwest::Client,
+    stt_base: String,
+    health: Mutex<(Health, Option<Instant>)>,
+    sessions: Mutex<HashMap<u64, Arc<Session>>>,
+    /// 이벤트를 붙인 Call — 같은 Call 에 두 번 붙이지 않는다.
+    registered: Mutex<HashMap<u64, Weak<tokio::sync::Mutex<songbird::Call>>>>,
+    next_epoch: AtomicU64,
+    jobs: mpsc::Sender<Job>,
+    wake_up: Notify,
+}
+
+static HUB: OnceLock<Arc<Hub>> = OnceLock::new();
+
+/// 웹이 뜰 때 한 번. 직접 듣기를 아무 서버도 안 켜면 받아쓰기 서버도 두드리지 않는다.
+pub fn spawn(state: Arc<WebState>) {
+    let (tx, rx) = mpsc::channel(QUEUE_CAPACITY);
+    let hub = Arc::new(Hub {
+        state,
+        http: reqwest::Client::new(),
+        stt_base: stt::base_url(),
+        health: Mutex::new((Health::Unknown, None)),
+        sessions: Mutex::new(HashMap::new()),
+        registered: Mutex::new(HashMap::new()),
+        next_epoch: AtomicU64::new(1),
+        jobs: tx,
+        wake_up: Notify::new(),
+    });
+    if HUB.set(hub.clone()).is_err() {
+        return;
+    }
+    hub.state.app.log.info(
+        "VoiceListen",
+        &format!("음악봇 직접 듣기 준비 (받아쓰기 서버: {})", hub.stt_base),
+    );
+    tokio::spawn(worker(hub.clone(), rx));
+    tokio::spawn(refresher(hub));
+}
+
+/// 콘솔에서 이 서버 설정·권한을 저장했다 — 권한 캐시를 버리고 바로 다시 판정한다.
+pub fn invalidate(guild_id: u64) {
+    let Some(hub) = HUB.get() else { return };
+    if let Some(session) = hub.session(guild_id) {
+        let mut inner = session.inner.lock().unwrap();
+        inner.allowed.clear();
+        inner.segmenter.clear();
+    }
+    hub.wake_up.notify_one();
+}
+
+/// **입장 직전에** 부른다(세 입장 경로 모두). 듣기를 켠 서버면 이 연결을 16 kHz mono 로 열고
+/// 수신 이벤트를 붙인다. 아니면 Pass(복호화도 안 함)로 연다.
+pub async fn prepare_call(app: &Arc<crate::app::App>, guild_id: u64) {
+    let _ = app;
+    if let Some(hub) = HUB.get() {
+        hub.prepare(guild_id).await;
+    }
+}
+
+/// 콘솔 카드에 보여 줄 지금 상태.
+pub async fn status_json(
+    state: &Arc<WebState>,
+    guild_id: u64,
+    settings: &crate::remote::RemoteGuildSettings,
+) -> Value {
+    let global_allowed = state.app.db.load_global_settings().voice_listen_allowed;
+    let listen = settings.voice_listen.as_ref();
+    let guild_direct = crate::remote::voice_acl::direct_enabled(listen, true);
+    let (health, live, channel) = match HUB.get() {
+        Some(hub) => {
+            if guild_direct || listen.is_some_and(|listen| listen.enabled) {
+                hub.ensure_health(HEALTH_STALE_FOR_CONSOLE).await;
+            }
+            let health = hub.health.lock().unwrap().0.clone();
+            let (live, channel) = hub.live_for(guild_id, settings, global_allowed, &health);
+            (health, live, channel)
+        }
+        None => (Health::Unknown, Live::Off, None),
+    };
+    let detail = match &health {
+        Health::Down(reason) => Some(reason.clone()),
+        Health::Cooling { seconds } => {
+            Some(format!("GPU 받아쓰기가 오류 뒤 {seconds}초 쉬는 중이에요."))
+        }
+        Health::Ready { warm: false } => {
+            Some("모델을 아직 올리지 않았어요(첫 요청이 몇 초 늦어요).".into())
+        }
+        _ => None,
+    };
+    let assistant_seen = !live_assistants().is_empty();
+    json!({
+        "globalAllowed": global_allowed,
+        "configured": listen.is_some(),
+        "defaultWake": intent::DEFAULT_WAKE,
+        // 호출어 판정을 옮겨 온 음성 비서 커밋 — 두 봇의 판정이 같은 판인지 볼 때.
+        "intentSource": intent::UPSTREAM_COMMIT,
+        "maxWakeWords": intent::MAX_WAKE_WORDS,
+        "maxWakeChars": intent::MAX_WAKE_CHARS,
+        "stt": {
+            "state": health.code(),
+            "url": HUB.get().map(|hub| hub.stt_base.clone()).unwrap_or_else(stt::base_url),
+            "detail": detail,
+        },
+        "live": live.code(),
+        "channelId": channel.map(|id| id.to_string()),
+        "channelName": channel.and_then(|_| super::remote::bot_voice_status_of(&state.app, guild_id).channel_name),
+        "assistantConnected": assistant_seen,
+    })
+}
+
+impl Hub {
+    fn session(&self, guild_id: u64) -> Option<Arc<Session>> {
+        self.sessions.lock().unwrap().get(&guild_id).cloned()
+    }
+
+    async fn prepare(self: &Arc<Self>, guild_id: u64) {
+        use songbird::driver::{Channels, DecodeConfig, DecodeMode, SampleRate};
+        let app = &self.state.app;
+        let settings = app.remote.load_guild_settings(guild_id);
+        let global = app.db.load_global_settings().voice_listen_allowed;
+        let want = crate::remote::voice_acl::direct_enabled(settings.voice_listen.as_ref(), global);
+        let (Some(manager), Some(gid)) = (app.songbird.get(), std::num::NonZeroU64::new(guild_id))
+        else {
+            return;
+        };
+        let call = manager.get_or_insert(songbird::id::GuildId(gid));
+        {
+            let mut guard = call.lock().await;
+            let driver: &mut songbird::Driver = &mut guard;
+            let mode = if want {
+                DecodeMode::Decode(DecodeConfig::new(Channels::Mono, SampleRate::Hz16000))
+            } else {
+                DecodeMode::Pass
+            };
+            let config = driver.config().clone().decode_mode(mode);
+            driver.set_config(config);
+            if want {
+                let mut registered = self.registered.lock().unwrap();
+                let same = registered
+                    .get(&guild_id)
+                    .and_then(Weak::upgrade)
+                    .is_some_and(|existing| Arc::ptr_eq(&existing, &call));
+                if !same {
+                    let receiver = Receiver {
+                        hub: Arc::downgrade(self),
+                        guild_id,
+                    };
+                    for event in [
+                        CoreEvent::SpeakingStateUpdate,
+                        CoreEvent::VoiceTick,
+                        CoreEvent::ClientDisconnect,
+                        CoreEvent::DriverDisconnect,
+                    ] {
+                        driver.add_global_event(event.into(), receiver.clone());
+                    }
+                    registered.insert(guild_id, Arc::downgrade(&call));
+                }
+            }
+        }
+        let mut sessions = self.sessions.lock().unwrap();
+        if want {
+            let epoch = self.next_epoch.fetch_add(1, Ordering::Relaxed);
+            sessions.insert(guild_id, Arc::new(Session::new(guild_id, epoch)));
+        } else {
+            sessions.remove(&guild_id);
+        }
+        drop(sessions);
+        self.wake_up.notify_one();
+    }
+
+    /// 받아쓰기 서버 상태가 `max_age` 보다 오래됐으면 다시 본다.
+    async fn ensure_health(&self, max_age: Duration) {
+        let stale = self
+            .health
+            .lock()
+            .unwrap()
+            .1
+            .is_none_or(|at| at.elapsed() >= max_age);
+        if stale {
+            let health = stt::probe(&self.http, &self.stt_base).await;
+            *self.health.lock().unwrap() = (health, Some(Instant::now()));
+        }
+    }
+
+    /// (상태, 듣는 채널). 디스코드 캐시와 설정만 본다 — 틱과 콘솔이 같은 답을 내게.
+    fn live_for(
+        &self,
+        guild_id: u64,
+        settings: &crate::remote::RemoteGuildSettings,
+        global_allowed: bool,
+        health: &Health,
+    ) -> (Live, Option<u64>) {
+        let app = &self.state.app;
+        let listen = settings.voice_listen.as_ref();
+        let bot_channel = super::remote::bot_voice_status_of(app, guild_id).channel_id;
+        let session = self.session(guild_id);
+        let inputs = LiveInputs {
+            guild_direct: crate::remote::voice_acl::direct_enabled(listen, true),
+            global_allowed,
+            bot_in_voice: bot_channel.is_some(),
+            connection_ready: session.is_some(),
+            assistant_in_channel: bot_channel
+                .is_some_and(|channel| assistant_in_channel(app, guild_id, channel)),
+            stt_usable: health.usable(),
+        };
+        (compute_live(inputs), bot_channel)
+    }
+
+    /// 2초마다 — 세션마다 듣기 여부·호출어를 다시 맞추고, 처음 듣기 시작하면 채널에 알린다.
+    async fn refresh(self: &Arc<Self>) {
+        let sessions: Vec<Arc<Session>> = self.sessions.lock().unwrap().values().cloned().collect();
+        if sessions.is_empty() {
+            return;
+        }
+        self.ensure_health(HEALTH_EVERY).await;
+        let health = self.health.lock().unwrap().0.clone();
+        let global = self
+            .state
+            .app
+            .db
+            .load_global_settings()
+            .voice_listen_allowed;
+        for session in sessions {
+            let settings = self.state.app.remote.load_guild_settings(session.guild_id);
+            let (live, channel) = self.live_for(session.guild_id, &settings, global, &health);
+            let listening = live == Live::Listening;
+            let previous_channel = session
+                .channel
+                .swap(channel.unwrap_or(0), Ordering::Relaxed);
+            let was = session.active.swap(listening, Ordering::Relaxed);
+            *session.live.lock().unwrap() = live;
+            let words = intent::effective_wake(
+                &settings
+                    .voice_listen
+                    .as_ref()
+                    .map(|listen| listen.wake_words.clone())
+                    .unwrap_or_default(),
+            );
+            {
+                let mut inner = session.inner.lock().unwrap();
+                if inner.wake_words != words {
+                    inner.wake_words = words.clone();
+                }
+                inner.allowed.retain(|_, (_, at)| at.elapsed() < ALLOW_TTL);
+                // 듣기를 멈췄거나 채널이 바뀌면 모으던 소리는 버린다.
+                if !listening || previous_channel != channel.unwrap_or(0) {
+                    inner.segmenter.clear();
+                }
+            }
+            if listening && !was {
+                self.state.app.log.info(
+                    "VoiceListen",
+                    &format!(
+                        "Listening for wake word in guild {} (channel {:?}).",
+                        session.guild_id, channel
+                    ),
+                );
+            }
+            if listening
+                && let Some(channel) = channel
+                && !session.announced.swap(true, Ordering::Relaxed)
+            {
+                let wake = words
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| intent::DEFAULT_WAKE.into());
+                let app = self.state.app.clone();
+                let guild_id = session.guild_id;
+                tokio::spawn(async move {
+                    notice(
+                        &app,
+                        guild_id,
+                        channel,
+                        &format!(
+                            "🎙 이 음성 채널에서 「헤이 {wake}」를 듣고 있어요. 허용된 사람의 말만 이 PC 에서 받아쓰고, \
+                             녹음과 받아쓴 글은 저장하지 않아요. 예: 「헤이 {wake} 아이유 밤편지 틀어줘」 · \
+                             끄기·권한: 서버 관리 콘솔 → 권한 → 🎙 음성으로 곡 담기"
+                        ),
+                    )
+                    .await;
+                });
+            }
+        }
+    }
+
+    /// 틱 하나. **여기서는 DB·HTTP 를 안 한다** — 메모리 판정·버퍼·`try_send` 만.
+    fn on_tick(
+        self: &Arc<Self>,
+        session: &Arc<Session>,
+        tick: &songbird::events::context_data::VoiceTick,
+    ) {
+        if !session.active.load(Ordering::Relaxed) {
+            return;
+        }
+        let now = Instant::now();
+        let mut fetch: Vec<u64> = Vec::new();
+        let mut finished: Vec<Utterance> = Vec::new();
+        {
+            let mut inner = session.inner.lock().unwrap();
+            let mut speaking: Vec<(u32, u64, &[i16])> = Vec::new();
+            for (ssrc, data) in &tick.speaking {
+                let Some(&user) = inner.ssrc_user.get(ssrc) else {
+                    continue;
+                };
+                match inner.allowed.get(&user) {
+                    Some((true, at)) if at.elapsed() < ALLOW_TTL => {}
+                    // 권한 없는 사람·봇: 버퍼에도 안 넣는다.
+                    Some((false, at)) if at.elapsed() < ALLOW_TTL => continue,
+                    _ => {
+                        fetch.push(user);
+                        continue;
+                    }
+                }
+                let Some(pcm) = data.decoded_voice.as_ref() else {
+                    continue;
+                };
+                speaking.push((*ssrc, user, pcm.as_slice()));
+            }
+            let (done, dropped) = inner.segmenter.tick(speaking);
+            for reason in dropped {
+                match reason {
+                    segmenter::Dropped::Short => inner.counters.dropped_short += 1,
+                    segmenter::Dropped::Quiet => inner.counters.dropped_quiet += 1,
+                }
+            }
+            for utterance in done {
+                inner.counters.utterances += 1;
+                let hits = inner.user_hits.entry(utterance.user_id).or_default();
+                while hits
+                    .front()
+                    .is_some_and(|at| now.duration_since(*at) >= Duration::from_secs(60))
+                {
+                    hits.pop_front();
+                }
+                if hits.len() >= PER_USER_PER_MINUTE {
+                    inner.counters.dropped_busy += 1;
+                    continue;
+                }
+                hits.push_back(now);
+                finished.push(utterance);
+            }
+            fetch.retain(|user| inner.fetching.insert(*user));
+        }
+        for user in fetch {
+            let hub = self.clone();
+            let session = session.clone();
+            tokio::spawn(async move {
+                let allowed = hub.compute_allowed(session.guild_id, user);
+                let mut inner = session.inner.lock().unwrap();
+                inner.fetching.remove(&user);
+                inner.allowed.insert(user, (allowed, Instant::now()));
+            });
+        }
+        let channel = session.channel.load(Ordering::Relaxed);
+        for utterance in finished {
+            if channel == 0 || session.pending.load(Ordering::Relaxed) >= PER_GUILD_PENDING {
+                session.inner.lock().unwrap().counters.dropped_busy += 1;
+                continue;
+            }
+            let ended =
+                now - Duration::from_millis(u64::from(utterance.trailing_silence_ticks) * 20);
+            session.pending.fetch_add(1, Ordering::Relaxed);
+            let job = Job {
+                guild_id: session.guild_id,
+                epoch: session.epoch,
+                user_id: utterance.user_id,
+                channel_id: channel,
+                pcm: utterance.pcm,
+                ended,
+            };
+            if self.jobs.try_send(job).is_err() {
+                session.pending.fetch_sub(1, Ordering::Relaxed);
+                session.inner.lock().unwrap().counters.dropped_busy += 1;
+            }
+        }
+    }
+
+    /// 이 사람의 소리를 받아쓸 수 있나 — 봇이 아니고 「음성으로 곡 담기」 권한이 있어야 한다.
+    fn compute_allowed(&self, guild_id: u64, user_id: u64) -> bool {
+        let state = &self.state;
+        if is_bot(&state.app, guild_id, user_id) {
+            return false;
+        }
+        let legacy = super::voice_api::legacy_users_in(
+            &super::voice_api::legacy_allow_path(&state.app.config.data_root),
+            guild_id,
+        );
+        let host = AppVoiceHost {
+            state: state.clone(),
+        };
+        host.voice_allowed(guild_id, user_id, &legacy).is_ok()
+    }
+
+    async fn handle_job(self: &Arc<Self>, job: Job) {
+        let Some(session) = self.session(job.guild_id).filter(|s| s.epoch == job.epoch) else {
+            return;
+        };
+        if !session.active.load(Ordering::Relaxed) {
+            return;
+        }
+        if job.ended.elapsed() > STALE_AFTER {
+            session.inner.lock().unwrap().counters.dropped_stale += 1;
+            return;
+        }
+        let meta = job_meta(&job);
+        let audio_ms = job.pcm.len() as u64 / segmenter::SAMPLES_PER_MS;
+        let started = Instant::now();
+        let result = stt::transcribe(&self.http, &self.stt_base, &job.pcm).await;
+        drop(job.pcm);
+        let result = match result {
+            Ok(result) => result,
+            Err(reason) => {
+                self.state.app.log.warn(
+                    "VoiceListen",
+                    &format!("Transcription failed ({reason}) in guild {}.", job.guild_id),
+                );
+                // 다음 새로 고침 때 서버 상태를 다시 본다.
+                self.health.lock().unwrap().1 = None;
+                return;
+            }
+        };
+        session.inner.lock().unwrap().counters.transcribed += 1;
+        if result.filtered || result.text.trim().is_empty() {
+            return;
+        }
+        let words = session.inner.lock().unwrap().wake_words.clone();
+        // 음성 비서와 같은 판정(헤이 + 호출어 → 비슷한 호출어 → 헤이 빠진 맨 앞 호출어는 곡 담기만).
+        let decision = intent::decide(&result.text, &words);
+        let Some(kind) = decision.intent else {
+            if decision.note.is_some() {
+                // 음악봇 근처 말인데 안 걸렸다 — 몇 번인지만 센다(글은 남기지 않는다).
+                // 판단 모델 후보(decision.ask)도 여기로 온다: 음악봇에는 판단 모델이 없어 담지 않는다
+                // (음성 비서가 같은 채널에 있으면 그쪽이 판단 모델로 처리한다).
+                session.inner.lock().unwrap().counters.near_miss += 1;
+            }
+            return;
+        };
+        session.inner.lock().unwrap().counters.woke += 1;
+        // 받아쓴 글은 남기지 않는다 — 길이·시간·의도 종류만.
+        self.state.app.log.info(
+            "VoiceListen",
+            &format!(
+                "Wake word in guild {} ({} ms audio, stt {} ms, total {} ms): {}",
+                job.guild_id,
+                audio_ms,
+                result.ms,
+                started.elapsed().as_millis(),
+                match &kind {
+                    intent::Intent::Play(_) => "play",
+                    intent::Intent::AskTitle => "ask_title",
+                    intent::Intent::Stop => "stop",
+                    intent::Intent::NotCommand => "not_command",
+                }
+            ),
+        );
+        match kind {
+            intent::Intent::Play(query) => self.play(&session, &meta, query).await,
+            intent::Intent::AskTitle => {
+                let wake = session
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .wake_words
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| intent::DEFAULT_WAKE.into());
+                self.notice_user(
+                    &session,
+                    job.user_id,
+                    job.channel_id,
+                    &format!(
+                        "곡 이름까지 한 번에 말해 주세요. 예: 「헤이 {wake} 아이유 밤편지 틀어줘」"
+                    ),
+                )
+                .await;
+            }
+            intent::Intent::Stop => {
+                self.notice_user(
+                    &session,
+                    job.user_id,
+                    job.channel_id,
+                    "멈추기·넘기기는 아직 음성으로 못 해요. 리모컨이나 디스코드 명령을 써 주세요.",
+                )
+                .await;
+            }
+            intent::Intent::NotCommand => {}
+        }
+    }
+
+    async fn play(self: &Arc<Self>, session: &Arc<Session>, job: &JobMeta, query: String) {
+        // 받아쓰는 사이 끄거나 채널을 옮겼으면 담지 않는다.
+        if !session.active.load(Ordering::Relaxed)
+            || session.channel.load(Ordering::Relaxed) != job.channel_id
+        {
+            return;
+        }
+        let state = &self.state;
+        let legacy = super::voice_api::legacy_users_in(
+            &super::voice_api::legacy_allow_path(&state.app.config.data_root),
+            job.guild_id,
+        );
+        let host = AppVoiceHost {
+            state: state.clone(),
+        };
+        let request = PlayRequest {
+            guild_id: job.guild_id,
+            user_id: job.user_id,
+            voice_channel_id: job.channel_id,
+            query,
+            request_id: format!("direct-{}-{}", job.guild_id, rand::random::<u64>()),
+            ts: chrono::Utc::now().timestamp(),
+        };
+        let result = super::voice_api::handle_request(
+            &VoicePolicy::shared(),
+            &host,
+            &legacy,
+            request,
+            Instant::now(),
+        )
+        .await;
+        match result {
+            Ok(queued) => {
+                session.inner.lock().unwrap().counters.queued += 1;
+                state.app.log.info(
+                    "VoiceListen",
+                    &format!("Direct voice request queued '{}'.", queued.title),
+                );
+            }
+            // 음성 비서가 같은 말을 방금 담았다 — 조용히 끝낸다.
+            Err(VoiceError::RecentDuplicate) => {}
+            Err(error) => {
+                state.app.log.info(
+                    "VoiceListen",
+                    &format!("Direct voice request rejected: {}.", error.code()),
+                );
+                self.notice_user(session, job.user_id, job.channel_id, &error.message())
+                    .await;
+            }
+        }
+    }
+
+    /// 한 사람에게 짧게 알린다(30초에 한 번까지 — 채팅을 도배하지 않게).
+    async fn notice_user(&self, session: &Arc<Session>, user_id: u64, channel_id: u64, text: &str) {
+        {
+            let mut inner = session.inner.lock().unwrap();
+            if inner
+                .notices
+                .get(&user_id)
+                .is_some_and(|at| at.elapsed() < NOTICE_COOLDOWN)
+            {
+                return;
+            }
+            inner.notices.insert(user_id, Instant::now());
+        }
+        notice(
+            &self.state.app,
+            session.guild_id,
+            channel_id,
+            &format!("🎙 <@{user_id}> {text}"),
+        )
+        .await;
+    }
+}
+
+struct JobMeta {
+    guild_id: u64,
+    user_id: u64,
+    channel_id: u64,
+}
+
+fn job_meta(job: &Job) -> JobMeta {
+    JobMeta {
+        guild_id: job.guild_id,
+        user_id: job.user_id,
+        channel_id: job.channel_id,
+    }
+}
+
+/// 받아쓰기는 한 번에 하나 — 사이드카도 직렬이라 여러 개 보내 봐야 거기서 줄을 선다.
+async fn worker(hub: Arc<Hub>, mut rx: mpsc::Receiver<Job>) {
+    while let Some(job) = rx.recv().await {
+        let session = hub.session(job.guild_id).filter(|s| s.epoch == job.epoch);
+        hub.handle_job(job).await;
+        if let Some(session) = session {
+            session.pending.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+async fn refresher(hub: Arc<Hub>) {
+    loop {
+        hub.refresh().await;
+        tokio::select! {
+            _ = tokio::time::sleep(REFRESH_EVERY) => {}
+            _ = hub.wake_up.notified() => {}
+        }
+    }
+}
+
+/// 음성 채널 자체의 채팅에 남긴다(그 방 사람이 바로 본다). 못 쓰면 마지막 명령 채널로.
+async fn notice(app: &Arc<crate::app::App>, guild_id: u64, voice_channel: u64, text: &str) {
+    let Some(http) = app.http.get() else { return };
+    let message = || {
+        serenity::builder::CreateMessage::new()
+            .content(text)
+            .allowed_mentions(serenity::builder::CreateAllowedMentions::new())
+    };
+    if serenity::model::id::ChannelId::new(voice_channel)
+        .send_message(http, message())
+        .await
+        .is_ok()
+    {
+        return;
+    }
+    let fallback = app
+        .announce_channels
+        .lock()
+        .unwrap()
+        .get(&guild_id)
+        .copied();
+    if let Some(channel) = fallback {
+        let _ = serenity::model::id::ChannelId::new(channel)
+            .send_message(http, message())
+            .await;
+    }
+}
+
+/// 봇 계정(자기 자신 포함)인가 — 다른 봇의 TTS·음악을 받아쓰지 않는다.
+fn is_bot(app: &Arc<crate::app::App>, guild_id: u64, user_id: u64) -> bool {
+    use serenity::all::{GuildId, UserId};
+    let Some(cache) = app.discord_cache.get() else {
+        return true;
+    };
+    if cache.current_user().id.get() == user_id {
+        return true;
+    }
+    let Some(guild) = cache.guild(GuildId::new(guild_id)) else {
+        return true;
+    };
+    let user = UserId::new(user_id);
+    guild
+        .members
+        .get(&user)
+        .map(|member| member.user.bot)
+        .or_else(|| {
+            guild
+                .voice_states
+                .get(&user)
+                .and_then(|voice| voice.member.as_ref().map(|member| member.user.bot))
+        })
+        .unwrap_or(false)
+}
+
+/// 같은 음성 채널에 (설정을 읽어 간) 음성 비서 봇이 있나.
+fn assistant_in_channel(app: &Arc<crate::app::App>, guild_id: u64, channel_id: u64) -> bool {
+    use serenity::all::{GuildId, UserId};
+    let bots = live_assistants();
+    if bots.is_empty() {
+        return false;
+    }
+    let Some(cache) = app.discord_cache.get() else {
+        return false;
+    };
+    let Some(guild) = cache.guild(GuildId::new(guild_id)) else {
+        return false;
+    };
+    bots.iter().any(|bot| {
+        guild
+            .voice_states
+            .get(&UserId::new(*bot))
+            .and_then(|voice| voice.channel_id)
+            .is_some_and(|channel| channel.get() == channel_id)
+    })
+}
+
+// ───────────────────────── songbird 이벤트 ─────────────────────────
+
+#[derive(Clone)]
+struct Receiver {
+    hub: Weak<Hub>,
+    guild_id: u64,
+}
+
+#[async_trait::async_trait]
+impl VoiceEventHandler for Receiver {
+    async fn act(&self, ctx: &EventContext<'_>) -> Option<Event> {
+        let hub = self.hub.upgrade()?;
+        let Some(session) = hub.session(self.guild_id) else {
+            return None;
+        };
+        match ctx {
+            EventContext::SpeakingStateUpdate(speaking) => {
+                if let Some(user) = speaking.user_id {
+                    let mut inner = session.inner.lock().unwrap();
+                    if inner.ssrc_user.insert(speaking.ssrc, user.0) != Some(user.0) {
+                        // SSRC 가 다른 사람에게 다시 붙었다 — 모으던 소리는 segmenter 가 가른다.
+                    }
+                }
+            }
+            EventContext::VoiceTick(tick) => hub.on_tick(&session, tick),
+            EventContext::ClientDisconnect(gone) => {
+                let user = gone.user_id.0;
+                let mut inner = session.inner.lock().unwrap();
+                inner.ssrc_user.retain(|_, owner| *owner != user);
+                inner.segmenter.forget_user(user);
+                inner.allowed.remove(&user);
+            }
+            EventContext::DriverDisconnect(_) => {
+                let mut inner = session.inner.lock().unwrap();
+                inner.segmenter.clear();
+                inner.ssrc_user.clear();
+            }
+            _ => {}
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn all_on() -> LiveInputs {
+        LiveInputs {
+            guild_direct: true,
+            global_allowed: true,
+            bot_in_voice: true,
+            connection_ready: true,
+            assistant_in_channel: false,
+            stt_usable: true,
+        }
+    }
+
+    #[test]
+    fn listens_only_when_everything_lines_up() {
+        assert_eq!(compute_live(all_on()), Live::Listening);
+        assert_eq!(
+            compute_live(LiveInputs::default()),
+            Live::Off,
+            "기본은 꺼짐"
+        );
+        let cases = [
+            (
+                LiveInputs {
+                    guild_direct: false,
+                    ..all_on()
+                },
+                Live::Off,
+            ),
+            (
+                LiveInputs {
+                    global_allowed: false,
+                    ..all_on()
+                },
+                Live::GlobalOff,
+            ),
+            (
+                LiveInputs {
+                    bot_in_voice: false,
+                    ..all_on()
+                },
+                Live::NotConnected,
+            ),
+            (
+                LiveInputs {
+                    connection_ready: false,
+                    ..all_on()
+                },
+                Live::NextJoin,
+            ),
+            (
+                LiveInputs {
+                    assistant_in_channel: true,
+                    ..all_on()
+                },
+                Live::Yielding,
+            ),
+            (
+                LiveInputs {
+                    stt_usable: false,
+                    ..all_on()
+                },
+                Live::SttDown,
+            ),
+        ];
+        for (inputs, expected) in cases {
+            assert_eq!(compute_live(inputs), expected, "{inputs:?}");
+        }
+        // 비서가 있으면 받아쓰기 서버가 죽어 있어도 「양보」가 먼저 보인다(그쪽이 처리 중).
+        let both = LiveInputs {
+            assistant_in_channel: true,
+            stt_usable: false,
+            ..all_on()
+        };
+        assert_eq!(compute_live(both), Live::Yielding);
+    }
+
+    #[test]
+    fn assistants_expire() {
+        note_assistant(4242, &[1]);
+        assert!(live_assistants().contains(&4242));
+        assistants().lock().unwrap().insert(
+            4243,
+            Instant::now() - ASSISTANT_TTL - Duration::from_secs(1),
+        );
+        assert!(!live_assistants().contains(&4243));
+    }
+}

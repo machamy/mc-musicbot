@@ -230,6 +230,100 @@ pub fn parse(value: &Value) -> Result<VoiceRequestAcl, String> {
     Ok(VoiceRequestAcl { default, rules })
 }
 
+// ───────────────────────── 「헤이 음악봇」 켜기·호출어 ─────────────────────────
+
+/// 서버별 「헤이 음악봇」 설정 — **이 서버의 음성 곡 담기 설정은 여기 한 곳이다.**
+///
+/// 음성 비서(클짱·아짱)도 내부 API(`/internal/voice/config`)로 이 값을 읽어 간다. 그래서 켜기·끄기,
+/// 호출어를 음성 비서 쪽에서 따로 정하지 않는다. 누가 쓸 수 있는지는 위의 [`VoiceRequestAcl`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct VoiceListenSettings {
+    /// 이 서버에서 「헤이 음악봇 ○○ 틀어줘」를 받는가. **기본은 꺼짐.**
+    pub enabled: bool,
+    /// 음악봇이 채널에 있을 때 **직접** 듣는가. 끄면 음성 비서 경유만 받는다.
+    /// 같은 채널에 음성 비서가 있으면 켜져 있어도 음악봇은 양보한다(받아쓰기를 두 번 하지 않게).
+    pub direct: bool,
+    /// 호출어(「헤이」 뒤에 오는 이름). 비우면 기본 「음악봇」.
+    pub wake_words: Vec<String>,
+}
+
+impl Default for VoiceListenSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            direct: true,
+            wake_words: Vec::new(),
+        }
+    }
+}
+
+/// 음성 비서 경유 요청을 받는가. **저장한 적 없는 서버(`None`)는 예전처럼 받는다** — 업그레이드만으로
+/// 이미 쓰던 서버가 갑자기 막히지 않게. 한 번 저장하면 그 값을 따른다.
+pub fn relay_enabled(listen: Option<&VoiceListenSettings>) -> bool {
+    listen.is_none_or(|listen| listen.enabled)
+}
+
+/// 음악봇이 직접 들을 서버인가 — 봇 주인의 전역 허용도 함께 본다.
+pub fn direct_enabled(listen: Option<&VoiceListenSettings>, global_allowed: bool) -> bool {
+    global_allowed && listen.is_some_and(|listen| listen.enabled && listen.direct)
+}
+
+pub fn listen_to_json(listen: &VoiceListenSettings) -> Value {
+    json!({
+        "enabled": listen.enabled,
+        "direct": listen.direct,
+        "wakeWords": listen.wake_words,
+    })
+}
+
+/// 음성 비서에게 주는 한 서버의 설정. `configured: false` 면 아직 이 화면에서 저장한 적이 없으니
+/// 음성 비서는 예전 자기 설정(호출어)을 그대로 쓴다.
+pub fn listen_config_json(listen: Option<&VoiceListenSettings>) -> Value {
+    match listen {
+        None => json!({ "configured": false, "enabled": true, "wakeWords": Value::Null }),
+        Some(listen) => json!({
+            "configured": true,
+            "enabled": listen.enabled,
+            "wakeWords": crate::web::voice_listen::intent::effective_wake(&listen.wake_words),
+        }),
+    }
+}
+
+/// 화면이 보낸 값 검증. 호출어는 음성 비서와 같은 규칙(`intent::check_wake`)으로 정리한다.
+pub fn parse_listen(value: &Value) -> Result<VoiceListenSettings, String> {
+    let object = value
+        .as_object()
+        .ok_or("「헤이 음악봇」 설정은 객체여야 해요.")?;
+    let flag = |key: &str, fallback: bool| match object.get(key) {
+        None | Some(Value::Null) => Ok(fallback),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(_) => Err(format!("{key} 는 참/거짓이어야 해요.")),
+    };
+    let words = match object.get("wakeWords") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => {
+            if items.len() > 20 {
+                return Err("호출어가 너무 많아요.".into());
+            }
+            items
+                .iter()
+                .map(|item| {
+                    item.as_str()
+                        .map(str::to_string)
+                        .ok_or_else(|| "호출어는 글자여야 해요.".to_string())
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        }
+        Some(_) => return Err("호출어는 배열이어야 해요.".into()),
+    };
+    Ok(VoiceListenSettings {
+        enabled: flag("enabled", false)?,
+        direct: flag("direct", true)?,
+        wake_words: crate::web::voice_listen::intent::check_wake(&words)?,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -380,5 +474,60 @@ mod tests {
         let settings: super::super::RemoteGuildSettings =
             serde_json::from_str(r#"{"guildId": 1}"#).unwrap();
         assert!(settings.voice_request.is_none());
+    }
+
+    #[test]
+    fn listen_defaults_and_relay_compat() {
+        let fresh = VoiceListenSettings::default();
+        assert!(!fresh.enabled, "기본은 꺼짐");
+        assert!(fresh.direct);
+        // 저장한 적 없는 서버는 예전처럼 비서 경유를 받는다. 직접 듣기는 안 한다.
+        assert!(relay_enabled(None));
+        assert!(!direct_enabled(None, true));
+        assert!(!relay_enabled(Some(&fresh)));
+        let on = VoiceListenSettings {
+            enabled: true,
+            ..Default::default()
+        };
+        assert!(relay_enabled(Some(&on)));
+        assert!(direct_enabled(Some(&on), true));
+        assert!(
+            !direct_enabled(Some(&on), false),
+            "봇 주인이 막으면 직접 듣기 없음"
+        );
+        let relay_only = VoiceListenSettings {
+            enabled: true,
+            direct: false,
+            ..Default::default()
+        };
+        assert!(relay_enabled(Some(&relay_only)));
+        assert!(!direct_enabled(Some(&relay_only), true));
+    }
+
+    #[test]
+    fn listen_parse_validates_wake_words() {
+        let parsed = parse_listen(
+            &json!({"enabled": true, "wakeWords": [" 뮤직  봇 ", "뮤직봇", "음악봇"]}),
+        )
+        .unwrap();
+        assert!(parsed.enabled && parsed.direct);
+        assert_eq!(parsed.wake_words, vec!["뮤직 봇", "음악봇"]);
+        assert!(parse_listen(&json!({"wakeWords": ["헤이 음악봇"]})).is_err());
+        assert!(parse_listen(&json!({"wakeWords": ["봇"]})).is_err());
+        assert!(parse_listen(&json!({"enabled": "yes"})).is_err());
+        assert!(parse_listen(&json!([])).is_err());
+        let round = listen_to_json(&parsed);
+        assert_eq!(parse_listen(&round).unwrap(), parsed);
+    }
+
+    #[test]
+    fn listen_config_for_the_assistant() {
+        let legacy = listen_config_json(None);
+        assert_eq!(legacy["configured"], json!(false));
+        assert_eq!(legacy["wakeWords"], Value::Null);
+        let saved = listen_config_json(Some(&VoiceListenSettings::default()));
+        assert_eq!(saved["configured"], json!(true));
+        assert_eq!(saved["enabled"], json!(false));
+        assert_eq!(saved["wakeWords"], json!(["음악봇"]), "비우면 기본 호출어");
     }
 }

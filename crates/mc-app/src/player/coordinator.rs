@@ -1413,6 +1413,7 @@ impl Coordinator {
             let cid = songbird::id::ChannelId(
                 std::num::NonZeroU64::new(channel_id).ok_or("bad channel id")?,
             );
+            crate::web::voice_listen::prepare_call(app, guild_id).await;
             let c = manager
                 .join(gid, cid)
                 .await

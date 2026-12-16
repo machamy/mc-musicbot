@@ -385,6 +385,9 @@ pub struct GlobalSettings {
     /// 음성으로 곡 담기의 **전역 기본값**(모든 서버). 서버가 「전역 기본값 따름」이고
     /// 그 사람에게 맞는 규칙이 없을 때만 쓰인다. 기본은 허용 안 함 (`remote::voice_acl`).
     pub voice_request_default: bool,
+    /// 음악봇이 **직접** 음성 채널을 듣고 받아쓰기 서버를 쓰도록 허용(모든 서버). 기본은 꺼짐 —
+    /// 받아쓰기는 이 PC 의 GPU 를 쓰므로 호스트 주인이 켠다. 서버별 켜기는 각 서버 콘솔에서.
+    pub voice_listen_allowed: bool,
 }
 
 impl Default for GlobalSettings {
@@ -415,6 +418,7 @@ impl Default for GlobalSettings {
             sponsorblock_remove: false,
             auto_update_tools: true,
             voice_request_default: false,
+            voice_listen_allowed: false,
         }
     }
 }

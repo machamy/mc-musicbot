@@ -17,6 +17,7 @@ const KEYS: &[&str] = &[
     "tweakFfmpegDirectOutput",
     "voiceBitrateKbps",
     "voiceRequestDefault",
+    "voiceListenAllowed",
 ];
 
 pub fn public_settings(settings: &GlobalSettings) -> Value {

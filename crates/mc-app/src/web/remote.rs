@@ -9499,6 +9499,12 @@ async fn admin_settings_snapshot(state: &Arc<WebState>, guild_id: u64) -> Value 
         // 동명이인을 가르려고 계정명도 같이 준다(규칙 행에 「이름 (@계정명)」).
         "userHandles": voice_rule_user_names(state, guild_id, &acl, true),
     });
+    // ── 「헤이 음악봇」 켜기·호출어 ── 저장한 적 없으면 기본값(꺼짐)을 보여 주고, 지금 상태를 같이 싣는다.
+    snapshot["voiceListen"] = crate::remote::voice_acl::listen_to_json(
+        &settings.voice_listen.clone().unwrap_or_default(),
+    );
+    snapshot["voiceListenInfo"] =
+        super::voice_listen::status_json(state, guild_id, &settings).await;
     snapshot
 }
 
@@ -9999,6 +10005,13 @@ async fn admin_settings_put(
                     Err(error) => return json_error(StatusCode::BAD_REQUEST, error),
                 }
             }
+            // ── 「헤이 음악봇」 켜기·직접 듣기·호출어 ── 같은 카드. 음성 비서도 이 값을 읽어 간다.
+            if let Some(value) = body.get("voiceListen") {
+                match crate::remote::voice_acl::parse_listen(value) {
+                    Ok(listen) => settings.voice_listen = Some(listen),
+                    Err(error) => return json_error(StatusCode::BAD_REQUEST, error),
+                }
+            }
             // ── 디스코드 명령 그룹 on/off ──
             // **꺼 둘 그룹의 전체 목록**을 받는다(보낸 대로 통째로 갈아 끼운다).
             // 스위치 화면이 늘 전체 상태를 알고 있어서 부분 갱신보다 이쪽이 어긋날 자리가 없다.
@@ -10129,6 +10142,10 @@ async fn admin_settings_put(
     // 아래 `refresh_scored_order` 가 캐시에서 정렬 모드와 투표 점수를 읽으므로 **그 전에** 버린다.
     // 갈아 끼우기가 아니라 무효화다 — 위 라우트의 주석 참고(정렬 외 필드가 낡은 채로 남는다).
     state.app.player.invalidate_settings(guild_id);
+    // 듣기 설정·권한이 바뀌었으면 듣는 쪽 판정을 바로 다시 한다(다음 틱부터 새 규칙).
+    if section == "perms" {
+        super::voice_listen::invalidate(guild_id);
+    }
     if section == "order" || section == "limits" {
         apply_engine_volume(&state, &ctx, &settings).await;
     }

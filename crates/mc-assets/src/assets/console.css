@@ -1686,6 +1686,32 @@ body.is-offline .cs__head { filter: grayscale(0.6); }
   .ovr__numbox .btn--sm { min-width: 40px; height: 34px; }
 }
 
+/* ── 「헤이 음악봇」 켜기·직접 듣기·호출어·지금 상태 ── */
+.vlis { display: flex; flex-direction: column; gap: var(--sp-3); margin-top: var(--sp-3); max-width: 640px; }
+.vlis .fld__ctl > div { display: flex; flex-direction: column; gap: var(--sp-4); }
+.vlis__chips { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); }
+.vlis__chip { display: inline-flex; align-items: center; gap: 4px; }
+.vlis__chip--default { opacity: .8; }
+.vlis__x { background: none; border: 0; color: var(--text-3); cursor: pointer; padding: 0 2px; }
+.vlis__x:hover { color: var(--text-1); }
+.vlis__add { display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; }
+.vlis__hey { color: var(--text-3); font-size: var(--fs-sm); }
+.vlis__input { width: 12em; max-width: 100%; }
+.vlis__why:empty { display: none; }
+.vlis__status {
+  display: flex; flex-direction: column; gap: var(--sp-2); padding: var(--sp-3);
+  border: 1px solid var(--line-2); border-radius: var(--r-md, 8px); background: var(--surface-2);
+}
+.vlis__row { display: flex; align-items: baseline; gap: var(--sp-2); flex-wrap: wrap; min-width: 0; }
+.vlis__row .hint { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.vlis__key { flex: none; width: 7.5em; color: var(--text-3); font-size: var(--fs-sm); }
+.vlis__owner { margin: 0; }
+.vlis__sub { margin: var(--sp-5) 0 0; font-size: var(--fs-md, 1rem); }
+.vlis__lead { margin: var(--sp-1) 0 0; max-width: 640px; }
+@media (max-width: 560px) {
+  .vlis__key { width: 100%; }
+}
+
 /* ── 음성으로 곡 담기 규칙 ── */
 .vacl { display: flex; flex-direction: column; gap: var(--sp-2); margin-top: var(--sp-4); max-width: 640px; }
 .vacl__label { margin: 0; color: var(--text-2); font-size: var(--fs-sm); font-weight: 600; }

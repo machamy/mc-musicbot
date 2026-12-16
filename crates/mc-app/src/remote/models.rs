@@ -2199,6 +2199,10 @@ pub struct RemoteGuildSettings {
     /// 한 번 저장하면 `Some` 이 되고 그때부터 파일은 이 서버에 쓰이지 않는다.
     #[serde(default)]
     pub voice_request: Option<super::voice_acl::VoiceRequestAcl>,
+    /// 「헤이 음악봇」 켜기·직접 듣기·호출어. 판정은 [`super::voice_acl::relay_enabled`]·
+    /// [`super::voice_acl::direct_enabled`]. **`None` = 저장한 적 없음** — 음성 비서 경유만 예전처럼.
+    #[serde(default)]
+    pub voice_listen: Option<super::voice_acl::VoiceListenSettings>,
 }
 
 fn default_empty_voice_delay() -> u32 {
@@ -2559,6 +2563,7 @@ impl Default for RemoteGuildSettings {
             // 비어 있음 = 전 그룹 켜짐. 기본이 조여지면 안 된다.
             disabled_command_groups: Vec::new(),
             voice_request: None,
+            voice_listen: None,
         }
     }
 }

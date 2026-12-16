@@ -207,7 +207,12 @@ pub async fn run() {
     }
 
     // songbird 인스턴스를 직접 만들어 보관 — 코디네이터가 게이트웨이 컨텍스트 없이 접근 가능.
-    let manager = songbird::Songbird::serenity();
+    //
+    // `receive` 를 켰으므로 기본 수신 모드를 **Pass** 로 둔다(복호화·디코드 안 함). 직접 듣기를 켠
+    // 서버의 연결만 입장 직전에 16 kHz mono Decode 로 바꾼다(`web::voice_listen::prepare_call`).
+    let manager = songbird::Songbird::serenity_from_config(
+        songbird::Config::default().decode_mode(songbird::driver::DecodeMode::Pass),
+    );
     let _ = app.songbird.set(manager.clone());
 
     // 웹 관리 UI (axum) — 기본 포트 8693 (MUSICBOT_WEB_URLS 로 변경 가능).

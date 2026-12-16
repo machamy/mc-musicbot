@@ -340,7 +340,7 @@ const SECTION_KEYS = {
     // 재생 동작 (§31 · §36)
     'requireVoiceForPlayback', 'webPlayerMode', 'publicNowPlaying', 'webSyncOffsetMs', 'skipLeadMs', 'seekLockoutMs',
   ],
-  perms:  PERM_FIELDS.map((field) => field.key).concat(['ruleRoleIds', 'managerRoleIds', 'disabledCommandGroups', 'voiceRequest']),
+  perms:  PERM_FIELDS.map((field) => field.key).concat(['ruleRoleIds', 'managerRoleIds', 'disabledCommandGroups', 'voiceRequest', 'voiceListen']),
   limits: ['minVolume', 'maxVolume', 'maxQueuePerUser', 'maxQueuePerGuild', 'maxTrackSeconds', 'bulkEnqueueLimit', 'auditRetentionDays', 'chatRetentionDays'],
   chat:   ['chatEnabled', 'suggestionEnabled'],
 };
@@ -420,6 +420,7 @@ const FIELD_LABELS = {
   managerRoleIds: '관리자로 대우할 역할',
   disabledCommandGroups: '꺼 둔 디스코드 명령',
   voiceRequest: '음성으로 곡 담기',
+  voiceListen: '「헤이 음악봇」 켜기·호출어',
   chatEnabled: '채팅 사용',
   suggestionEnabled: '제안 게시판 사용',
 };
@@ -2658,7 +2659,7 @@ function repaintVoice() {
     // 라디오는 방금 고른 칸으로, 사라졌거나 꺼진 버튼이면 가까운 자리로 돌려준다(BODY 로 날아가지 않게).
     const group = focusKey.split(':')[0];
     const candidates = [
-      (group === 'default' || group === 'kind') ? `[data-vkey^="${group}:"][aria-checked="true"]` : null,
+      ['default', 'kind', 'listen', 'direct'].includes(group) ? `[data-vkey^="${group}:"][aria-checked="true"]` : null,
       `[data-vkey="${CSS.escape(focusKey)}"]`,
       '[data-vkey="filter"]',
       '[data-vkey^="kind:"][aria-checked="true"]',
@@ -2789,12 +2790,17 @@ function voiceRequestCard() {
   const card = h('div', { class: 'grp grp--voice' },
     h('h3', { class: 'grp__title' }, '🎙 음성으로 곡 담기'),
     h('p', { class: 'grp__desc' },
-      '음성 채널에서 「헤이 음악봇 ○○ 틀어줘」로 곡을 담을 수 있는 사람을 정해요. ' +
-      '사용자 규칙 → 역할 규칙 → 서버 기본값 → 전역 기본값 순서로 먼저 걸리는 쪽을 따르고, ' +
-      '같은 단계에서 허용과 거부가 같이 걸리면 거부가 이겨요. ' +
-      '위의 권한 10종과 달리 관리자도 예외 없이 이 규칙을 따라요.'),
+      '「헤이 음악봇 ○○ 틀어줘」 설정은 여기 한 곳에서 해요. 켜기·호출어·누가 쓸 수 있는지 전부요. ' +
+      '음성 비서(클짱·아짱)도 이 설정을 읽어 가서 똑같이 따라요.'),
   );
   voiceCardNode = card;
+  card.append(voiceListenBlock(busy));
+  card.append(h('h4', { class: 'vlis__sub' }, '누가 쓸 수 있나요'),
+    h('p', { class: 'fld__desc vlis__lead' },
+      '사용자 규칙 → 역할 규칙 → 서버 기본값 → 전역 기본값 순서로 먼저 걸리는 쪽을 따르고, ' +
+      '같은 단계에서 허용과 거부가 같이 걸리면 거부가 이겨요. ' +
+      '위의 권한 10종과 달리 관리자도 예외 없이 이 규칙을 따라요. ' +
+      '음악봇이 직접 들을 때는 허용되지 않은 사람의 말은 받아쓰지도 않아요.'));
 
   if (voiceNeedsMigration()) {
     const dirty = voiceKey(S.draft.voiceRequest) !== voiceKey(S.saved.voiceRequest);
@@ -2897,6 +2903,165 @@ function voiceRequestCard() {
     });
   }
   return card;
+}
+
+/* ── 「헤이 음악봇」 켜기·직접 듣기·호출어 ── 같은 카드 위쪽. 저장은 권한 섹션 저장 버튼(`voiceListen`).
+ * 상태(받아쓰기 서버·지금 듣는지)는 서버가 준 `voiceListenInfo` 를 그대로 보여 준다 — 화면이 짐작하지 않는다.
+ */
+const VOICE_LIVE_TEXT = {
+  off: ['꺼짐', '이 서버에서는 음악봇이 직접 듣지 않아요.'],
+  global_off: ['봇 주인 허용 필요', '봇 주인이 「음악봇이 직접 듣기」를 아직 허용하지 않았어요. 음성 비서 경유는 그대로 돼요.'],
+  not_connected: ['대기 중', '봇이 음성 채널에 들어오면 듣기 시작해요.'],
+  next_join: ['다음 입장부터', '지금 연결은 켜기 전에 열려서, 봇이 다음에 채널에 들어올 때부터 들어요. 재생은 끊지 않아요.'],
+  yielding: ['음성 비서에게 양보 중', '같은 채널에 음성 비서가 있어서 그쪽이 처리해요. 받아쓰기를 두 번 하지 않아요.'],
+  stt_down: ['받아쓰기 서버 없음', '받아쓰기 서버에 연결되지 않아 듣지 못하고 있어요. 아래 안내를 봐 주세요.'],
+  listening: ['듣는 중', '허용된 사람의 「헤이 …」를 듣고 있어요. 채널 채팅에도 듣고 있다고 알렸어요.'],
+};
+const VOICE_STT_TEXT = {
+  ready: '연결됨', cooling: '잠시 쉬는 중', down: '연결 안 됨', unknown: '확인 전',
+};
+
+function voiceListenDraft() {
+  const raw = S.draft.voiceListen || {};
+  return {
+    enabled: raw.enabled === true,
+    direct: raw.direct !== false,
+    wakeWords: Array.isArray(raw.wakeWords) ? raw.wakeWords.map(String) : [],
+  };
+}
+
+function setVoiceListen(next) {
+  setValue('voiceListen', next);
+  repaintVoice();
+}
+
+/** 서버 `intent::check_wake` 와 같은 규칙 — 저장 전에 바로 알려 준다(최종 판정은 서버). */
+function wakeProblem(word, words, info) {
+  const squashed = word.replace(/\s+/g, '');
+  const max = Number(info.maxWakeChars) || 10;
+  if (squashed.length < 2 || squashed.length > max) return `호출어는 2~${max}글자여야 해요.`;
+  if (!/^[\p{L}\p{N} ]+$/u.test(word)) return '한글·영문·숫자만 쓸 수 있어요.';
+  if (/^(헤이|해이|에이|hey)/i.test(squashed)) return '「헤이」는 빼고 넣어 주세요. 부를 때 항상 붙여요.';
+  const key = (text) => text.replace(/[^\p{L}\p{N}]/gu, '').toLowerCase();
+  if (words.some((existing) => key(existing) === key(word))) return '이미 있는 호출어예요.';
+  if (words.length >= (Number(info.maxWakeWords) || 5)) return `호출어는 ${Number(info.maxWakeWords) || 5}개까지예요.`;
+  return null;
+}
+
+function voiceListenBlock(busy) {
+  const info = (S.saved && S.saved.voiceListenInfo) || {};
+  const draft = voiceListenDraft();
+  const locked = isLocked('voiceRequest');
+  const off = locked || busy;
+  const defaultWake = info.defaultWake || '음악봇';
+  const words = draft.wakeWords.length ? draft.wakeWords : [defaultWake];
+  const box = h('div', { class: 'vlis' });
+
+  if (info.configured === false) {
+    box.append(h('div', { class: 'warnbox warnbox--info' }, h('span', null, 'ℹ'),
+      h('span', null, '아직 이 화면에서 저장한 적이 없어요. 그동안 음성 비서는 예전 자기 설정(호출어)대로 곡을 담고, ' +
+        '음악봇은 직접 듣지 않아요. 여기서 한 번 저장하면 두 봇 모두 이 설정을 따라요.')));
+  }
+
+  const onOff = h('div', { class: 'vacl__default' },
+    h('p', { class: 'vacl__label' }, '「헤이 음악봇」 받기'),
+    voiceRadios('listen', '「헤이 음악봇」 받기', [
+      { value: 'off', label: '끄기', tip: '음악봇도 음성 비서도 음성으로 곡을 담지 않아요' },
+      { value: 'on', label: '켜기', tip: '허용된 사람이 「헤이 음악봇 ○○ 틀어줘」로 곡을 담아요' },
+    ], draft.enabled ? 'on' : 'off',
+    (value) => { const next = voiceListenDraft(); next.enabled = value === 'on'; setVoiceListen(next); }, off),
+    h('p', { class: 'fld__desc vacl__desc' }, draft.enabled
+      ? '켜져 있어요. 아래 호출어로 부르고, 「누가 쓸 수 있나요」에서 허용된 사람만 담을 수 있어요.'
+      : '꺼져 있어요. 음성으로는 아무도 곡을 담지 못해요(기본값).'),
+  );
+
+  const direct = h('div', { class: 'vacl__default' },
+    h('p', { class: 'vacl__label' }, '음악봇이 직접 듣기'),
+    voiceRadios('direct', '음악봇이 직접 듣기', [
+      { value: 'on', label: '켜기', tip: '음성 비서가 없어도 음악봇이 채널에서 직접 들어요' },
+      { value: 'off', label: '음성 비서만', tip: '음성 비서가 들은 것만 받아요' },
+    ], draft.direct ? 'on' : 'off',
+    (value) => { const next = voiceListenDraft(); next.direct = value === 'on'; setVoiceListen(next); },
+    off || !draft.enabled),
+    h('p', { class: 'fld__desc vacl__desc' },
+      '음악봇이 들어가 있는 음성 채널에서 음성 비서 없이도 들어요. 같은 채널에 음성 비서가 있으면 그쪽에 맡겨요 ' +
+      '(같은 말을 두 번 받아쓰거나 같은 곡을 두 번 담지 않게).'),
+  );
+
+  // 호출어 — 칩 + 입력. 비우면 기본 호출어.
+  const chips = h('div', { class: 'vlis__chips' });
+  draft.wakeWords.forEach((word) => {
+    chips.append(h('span', { class: 'chip vlis__chip' }, `헤이 ${word}`,
+      h('button', {
+        class: 'vlis__x', type: 'button', disabled: off, 'data-vkey': `wake-del:${word}`,
+        'aria-label': `호출어 ${word} 지우기`,
+        onclick: () => {
+          const next = voiceListenDraft();
+          next.wakeWords = next.wakeWords.filter((entry) => entry !== word);
+          setVoiceListen(next);
+        },
+      }, '✕')));
+  });
+  if (!draft.wakeWords.length) {
+    chips.append(h('span', { class: 'chip vlis__chip vlis__chip--default' }, `헤이 ${defaultWake}`),
+      h('span', { class: 'hint' }, '기본 호출어예요. 바꾸려면 아래에 넣어 주세요.'));
+  }
+  const input = h('input', {
+    class: 'field vlis__input', type: 'text', maxlength: 20, disabled: off,
+    placeholder: '예: 뮤직봇', 'aria-label': '추가할 호출어(헤이 뒤에 오는 이름)', 'data-vkey': 'wake-input',
+  });
+  const why = h('span', { class: 'hint vlis__why', 'aria-live': 'polite' });
+  const add = () => {
+    const word = input.value.split(/\s+/).filter(Boolean).join(' ');
+    if (!word) return;
+    const problem = wakeProblem(word, draft.wakeWords, info);
+    if (problem) { why.textContent = problem; input.focus(); return; }
+    const next = voiceListenDraft();
+    next.wakeWords = next.wakeWords.concat([word]);
+    setVoiceListen(next);
+  };
+  input.addEventListener('keydown', (event) => { if (event.key === 'Enter') { event.preventDefault(); add(); } });
+  const wake = h('div', { class: 'vacl__default' },
+    h('p', { class: 'vacl__label' }, '호출어'),
+    chips,
+    h('div', { class: 'vlis__add' }, h('span', { class: 'vlis__hey' }, '헤이'), input,
+      h('button', { class: 'btn btn--sm', type: 'button', disabled: off, 'data-vkey': 'wake-add', onclick: add }, '추가'), why),
+    h('p', { class: 'fld__desc vacl__desc' },
+      `「헤이」는 항상 붙여서 불러요. 이 서버에서 「${words.map((word) => `헤이 ${word}`).join('」, 「')}」로 불러요. ` +
+      `예: 「헤이 ${words[0]} 아이유 밤편지 틀어줘」`),
+  );
+
+  // 지금 상태 — 서버가 계산한 값.
+  const live = VOICE_LIVE_TEXT[info.live] || VOICE_LIVE_TEXT.off;
+  const stt = info.stt || {};
+  const sttOk = stt.state === 'ready';
+  const channelName = info.channelName || null;
+  const status = h('div', { class: 'vlis__status', role: 'status' },
+    h('div', { class: 'vlis__row' },
+      h('span', { class: 'vlis__key' }, '지금'),
+      h('span', { class: 'chip ' + (info.live === 'listening' ? 'chip--ok' : info.live === 'stt_down' ? 'chip--danger' : '') },
+        info.live === 'listening' ? `🎙 ${live[0]}` : live[0]),
+      h('span', { class: 'hint' }, live[1] + (channelName && info.live === 'listening' ? ` (🔊 ${channelName})` : ''))),
+    h('div', { class: 'vlis__row' },
+      h('span', { class: 'vlis__key' }, '받아쓰기 서버'),
+      h('span', { class: 'chip ' + (sttOk ? 'chip--ok' : stt.state === 'down' ? 'chip--danger' : '') },
+        VOICE_STT_TEXT[stt.state] || VOICE_STT_TEXT.unknown),
+      h('span', { class: 'hint' }, [stt.url ? `자동으로 찾은 주소 ${stt.url}` : null, stt.detail].filter(Boolean).join(' · '))),
+    h('div', { class: 'vlis__row' },
+      h('span', { class: 'vlis__key' }, '음성 비서'),
+      h('span', { class: 'chip' }, info.assistantConnected ? '연결됨' : '연결 안 됨'),
+      h('span', { class: 'hint' }, info.assistantConnected
+        ? '음성 비서가 이 설정을 읽어 가고 있어요.'
+        : '음성 비서 없이도 음악봇이 직접 들을 수 있어요.')),
+  );
+  if (!info.globalAllowed) {
+    status.append(h('p', { class: 'hint vlis__owner' },
+      '음악봇이 직접 들으려면 봇 주인이 「봇 주인 설정 → 🎙 음성으로 곡 담기 → 음악봇이 직접 듣기 허용」을 한 번 켜야 해요.'));
+  }
+
+  box.append(fieldShell('voiceListen', '「헤이 음악봇」 켜기·호출어', null,
+    h('div', null, onOff, direct, wake)), status);
+  return box;
 }
 
 /** 규칙 추가 — 사람은 여러 명을 체크해서 한 번에, 역할은 칩으로. 고른 대상은 검색과 상관없이 전부 보인다. */
@@ -5085,8 +5250,9 @@ async function saveSection(id) {
       S.saved[key] = clone(applied[key]);
       S.draft[key] = clone(applied[key]);
     });
-    // 섹션 키는 아니지만 저장 뒤 바뀌는 안내(예전 파일 → 화면 설정 이관 여부).
+    // 섹션 키는 아니지만 저장 뒤 바뀌는 안내(예전 파일 → 화면 설정 이관 여부, 듣기 상태).
     if (applied.voiceRequestInfo) S.saved.voiceRequestInfo = applied.voiceRequestInfo;
+    if (applied.voiceListenInfo) S.saved.voiceListenInfo = applied.voiceListenInfo;
     toast(`저장했어요 · ${keys.length}개 항목`, 'ok');
     if (keys.includes('sortMode')) S.queuePreview = { mode: null, data: null, loading: false };
   } catch (error) {
@@ -5653,6 +5819,7 @@ function ownerPlaybackPanel() {
       ['tweakFfmpegFastStart', 'ffmpeg 빠른 시작 (실험)'], ['tweakFfmpegDirectOutput', 'ffmpeg 즉시 출력 (실험)'],
       ['voiceBitrateKbps', 'Discord 송출 비트레이트 (kbps)', 32, 128],
       ['voiceRequestDefault', '모든 서버에서 기본 허용'],
+      ['voiceListenAllowed', '음악봇이 직접 듣기 허용 (모든 서버)'],
     ];
     const fields = specs.map(([key, label, minimum, maximum, ...rest]) => {
       // 음성 권한은 재생 설정이 아니라서 소제목으로 떼어 둔다 — 설정 찾기도 여기로 데려온다.
@@ -5670,6 +5837,12 @@ function ownerPlaybackPanel() {
       panel.append(minimum === undefined
         ? h('label', { class: 'fld__head' }, control, h('span', null, label))
         : h('label', { class: 'fld__ctl' }, label, control));
+      // 설명은 스위치 **아래** — 위에 두면 앞 항목(기본 허용) 설명처럼 읽힌다.
+      if (key === 'voiceListenAllowed') {
+        panel.append(h('p', { class: 'hint', 'data-spot': 'voiceListenAllowed' },
+          '켜면 각 서버 콘솔에서 「음악봇이 직접 듣기」를 켠 서버에서 음악봇이 음성 채널을 직접 듣고, 이 PC 의 받아쓰기 서버(GPU)를 써요. ' +
+          '처음엔 꺼져 있어요. 음성 비서 경유는 이 스위치와 상관없어요.'));
+      }
       return { key, control, read };
     });
     const changes = () => Object.fromEntries(fields.filter(field => field.read() !== data[field.key]).map(field => [field.key, field.read()]));

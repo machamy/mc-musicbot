@@ -356,6 +356,7 @@ async fn join_voice_channel(app: &Arc<App>, guild_id: u64, channel_id: u64) -> R
     let cid = songbird::id::ChannelId(
         std::num::NonZeroU64::new(channel_id).ok_or("음성 채널을 알 수 없어요.")?,
     );
+    crate::web::voice_listen::prepare_call(app, guild_id).await;
     manager
         .join(gid, cid)
         .await
