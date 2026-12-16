@@ -584,9 +584,14 @@ export function tooltip() {
   document.addEventListener('pointercancel', cancelTouch, { passive: true });
 
   // 키보드 접근 — 포커스면 지연 없이 보여준다
+  // 손가락·마우스로 눌러서 생긴 포커스에는 띄우지 않는다 — 휴대폰에서 저장을 누르면 툴팁이
+  // 저장 결과 토스트 위에 겹쳐 떴다. 키보드로 옮겨 온 포커스(:focus-visible)일 때만 보여준다.
   document.addEventListener('focusin', (event) => {
     const target = event.target.closest?.('[data-tip]');
-    if (target) scheduleTip(target, 0);
+    if (!target) return;
+    let keyboard = true;
+    try { keyboard = event.target.matches(':focus-visible'); } catch { /* 옛 브라우저는 그대로 */ }
+    if (keyboard) scheduleTip(target, 0);
   });
   document.addEventListener('focusout', hideTip);
 

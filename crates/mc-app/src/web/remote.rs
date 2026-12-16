@@ -9495,16 +9495,20 @@ async fn admin_settings_snapshot(state: &Arc<WebState>, guild_id: u64) -> Value 
         "configured": settings.voice_request.is_some(),
         "legacyCount": legacy.len(),
         "globalDefault": state.app.db.load_global_settings().voice_request_default,
-        "userNames": voice_rule_user_names(state, guild_id, &acl),
+        "userNames": voice_rule_user_names(state, guild_id, &acl, false),
+        // 동명이인을 가르려고 계정명도 같이 준다(규칙 행에 「이름 (@계정명)」).
+        "userHandles": voice_rule_user_names(state, guild_id, &acl, true),
     });
     snapshot
 }
 
 /// 규칙에 들어간 사용자들의 표시 이름(캐시에 있는 사람만). 없는 사람은 화면이 ID 로 보여 준다.
+/// `handles` 면 표시 이름 대신 디스코드 계정명을 준다.
 fn voice_rule_user_names(
     state: &WebState,
     guild_id: u64,
     acl: &crate::remote::voice_acl::VoiceRequestAcl,
+    handles: bool,
 ) -> Value {
     use crate::remote::voice_acl::VoiceTarget;
     let guild = state
@@ -9516,7 +9520,12 @@ fn voice_rule_user_names(
     if let Some(guild) = guild {
         for rule in acl.rules.iter().filter(|rule| rule.target == VoiceTarget::User) {
             if let Some(member) = guild.members.get(&UserId::new(rule.id)) {
-                names.insert(rule.id.to_string(), json!(member.display_name()));
+                let value = if handles {
+                    json!(member.user.name)
+                } else {
+                    json!(member.display_name())
+                };
+                names.insert(rule.id.to_string(), value);
             }
         }
     }

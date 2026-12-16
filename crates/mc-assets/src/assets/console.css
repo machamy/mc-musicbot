@@ -1687,11 +1687,47 @@ body.is-offline .cs__head { filter: grayscale(0.6); }
 }
 
 /* ── 음성으로 곡 담기 규칙 ── */
-.vacl { display: flex; flex-direction: column; gap: var(--sp-2); margin-top: var(--sp-3); }
-.vacl__row { display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; }
-.vacl__kind { color: var(--text-4); font-size: var(--fs-xs); }
-.vacl__name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.vacl__add { display: flex; flex-direction: column; gap: var(--sp-2); margin-top: var(--sp-4); }
-.vacl__members { display: flex; flex-direction: column; gap: 2px; max-height: 260px; overflow-y: auto; }
-.vacl__member { display: flex; align-items: center; gap: var(--sp-2); cursor: pointer; }
-.vacl__actions { display: flex; gap: var(--sp-2); flex-wrap: wrap; }
+.vacl { display: flex; flex-direction: column; gap: var(--sp-2); margin-top: var(--sp-4); max-width: 640px; }
+.vacl__label { margin: 0; color: var(--text-2); font-size: var(--fs-sm); font-weight: 600; }
+.vacl__cap { color: var(--text-4); font-weight: 400; }
+.vacl__default { display: flex; flex-direction: column; gap: var(--sp-2); }
+.vacl__default .fld__desc { margin: 0; }
+.vacl__row { display: flex; align-items: center; gap: var(--sp-2); min-width: 0; }
+.vacl__kind { color: var(--text-4); font-size: var(--fs-xs); flex: none; }
+/* 이름 + 구별용 꼬리(계정명·ID). 좁으면 말줄임, 누르면 펼쳐서 전체를 보여준다. */
+.vacl__who {
+  flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; align-items: flex-start; gap: 0;
+  background: none; border: 0; padding: 2px 0; color: inherit; font: inherit; text-align: left; cursor: pointer;
+}
+.vacl__name { max-width: 100%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vacl__sub { max-width: 100%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-4); font-size: var(--fs-xs); }
+.vacl__who.is-open .vacl__name, .vacl__who.is-open .vacl__sub { white-space: normal; overflow-wrap: anywhere; }
+.vacl__btns { display: flex; gap: var(--sp-1); margin-left: auto; flex: none; }
+.vacl__flip { min-width: 68px; justify-content: center; }
+.vacl__del { min-width: 36px; justify-content: center; }
+.vacl__add { display: flex; flex-direction: column; gap: var(--sp-2); margin-top: var(--sp-4); max-width: 640px; }
+.vacl__note:empty { display: none; }
+.vacl__note .hint { margin: 0; }
+.vacl__bad { color: var(--danger); }
+.vacl__members { display: flex; flex-direction: column; gap: 2px; max-height: 260px; overflow-y: auto; overflow-x: hidden; }
+.vacl__member { display: flex; align-items: center; gap: var(--sp-2); cursor: pointer; min-width: 0; padding: 3px 0; }
+.vacl__member input { flex: none; }
+.vacl__mname { min-width: 0; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vacl__mhandle { min-width: 0; flex: 1 1 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-4); font-size: var(--fs-xs); }
+.vacl__picked { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); }
+.vacl__picked:empty { display: none; }
+.vacl__pick {
+  display: inline-flex; align-items: center; gap: 4px; max-width: 100%; min-width: 0;
+  padding: 2px 4px 2px 10px; border-radius: var(--r-full); background: var(--surface-3);
+  border: 1px solid var(--line-2); font-size: var(--fs-sm);
+}
+.vacl__pickname { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vacl__unpick { background: none; border: 0; color: var(--text-3); cursor: pointer; padding: 2px 6px; border-radius: var(--r-full); }
+.vacl__unpick:hover { color: var(--text-1); }
+.vacl__actions { display: flex; gap: var(--sp-2); flex-wrap: wrap; align-items: center; }
+.vacl__why { margin: 0; }
+.vacl__legacy .btn { margin-left: auto; flex: none; }
+/* 봇 주인 화면 — 전역 기본값 안의 소제목과 저장 상태. */
+.ovr__sub { margin: var(--sp-4) 0 0; font-size: var(--fs-lg); }
+.ovr__foot { display: flex; align-items: center; gap: var(--sp-3); flex-wrap: wrap; margin-top: var(--sp-3); }
+.ovr__state { margin: 0; }

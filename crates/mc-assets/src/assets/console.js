@@ -447,12 +447,20 @@ const SEARCH_SPOTS = [
   { section: 'diag',    anchor: '.srvstats', label: '이번 달 서버 기록', desc: '최근 30일 많이 나간 곡과 사랑받은 곡' },
 ];
 
-// 전역 강제값도 이름으로 찾을 수 있어야 한다. 봇 주인에게만 실제로 존재하는 자리라
-// 색인에도 봇 주인일 때만 넣는다 — 없는 섹션으로 데려가면 검색이 고장 난 것처럼 보인다.
-if (IS_OWNER) {
+// 전역 강제값도 이름으로 찾을 수 있어야 한다. 봇 주인 화면(`/music/owner`)에만 실제로 있는 자리라
+// 색인에도 그때만 넣는다 — 서버 콘솔의 봇 주인 섹션은 링크뿐이라 데려가도 「화면에 없어요」가 된다.
+if (OWNER_ONLY) {
   SEARCH_SPOTS.push({
     section: 'owner', anchor: '.ovr', label: '전역 강제값',
     desc: '모든 서버에 같은 값을 고정하고 서버 관리자가 못 바꾸게 해요',
+  });
+}
+// 봇 주인 화면(`/music/owner`)에는 서버별 섹션이 없다. 음성 권한을 찾으면 실제로 있는
+// 「전역 기본 허용」 체크박스로 데려간다(서버 콘솔에서는 권한 섹션의 카드로 간다).
+if (OWNER_ONLY) {
+  SEARCH_SPOTS.push({
+    section: 'owner', anchor: '[data-spot="voiceRequestDefault"]', label: '음성으로 곡 담기 — 전역 기본 허용',
+    desc: '모든 서버에서 규칙에 안 걸린 사람에게 음성으로 곡 담기를 허용할지 정해요',
   });
 }
 
@@ -530,7 +538,12 @@ let ownerBox = null;
 /* ═══════════════════════════ 유틸 ═══════════════════════════ */
 
 const clone = (value) => JSON.parse(JSON.stringify(value === undefined ? null : value));
-const same = (a, b) => JSON.stringify(a === undefined ? null : a) === JSON.stringify(b === undefined ? null : b);
+/** 키 순서를 맞춘 JSON — 서버(serde_json)와 화면이 같은 객체를 다른 키 순서로 만들어도 같게 본다. */
+const stableJson = (value) => JSON.stringify(value === undefined ? null : value, (key, inner) => (
+  inner && typeof inner === 'object' && !Array.isArray(inner)
+    ? Object.keys(inner).sort().reduce((out, name) => { out[name] = inner[name]; return out; }, {})
+    : inner));
+const same = (a, b) => stableJson(a) === stableJson(b);
 
 /** 초 → "1시간 30분" 같은 사람이 읽는 길이. */
 function prettySeconds(total) {
@@ -709,7 +722,9 @@ function dirtyKeys(sectionId) {
   // 잠긴 항목은 애초에 못 바꾼다. 그래도 여기서 한 번 더 걸러 내는 이유는,
   // 값이 어쩌다 어긋나면(기본값 채우기·클램프) "저장 안 한 변경" 으로 세어지고
   // 그 순간 저장 버튼이 켜져서 **서버가 403 으로 거절할 요청**을 사람이 계속 누르게 되기 때문이다.
-  return keys.filter((key) => !isLocked(key) && !same(S.draft[key], S.saved[key]));
+  return keys.filter((key) => !isLocked(key) && !(key === 'voiceRequest'
+    ? voiceKey(S.draft[key]) === voiceKey(S.saved[key])
+    : same(S.draft[key], S.saved[key])));
 }
 
 /** 전체 섹션 통틀어 변경이 있는지. beforeunload / 네비 가드가 본다. */
@@ -755,7 +770,7 @@ function refreshDirty() {
   }
   if (dirtyBadge) {
     const total = Object.keys(SECTION_KEYS).reduce((sum, id) => sum + dirtyKeys(id).length, 0)
-      + ownerDirtyKeys().length;
+      + sectionDirtyCount('owner');
     dirtyBadge.hidden = total === 0;
     if (dirtyCountNode) dirtyCountNode.textContent = String(total);
     // 좁은 화면에서는 숫자만 남으므로 읽어 주는 이름은 늘 온전한 문장으로 둔다.
@@ -804,6 +819,12 @@ function validate() {
     const ids = (S.draft.ruleRoleIds || {})[field.permKey] || [];
     if (!ids.length) errors[field.key] = '"지정 역할"인데 고른 역할이 없어요. 이대로 저장하면 아무도 못 써요.';
   });
+  const voiceRules = ((S.draft && S.draft.voiceRequest) || {}).rules;
+  if (Array.isArray(voiceRules) && voiceRules.length > VOICE_MAX_RULES) {
+    errors.voiceRequest = `음성으로 곡 담기 규칙은 ${VOICE_MAX_RULES}개까지예요. 지금 ${voiceRules.length}개라 ${voiceRules.length - VOICE_MAX_RULES}개를 지워야 저장할 수 있어요.`;
+  } else if (Array.isArray(voiceRules) && voiceRules.some((rule) => !voiceIdOk(String(rule.id)))) {
+    errors.voiceRequest = 'ID가 올바르지 않은 규칙이 있어요. 그 규칙을 지워 주세요.';
+  }
   // 잠긴 항목에 붙은 오류는 지운다. **고칠 수가 없는데 저장만 막으면 그 섹션이 영영 저장 불능이다.**
   // 잠긴 값끼리 모순이 나는 일은 서버의 `sanitize()`·`apply()` 가 막고 있으니, 여기서 잡을 것도 없다.
   Object.keys(errors).forEach((key) => { if (isLocked(key)) delete errors[key]; });
@@ -2558,13 +2579,33 @@ function sectionPerms() {
  * 판정은 서버(`remote::voice_acl`)가 한다. 화면은 규칙을 편집만 하고 다시 계산하지 않는다.
  * 순서: 사용자 규칙 → 역할 규칙 → 서버 기본값 → 전역 기본값(봇 주인). 같은 단계에서는 거부가 이긴다.
  * 저장은 `voiceRequest` 를 통째로 보낸다(권한 섹션 저장 버튼).
+ *
+ * 이 카드는 **자기만 다시 그린다**(`repaintVoice`). 섹션 전체를 다시 그리면 권한 미리보기 10개와
+ * 역할로 보기가 다시 날아가고, 포커스·골라 둔 역할·멤버 목록 스크롤이 전부 날아간다.
  */
 const VOICE_DEFAULTS = [
   { value: 'inherit', label: '전역 기본값 따름', desc: '봇 주인이 모든 서버에 정한 기본값을 그대로 써요.' },
   { value: 'allow',   label: '모두 허용',       desc: '규칙에 안 걸린 사람은 누구나 음성으로 곡을 담을 수 있어요.' },
-  { value: 'deny',    label: '모두 허용 안 함',  desc: '규칙에서 허용한 사람만 음성으로 곡을 담을 수 있어요.' },
+  { value: 'deny',    label: '허용한 사람만',   desc: '규칙에서 허용한 사람(또는 역할)만 음성으로 곡을 담을 수 있어요.' },
 ];
-const voicePick = { filter: '', checked: new Set(), kind: 'user' };
+/** 서버 `voice_acl::MAX_RULES` 와 같아야 한다. 넘기면 저장이 400 으로 거절된다. */
+const VOICE_MAX_RULES = 200;
+const U64_MAX = 18446744073709551615n;
+/**
+ * 추가할 대상 고르기 상태. 카드를 다시 그려도 남아야 해서 모듈에 둔다.
+ * `users` 는 id → 보여 줄 이름. 검색어를 바꿔 목록에서 사라져도 **고른 사람은 여기 그대로 있고**,
+ * 그래서 아래 「고른 대상」 줄에 늘 전부 보인다(검색으로 가려진 사람까지 몰래 적용되지 않게).
+ */
+const voicePick = { filter: '', users: new Map(), roles: new Set(), kind: 'user' };
+/** 지금 화면에 붙어 있는 카드. 멤버 목록이 늦게 와도 **지금 카드**를 고친다. */
+let voiceCardNode = null;
+
+/** 0보다 큰 u64 인지 — 문자열 그대로 본다(Number 로 바꾸면 17자리부터 끝자리가 뭉개진다). */
+function voiceIdOk(text) {
+  if (!/^\d{1,20}$/.test(text)) return false;
+  const value = BigInt(text);
+  return value > 0n && value <= U64_MAX;
+}
 
 function voiceDraft() {
   const raw = S.draft.voiceRequest || {};
@@ -2576,33 +2617,158 @@ function voiceDraft() {
   };
 }
 
-function setVoiceDraft(next) {
-  setValue('voiceRequest', next);
-  renderSection(S.activeSection);
+/**
+ * 저장본과 같은가 — 키 순서·규칙 순서와 상관없이 **뜻**으로 비교한다.
+ * 서버(serde_json)는 `allow,id,target` 순서로 주고 화면은 `target,id,allow` 로 만들어서,
+ * 글자 비교를 하면 아무것도 안 바꿨는데 「바꿨어요」가 떴다.
+ */
+function voiceKey(value) {
+  const raw = value || {};
+  const rules = (Array.isArray(raw.rules) ? raw.rules : [])
+    .map((rule) => `${rule.target}:${String(rule.id)}:${rule.allow !== false ? 1 : 0}`)
+    .sort();
+  return `${raw.default || 'inherit'}|${rules.join(',')}`;
 }
 
-/** 대상들을 허용/거부 규칙으로 넣는다. 이미 있으면 그 규칙의 동작만 바꾼다. */
+/** 예전 허용 목록 파일을 아직 화면 설정으로 안 옮긴 서버인가. */
+function voiceNeedsMigration() {
+  const info = (S.saved && S.saved.voiceRequestInfo) || {};
+  return !info.configured && Number(info.legacyCount) > 0;
+}
+
+function setVoiceDraft(next) {
+  setValue('voiceRequest', next);
+  repaintVoice();
+}
+
+/** 카드만 새로 그린다. 조작하던 컨트롤(`data-vkey`)로 포커스를 돌려준다. */
+function repaintVoice() {
+  if (!voiceCardNode || !voiceCardNode.isConnected) return;
+  const active = document.activeElement;
+  const focusKey = active && voiceCardNode.contains(active) ? active.getAttribute('data-vkey') : null;
+  const scroller = voiceCardNode.querySelector('.vacl__members');
+  const scrollTop = scroller ? scroller.scrollTop : 0;
+  const old = voiceCardNode;
+  const next = voiceRequestCard();   // 여기서 voiceCardNode 가 새 카드로 바뀐다
+  old.replaceWith(next);
+  const list = next.querySelector('.vacl__members');
+  if (list) list.scrollTop = scrollTop;
+  if (focusKey) {
+    // 라디오는 방금 고른 칸으로, 사라졌거나 꺼진 버튼이면 가까운 자리로 돌려준다(BODY 로 날아가지 않게).
+    const group = focusKey.split(':')[0];
+    const candidates = [
+      (group === 'default' || group === 'kind') ? `[data-vkey^="${group}:"][aria-checked="true"]` : null,
+      `[data-vkey="${CSS.escape(focusKey)}"]`,
+      '[data-vkey="filter"]',
+      '[data-vkey^="kind:"][aria-checked="true"]',
+    ].filter(Boolean);
+    for (const selector of candidates) {
+      const target = next.querySelector(selector);
+      if (target && !target.disabled) { target.focus({ preventScroll: true }); break; }
+    }
+  }
+  refreshDirty();
+  validate();
+}
+
+/** 대상들을 허용/거부 규칙으로 넣는다. 이미 있으면 그 규칙의 동작만 바꾼다. 넣었으면 true. */
 function addVoiceRules(target, ids, allow) {
   const next = voiceDraft();
+  const fresh = ids.filter((id) => !next.rules.some((rule) => rule.target === target && rule.id === id));
+  if (next.rules.length + fresh.length > VOICE_MAX_RULES) {
+    const room = Math.max(0, VOICE_MAX_RULES - next.rules.length);
+    toast(`규칙은 ${VOICE_MAX_RULES}개까지예요. 지금 ${next.rules.length}개라 새 대상은 ${room}개만 더 넣을 수 있어요.`, 'warn');
+    return false;
+  }
   ids.forEach((id) => {
     const found = next.rules.find((rule) => rule.target === target && rule.id === id);
     if (found) found.allow = allow;
     else next.rules.push({ target, id, allow });
   });
-  voicePick.checked.clear();
   setVoiceDraft(next);
+  return true;
 }
 
-function voiceTargetName(rule) {
-  if (rule.target === 'role') return `@${roleNames([rule.id])[0]}`;
-  const member = (S.members || []).find((entry) => entry.id === rule.id);
-  const known = ((S.saved.voiceRequestInfo || {}).userNames || {})[rule.id];
-  return member ? member.name : known || `사용자 ${rule.id}`;
+/** 사용자 한 명의 이름·계정명. 멤버 목록이 먼저고, 없으면 서버가 실어 준 이름표. */
+function voiceUser(id) {
+  const info = (S.saved && S.saved.voiceRequestInfo) || {};
+  const member = (S.members || []).find((entry) => entry.id === id);
+  const name = member ? member.name : (info.userNames || {})[id];
+  const handle = member ? member.username : (info.userHandles || {})[id];
+  return { name: name || null, handle: handle || null };
+}
+
+/** 규칙 대상의 이름과 구별용 꼬리(계정명 또는 ID). 동명이인이 있어도 행마다 달라야 한다. */
+function voiceTarget(rule) {
+  if (rule.target === 'role') {
+    // roleNames 가 이미 `@` 를 붙이고, 모르는 역할은 「역할 ID」를 돌려준다.
+    const name = roleNames([rule.id])[0];
+    const known = S.roles.find((role) => String(role.id) === rule.id);
+    const twins = known ? S.roles.filter((role) => role.name === known.name).length > 1 : false;
+    return { name, sub: twins ? `ID ${rule.id}` : null, full: `${name} · 역할 ID ${rule.id}` };
+  }
+  const user = voiceUser(rule.id);
+  const name = user.name || `사용자 ${rule.id}`;
+  const sub = user.name ? (user.handle ? `@${user.handle}` : `ID ${rule.id}`) : null;
+  const full = [name, user.handle ? `@${user.handle}` : null, `ID ${rule.id}`].filter(Boolean).join(' · ');
+  return { name, sub, full };
+}
+
+/** 예전 허용 목록을 지금 바로 화면 설정으로 옮긴다 — 아무것도 안 바꿨으면 저장 버튼이 꺼져 있어서. */
+async function migrateVoiceNow() {
+  if (S.saving) return;
+  S.saving = true;
+  refreshDirty();
+  const payload = clone(S.draft.voiceRequest || { default: 'inherit', rules: [] });
+  try {
+    const result = await api('/admin/settings/perms', { method: 'PUT', body: { voiceRequest: payload } });
+    const applied = (result && result.settings) || {};
+    const value = applied.voiceRequest || payload;
+    S.saved.voiceRequest = clone(value);
+    S.draft.voiceRequest = clone(value);
+    S.saved.voiceRequestInfo = applied.voiceRequestInfo
+      || Object.assign({}, S.saved.voiceRequestInfo, { configured: true });
+    toast('예전 허용 목록을 이 화면 설정으로 옮겼어요.', 'ok');
+  } catch (error) {
+    toast(`옮기지 못했어요 — ${error.message}`, 'danger');
+  } finally {
+    S.saving = false;
+    repaintVoice();
+  }
+}
+
+/**
+ * 라디오 그룹 — 방향키로 고르고, 고른 쪽만 Tab 에 걸린다(roving tabindex).
+ * 이미 고른 칸을 다시 누르면 아무 일도 안 한다(「바꿨어요」가 뜨지 않게).
+ */
+function voiceRadios(name, label, options, current, onPick, disabled) {
+  const box = h('div', { class: 'seg', role: 'radiogroup', 'aria-label': label });
+  options.forEach((option, index) => {
+    const on = current === option.value;
+    box.append(h('button', {
+      class: 'seg__btn' + (on ? ' is-on' : ''), type: 'button', role: 'radio',
+      'aria-checked': on ? 'true' : 'false',
+      tabindex: on ? '0' : '-1',
+      disabled: Boolean(disabled),
+      'data-vkey': `${name}:${option.value}`,
+      'data-tip': option.tip || null,
+      onclick: () => { if (!on) onPick(option.value); },
+      onkeydown: (event) => {
+        const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[event.key];
+        if (!step) return;
+        event.preventDefault();
+        const next = options[(index + step + options.length) % options.length];
+        onPick(next.value);
+      },
+    }, option.label));
+  });
+  return box;
 }
 
 function voiceRequestCard() {
   const info = S.saved.voiceRequestInfo || {};
   const draft = voiceDraft();
+  const locked = isLocked('voiceRequest');
   const globalText = info.globalDefault ? '허용' : '허용 안 함';
 
   const card = h('div', { class: 'grp grp--voice' },
@@ -2610,143 +2776,272 @@ function voiceRequestCard() {
     h('p', { class: 'grp__desc' },
       '음성 채널에서 「헤이 음악봇 ○○ 틀어줘」로 곡을 담을 수 있는 사람을 정해요. ' +
       '사용자 규칙 → 역할 규칙 → 서버 기본값 → 전역 기본값 순서로 먼저 걸리는 쪽을 따르고, ' +
-      '같은 단계에서 허용과 거부가 같이 걸리면 거부가 이겨요. 관리자도 예외 없이 이 규칙을 따라요.'),
+      '같은 단계에서 허용과 거부가 같이 걸리면 거부가 이겨요. ' +
+      '위의 권한 10종과 달리 관리자도 예외 없이 이 규칙을 따라요.'),
   );
-  if (!info.configured && info.legacyCount) {
-    card.append(h('div', { class: 'warnbox warnbox--info' }, h('span', null, 'ℹ'),
+  voiceCardNode = card;
+
+  if (voiceNeedsMigration()) {
+    const dirty = voiceKey(S.draft.voiceRequest) !== voiceKey(S.saved.voiceRequest);
+    card.append(h('div', { class: 'warnbox warnbox--info vacl__legacy' }, h('span', null, 'ℹ'),
       h('span', null, `예전 허용 목록 파일에 있던 ${info.legacyCount}명을 사용자 허용 규칙으로 채워 뒀어요. ` +
-        '권한 섹션을 저장하면 이 화면 설정으로 옮겨지고, 그 뒤로 파일은 이 서버에 안 쓰여요.')));
+        (dirty
+          ? '아래 저장 버튼으로 저장하면 이 화면 설정으로 옮겨지고, 그 뒤로 파일은 이 서버에 안 쓰여요.'
+          : '「지금 옮기기」를 누르면 이대로 이 화면 설정에 저장되고, 그 뒤로 파일은 이 서버에 안 쓰여요.')),
+      dirty ? null : h('button', {
+        class: 'btn btn--sm', type: 'button', disabled: locked || S.saving,
+        'data-vkey': 'migrate', onclick: () => migrateVoiceNow(),
+      }, '지금 옮기기')));
   }
   card.append(h('div', { class: 'warnbox warnbox--info' }, h('span', null, 'ℹ'),
     h('span', null, '음성으로 담아도 위의 「곡 검색·신청」 권한과 정지·대기열 한도는 똑같이 걸려요.')));
 
-  // 서버 기본값 — 규칙에 안 걸린 사람.
-  const seg = h('div', { class: 'seg', role: 'radiogroup', 'aria-label': '음성으로 곡 담기 서버 기본값' });
-  VOICE_DEFAULTS.forEach((option) => {
-    const on = draft.default === option.value;
-    seg.append(h('button', {
-      class: 'seg__btn' + (on ? ' is-on' : ''), type: 'button', role: 'radio',
-      'aria-checked': on ? 'true' : 'false',
-      'data-tip': option.value === 'inherit' ? `${option.desc} 지금 전역 기본값: ${globalText}` : option.desc,
-      onclick: () => { const next = voiceDraft(); next.default = option.value; setVoiceDraft(next); },
-    }, option.label));
-  });
+  // 서버 기본값 — 규칙에 안 걸린 사람. 무엇에 대한 선택인지 라벨과 설명을 바로 붙여 둔다.
+  const picked = VOICE_DEFAULTS.find((option) => option.value === draft.default) || VOICE_DEFAULTS[0];
+  const defaults = h('div', { class: 'vacl__default' },
+    h('p', { class: 'vacl__label', id: 'vacl-default-label' }, '규칙에 안 걸린 사람은'),
+    voiceRadios('default', '규칙에 안 걸린 사람 — 서버 기본값',
+      VOICE_DEFAULTS.map((option) => Object.assign({}, option, {
+        tip: tipOf(option.value === 'inherit' ? `${option.desc} 지금 전역 기본값: ${globalText}` : option.desc),
+      })),
+      draft.default,
+      (value) => { const next = voiceDraft(); next.default = value; setVoiceDraft(next); },
+      locked),
+    h('p', { class: 'fld__desc vacl__desc' }, picked.value === 'inherit'
+      ? `${picked.desc} 지금 전역 기본값은 「${globalText}」이에요.`
+      : picked.desc),
+  );
 
   // 규칙 목록.
   const rows = h('div', { class: 'vacl' });
   const ordered = draft.rules.slice().sort((left, right) =>
     (left.target === right.target ? 0 : left.target === 'user' ? -1 : 1));
+  rows.append(h('p', { class: 'vacl__label' },
+    `규칙 ${ordered.length}개`, h('span', { class: 'vacl__cap' }, ` / 최대 ${VOICE_MAX_RULES}개`)));
   if (!ordered.length) rows.append(h('p', { class: 'hint' }, '아직 규칙이 없어요. 아래에서 사람이나 역할을 추가해 주세요.'));
   ordered.forEach((rule) => {
+    const who = voiceTarget(rule);
+    const tag = who.sub ? `${who.name} (${who.sub})` : who.name;
+    const key = `${rule.target}:${rule.id}`;
+    const nameBox = h('button', {
+      class: 'vacl__who', type: 'button', title: who.full, 'aria-expanded': 'false',
+      'aria-label': `${who.full} — 눌러서 전체 보기`,
+      onclick: () => {
+        const open = nameBox.classList.toggle('is-open');
+        nameBox.setAttribute('aria-expanded', open ? 'true' : 'false');
+      },
+    },
+      h('span', { class: 'vacl__name' }, who.name),
+      who.sub ? h('span', { class: 'vacl__sub' }, who.sub) : null,
+    );
     rows.append(h('div', { class: 'vacl__row' },
       h('span', { class: 'chip' + (rule.allow ? ' chip--ok' : ' chip--danger') }, rule.allow ? '허용' : '거부'),
       h('span', { class: 'vacl__kind' }, rule.target === 'role' ? '역할' : '사용자'),
-      h('span', { class: 'vacl__name' }, voiceTargetName(rule)),
-      h('button', {
-        class: 'btn btn--ghost btn--sm', type: 'button',
-        'data-tip': rule.allow ? '이 대상을 거부로 바꿔요' : '이 대상을 허용으로 바꿔요',
-        onclick: () => addVoiceRules(rule.target, [rule.id], !rule.allow),
-      }, rule.allow ? '거부로' : '허용으로'),
-      h('button', {
-        class: 'btn btn--ghost btn--sm', type: 'button', 'data-tip': '이 규칙을 지워요',
-        'aria-label': `${voiceTargetName(rule)} 규칙 지우기`,
-        onclick: () => {
-          const next = voiceDraft();
-          next.rules = next.rules.filter((entry) => !(entry.target === rule.target && entry.id === rule.id));
-          setVoiceDraft(next);
-        },
-      }, '✕'),
+      nameBox,
+      h('span', { class: 'vacl__btns' },
+        h('button', {
+          class: 'btn btn--ghost btn--sm vacl__flip', type: 'button',
+          'data-vkey': `flip:${key}`,
+          'data-tip': rule.allow ? '이 대상을 거부로 바꿔요' : '이 대상을 허용으로 바꿔요',
+          'aria-label': `${tag} 규칙을 ${rule.allow ? '거부로' : '허용으로'} 바꾸기`,
+          onclick: () => addVoiceRules(rule.target, [rule.id], !rule.allow),
+        }, rule.allow ? '거부로' : '허용으로'),
+        h('button', {
+          class: 'btn btn--ghost btn--sm vacl__del', type: 'button', 'data-tip': '이 규칙을 지워요',
+          'data-vkey': `del:${key}`,
+          'aria-label': `${tag} 규칙 지우기`,
+          onclick: () => {
+            const next = voiceDraft();
+            next.rules = next.rules.filter((entry) => !(entry.target === rule.target && entry.id === rule.id));
+            setVoiceDraft(next);
+          },
+        }, '✕'),
+      ),
     ));
   });
 
-  card.append(fieldShell('voiceRequest', '음성으로 곡 담기 규칙',
-    `규칙에 안 걸린 사람은 서버 기본값을 따라요. 「전역 기본값 따름」이면 봇 주인이 정한 값(지금: ${globalText})이에요.`,
-    h('div', null, seg, rows, voiceAdder())));
+  card.append(fieldShell('voiceRequest', '음성으로 곡 담기 규칙', null,
+    h('div', null, defaults, rows, locked ? null : voiceAdder(draft))));
   return card;
 }
 
-/** 규칙 추가 — 사람은 여러 명을 체크해서 한 번에, 역할은 칩으로. */
-function voiceAdder() {
+/** 규칙 추가 — 사람은 여러 명을 체크해서 한 번에, 역할은 칩으로. 고른 대상은 검색과 상관없이 전부 보인다. */
+function voiceAdder(draft) {
   const box = h('div', { class: 'vacl__add' });
-  const kinds = h('div', { class: 'seg', role: 'radiogroup', 'aria-label': '추가할 대상 종류' });
-  [['user', '사용자'], ['role', '역할']].forEach(([value, label]) => {
-    const on = voicePick.kind === value;
-    kinds.append(h('button', {
-      class: 'seg__btn' + (on ? ' is-on' : ''), type: 'button', role: 'radio',
-      'aria-checked': on ? 'true' : 'false',
-      onclick: () => { voicePick.kind = value; voicePick.checked.clear(); renderSection(S.activeSection); },
-    }, label));
-  });
-  box.append(h('p', { class: 'hint' }, '규칙 추가'), kinds);
+  box.append(h('p', { class: 'vacl__label' }, '규칙 추가'),
+    voiceRadios('kind', '추가할 대상 종류', [{ value: 'user', label: '사용자' }, { value: 'role', label: '역할' }],
+      voicePick.kind, (value) => { voicePick.kind = value; repaintVoice(); }));
 
-  const actions = (target, read) => h('div', { class: 'vacl__actions' },
-    h('button', { class: 'btn btn--primary btn--sm', type: 'button', onclick: () => {
-      const ids = read();
-      if (!ids.length) { toast('먼저 대상을 골라 주세요.', 'warn'); return; }
-      addVoiceRules(target, ids, true);
-    } }, '고른 대상 허용'),
-    h('button', { class: 'btn btn--ghost btn--sm', type: 'button', onclick: () => {
-      const ids = read();
-      if (!ids.length) { toast('먼저 대상을 골라 주세요.', 'warn'); return; }
-      addVoiceRules(target, ids, false);
-    } }, '고른 대상 거부'),
-  );
+  const room = VOICE_MAX_RULES - draft.rules.length;
+  const pickedBox = h('div', { class: 'vacl__picked', 'aria-live': 'polite' });
+  const allowBtn = h('button', { class: 'btn btn--primary btn--sm', type: 'button', 'data-vkey': 'add:allow' });
+  const denyBtn = h('button', { class: 'btn btn--ghost btn--sm', type: 'button', 'data-vkey': 'add:deny' });
+  const why = h('span', { class: 'hint vacl__why' });
+  const actions = h('div', { class: 'vacl__actions' }, allowBtn, denyBtn, why);
 
-  if (voicePick.kind === 'role') {
-    const picked = new Set();
-    box.append(roleChecklist(() => Array.from(picked), (next) => {
-      picked.clear(); next.forEach((id) => picked.add(String(id)));
-    }), actions('role', () => Array.from(picked)));
+  const isRole = voicePick.kind === 'role';
+  const target = isRole ? 'role' : 'user';
+  const unit = isRole ? '개' : '명';
+  const entries = () => (isRole
+    ? Array.from(voicePick.roles).map((id) => ({ id, label: roleNames([id])[0] }))
+    : Array.from(voicePick.users.entries()).map(([id, label]) => ({ id, label })));
+  const unpick = (id) => {
+    if (isRole) voicePick.roles.delete(id); else voicePick.users.delete(id);
+  };
+  const apply = (allow) => {
+    const ids = entries().map((entry) => entry.id);
+    if (!ids.length) return;
+    if (!addVoiceRules(target, ids, allow)) return;
+    if (isRole) voicePick.roles.clear(); else voicePick.users.clear();
+    repaintVoice();
+  };
+  allowBtn.addEventListener('click', () => apply(true));
+  denyBtn.addEventListener('click', () => apply(false));
+
+  // 고른 대상 줄 + 버튼 글자. 체크 하나에 카드 전체를 다시 그리지 않는다(목록 스크롤이 튄다).
+  let syncChecks = () => {};
+  const paintPicked = () => {
+    const list = entries();
+    const count = list.length;
+    pickedBox.replaceChildren();
+    if (count) {
+      pickedBox.append(
+        h('span', { class: 'vacl__label' }, `고른 대상 ${count}${unit}`),
+        ...list.map((entry) => h('span', { class: 'vacl__pick' },
+          h('span', { class: 'vacl__pickname', title: entry.label }, entry.label),
+          h('button', {
+            class: 'vacl__unpick', type: 'button', 'aria-label': `${entry.label} 선택 해제`,
+            onclick: () => { unpick(entry.id); paintPicked(); syncChecks(); },
+          }, '✕'))),
+        h('button', {
+          class: 'btn btn--ghost btn--sm', type: 'button',
+          onclick: () => {
+            if (isRole) voicePick.roles.clear(); else voicePick.users.clear();
+            paintPicked(); syncChecks();
+          },
+        }, '모두 해제'),
+      );
+    }
+    allowBtn.textContent = count ? `고른 ${count}${unit} 허용` : '고른 대상 허용';
+    denyBtn.textContent = count ? `고른 ${count}${unit} 거부` : '고른 대상 거부';
+    const fresh = list.filter((entry) => !draft.rules.some((rule) => rule.target === target && rule.id === entry.id)).length;
+    const full = fresh > room;
+    allowBtn.disabled = !count || full;
+    denyBtn.disabled = !count || full;
+    why.textContent = !count
+      ? (isRole ? '위에서 역할을 먼저 골라 주세요.' : '위 목록에서 사람을 체크하거나 사용자 ID를 붙여 넣어 주세요.')
+      : full ? (room > 0
+        ? `규칙은 ${VOICE_MAX_RULES}개까지예요. 새 대상은 ${room}${unit}만 더 넣을 수 있어요.`
+        : `규칙이 ${VOICE_MAX_RULES}개로 꽉 찼어요. 이미 있는 규칙의 허용·거부만 바꿀 수 있어요.`) : '';
+  };
+
+  if (isRole) {
+    box.append(roleChecklist(() => Array.from(voicePick.roles), (next) => {
+      voicePick.roles.clear(); next.forEach((id) => voicePick.roles.add(String(id)));
+    }, () => paintPicked()));
+    syncChecks = () => {
+      box.querySelectorAll('.roles .role').forEach((chip, index) => {
+        const role = S.roles[index];
+        const on = role ? voicePick.roles.has(String(role.id)) : false;
+        chip.classList.toggle('is-on', on);
+        chip.setAttribute('aria-pressed', on ? 'true' : 'false');
+      });
+    };
+    paintPicked();
+    box.append(pickedBox, actions);
     return box;
   }
 
+  const note = h('div', { class: 'vacl__note' });
   const list = h('div', { class: 'vacl__members' });
   const filter = h('input', {
-    class: 'field', type: 'search', placeholder: '이름으로 찾거나 사용자 ID를 붙여 넣어요',
-    value: voicePick.filter, 'aria-label': '멤버 찾기',
+    class: 'field', type: 'search', placeholder: '이름·@계정명으로 찾거나 사용자 ID를 붙여 넣어요',
+    value: voicePick.filter, 'aria-label': '멤버 찾기', 'data-vkey': 'filter',
   });
   const paint = () => {
     const members = S.members || [];
-    const query = voicePick.filter.trim().toLowerCase();
+    const raw = voicePick.filter.trim();
+    const query = raw.replace(/^@/, '').toLowerCase();
     const shown = members.filter((member) => !query
       || member.name.toLowerCase().includes(query)
       || String(member.username || '').toLowerCase().includes(query)
       || member.id === query);
     const nodes = shown.slice(0, 200).map((member) => {
-      const box = h('input', { type: 'checkbox', checked: voicePick.checked.has(member.id) });
-      box.addEventListener('change', () => {
-        if (box.checked) voicePick.checked.add(member.id); else voicePick.checked.delete(member.id);
+      const check = h('input', { type: 'checkbox', checked: voicePick.users.has(member.id), 'data-id': member.id });
+      check.addEventListener('change', () => {
+        if (check.checked) voicePick.users.set(member.id, member.username ? `${member.name} (@${member.username})` : member.name);
+        else voicePick.users.delete(member.id);
+        paintPicked();
       });
-      return h('label', { class: 'vacl__member' }, box,
-        h('span', null, member.name),
-        member.username ? h('span', { class: 'hint' }, ` @${member.username}`) : null);
+      return h('label', { class: 'vacl__member', title: [member.name, member.username ? `@${member.username}` : null, `ID ${member.id}`].filter(Boolean).join(' · ') },
+        check,
+        h('span', { class: 'vacl__mname' }, member.name),
+        member.username ? h('span', { class: 'vacl__mhandle' }, `@${member.username}`) : null);
     });
-    if (/^\d{15,21}$/.test(query) && !members.some((member) => member.id === query)) {
-      nodes.unshift(h('button', {
-        class: 'btn btn--ghost btn--sm', type: 'button',
-        onclick: () => { voicePick.checked.add(query); toast(`ID ${query}를 골랐어요.`, 'ok'); },
-      }, `ID ${query} 고르기`));
+    const notes = [];
+    const digits = /^\d+$/.test(query);
+    if (digits && query.length >= 15 && !members.some((member) => member.id === query)) {
+      if (!voiceIdOk(query)) {
+        notes.push(h('p', { class: 'hint vacl__bad' },
+          '디스코드 사용자 ID가 아니에요. 0보다 크고 20자리 이하인 숫자여야 해요.'));
+      } else if (voicePick.users.has(query)) {
+        nodes.unshift(h('button', { class: 'btn btn--ghost btn--sm', type: 'button', disabled: true }, `✓ ID ${query} 골라 뒀어요`));
+      } else {
+        nodes.unshift(h('button', {
+          class: 'btn btn--ghost btn--sm', type: 'button', 'data-vkey': 'pick-id',
+          onclick: () => { voicePick.users.set(query, `ID ${query}`); paintPicked(); paint(); },
+        }, `ID ${query} 고르기`));
+      }
     }
-    if (!members.length) {
-      nodes.push(h('p', { class: 'hint' }, S.membersError
-        ? `멤버 목록을 못 받았어요 (${S.membersError}). 사용자 ID를 붙여 넣으면 추가할 수 있어요.`
-        : S.members ? '봇이 볼 수 있는 멤버가 없어요. 사용자 ID를 붙여 넣으면 추가할 수 있어요.' : '멤버 목록을 불러오는 중이에요…'));
-    } else if (shown.length > 200) {
-      nodes.push(h('p', { class: 'hint' }, `${shown.length}명 중 200명만 보여요. 이름으로 좁혀 주세요.`));
+    if (S.membersError) {
+      notes.push(h('p', { class: 'hint' },
+        `멤버 목록을 못 받았어요 (${S.membersError}). 사용자 ID를 붙여 넣으면 추가할 수 있어요. `,
+        h('button', {
+          class: 'btn btn--ghost btn--sm', type: 'button', 'data-vkey': 'retry',
+          onclick: () => { S.members = null; S.membersError = null; S.membersTruncated = false; loadVoiceMembers(); repaintVoice(); },
+        }, '다시 불러오기')));
+    } else if (!S.members) {
+      notes.push(h('p', { class: 'hint' }, '멤버 목록을 불러오는 중이에요…'));
+    } else if (!members.length) {
+      notes.push(h('p', { class: 'hint' }, '봇이 볼 수 있는 멤버가 없어요. 사용자 ID를 붙여 넣으면 추가할 수 있어요.'));
+    } else {
+      if (S.membersTruncated) {
+        notes.push(h('p', { class: 'hint' },
+          `멤버가 많아서 ${members.length}명까지만 받았어요. 목록에 없는 사람은 사용자 ID를 붙여 넣어 주세요.`));
+      }
+      if (shown.length > 200) {
+        notes.push(h('p', { class: 'hint' }, `맞는 사람 ${shown.length}명 중 200명만 보여요. 이름으로 좁혀 주세요.`));
+      } else if (query && !shown.length && !(digits && query.length >= 15)) {
+        notes.push(h('p', { class: 'hint' },
+          `「${raw}」와 맞는 멤버가 없어요. 이름·계정명 일부나 사용자 ID(숫자)로 찾아 보세요.`));
+      }
     }
+    note.replaceChildren(...notes);
     list.replaceChildren(...nodes);
+    list.hidden = !nodes.length;
+  };
+  syncChecks = () => {
+    list.querySelectorAll('input[type="checkbox"][data-id]').forEach((check) => {
+      check.checked = voicePick.users.has(check.dataset.id);
+    });
+    paint();
   };
   filter.addEventListener('input', () => { voicePick.filter = filter.value; paint(); });
   paint();
-  if (!S.members && !S.membersLoading) {
-    S.membersLoading = true;
-    api('/admin/members')
-      .then((data) => { S.members = data.members || []; })
-      .catch((error) => { S.members = []; S.membersError = error.message; })
-      .finally(() => { S.membersLoading = false; paint(); });
-  }
-  box.append(filter, list, actions('user', () => Array.from(voicePick.checked)));
+  paintPicked();
+  loadVoiceMembers();
+  box.append(filter, note, list, pickedBox, actions);
   return box;
+}
+
+/** 멤버 목록은 한 번만 받는다. 다 받으면 **그때 화면에 붙은 카드**를 다시 그린다(규칙 행 이름도 같이). */
+function loadVoiceMembers() {
+  if (S.members || S.membersLoading) return;
+  S.membersLoading = true;
+  api('/admin/members')
+    .then((data) => { S.members = data.members || []; S.membersTruncated = Boolean(data.truncated); S.membersError = null; })
+    .catch((error) => { S.members = []; S.membersError = error.message || '알 수 없는 오류'; })
+    .finally(() => { S.membersLoading = false; repaintVoice(); });
 }
 
 /* ── 디스코드 명령 그룹 on/off ──
@@ -2911,7 +3206,8 @@ function roleViewBox() {
     h('h3', { class: 'grp__title' }, '👁 특정 역할로 보기'),
     h('p', { class: 'grp__desc' },
       '고른 역할만 가진 사람에게 무엇이 열리는지 그대로 보여줘요. ' +
-      '관리자는 모든 규칙을 우회하기 때문에 자기 화면만 봐서는 확인이 안 돼요. ' +
+      '관리자는 아래 10개 기능의 규칙을 우회하기 때문에 자기 화면만 봐서는 확인이 안 돼요. ' +
+      '(「음성으로 곡 담기」는 관리자도 규칙을 따르고, 이 표에는 나오지 않아요.) ' +
       '아무것도 안 고르면 역할이 하나도 없는 사람 기준이에요.'),
     h('div', { class: 'roleview__pick', role: 'group', 'aria-label': '어떤 역할로 볼지 고르기' },
       ...chips, voiceToggle),
@@ -3006,7 +3302,8 @@ function roleChecklist(read, write, onChange) {
       'aria-pressed': on ? 'true' : 'false',
       'data-tip': `멤버 ${role.memberCount != null ? role.memberCount : '?'}명`,
     },
-      h('span', { class: 'role__dot', style: role.color ? `background:${role.color}` : '' }),
+      // 디스코드는 「색 없음」을 #000000(0)으로 준다. 그대로 칠하면 다크 테마에서 점이 사라진다 → 기본 회색 점.
+      h('span', { class: 'role__dot', style: role.color && !/^#?0{3}(0{3})?$/.test(String(role.color)) ? `background:${role.color}` : '' }),
       h('span', { class: 'role__name' }, role.name),
       h('span', { class: 'role__count' }, role.memberCount != null ? `${role.memberCount}명` : ''),
     );
@@ -4806,8 +5103,15 @@ function focusSpot({ field, anchor, label }) {
 async function jumpTo(spot) {
   const moved = await goSection(spot.section);
   if (!moved) return;
-  // 섹션을 막 그렸으니 다음 프레임에 자리를 찾는다.
-  requestAnimationFrame(() => focusSpot(spot));
+  // 섹션을 막 그렸으니 다음 프레임에 자리를 찾는다. 봇 주인 화면처럼 패널을 늦게 받아 그리는 곳은
+  // 잠깐(최대 3초) 기다렸다가 찾는다 — 바로 「화면에 없어요」라고 하면 틀린 말이 된다.
+  const started = Date.now();
+  const seek = () => {
+    const ready = !spot.anchor || (sectionBox && sectionBox.querySelector(spot.anchor));
+    if (ready || Date.now() - started > 3000) focusSpot(spot);
+    else setTimeout(seek, 100);
+  };
+  requestAnimationFrame(seek);
 }
 
 /** 상단 "저장 안 함" 배지 → 저장 안 한 변경이 있는 첫 섹션. */
@@ -4860,7 +5164,8 @@ function buildSearchIndex() {
     });
   });
   SEARCH_SPOTS.forEach((spot) => rows.push(Object.assign({ field: null }, spot)));
-  return rows;
+  // 지금 화면에 없는 섹션으로는 데려가지 않는다(봇 주인 화면에는 서버별 섹션이 하나도 없다).
+  return rows.filter((row) => SECTIONS.some((spec) => spec.id === row.section));
 }
 
 let searchIndex = null;
@@ -5264,9 +5569,16 @@ function ownerPlaybackPanel() {
       ['sponsorblockRemove', '새 캐시의 인트로·아웃트로 제거 (SponsorBlock)'],
       ['tweakFfmpegFastStart', 'ffmpeg 빠른 시작 (실험)'], ['tweakFfmpegDirectOutput', 'ffmpeg 즉시 출력 (실험)'],
       ['voiceBitrateKbps', 'Discord 송출 비트레이트 (kbps)', 32, 128],
-      ['voiceRequestDefault', '음성으로 곡 담기 기본 허용 (모든 서버 · 서버가 「전역 기본값 따름」이고 규칙에 안 걸린 사람)'],
+      ['voiceRequestDefault', '모든 서버에서 기본 허용'],
     ];
     const fields = specs.map(([key, label, minimum, maximum, ...rest]) => {
+      // 음성 권한은 재생 설정이 아니라서 소제목으로 떼어 둔다 — 설정 찾기도 여기로 데려온다.
+      if (key === 'voiceRequestDefault') {
+        panel.append(h('h4', { class: 'ovr__sub', 'data-spot': 'voiceRequestDefault' }, '🎙 음성으로 곡 담기'),
+          h('p', { class: 'hint' },
+            '서버가 「전역 기본값 따름」이고 사용자·역할 규칙에 안 걸린 사람에게 적용돼요. 처음엔 꺼져 있어요(허용 안 함). ' +
+            '사람·역할별 규칙은 각 서버의 관리 → 권한에서 정해요.'));
+      }
       const control = Array.isArray(minimum)
         ? h('select', { class: 'field' }, [minimum, maximum, ...rest].map(([value, title]) => h('option', { value, selected: data[key] === value }, title)))
         : h('input', { class: minimum === undefined ? '' : 'field', type: minimum === undefined ? 'checkbox' : 'number',
@@ -5278,7 +5590,18 @@ function ownerPlaybackPanel() {
       return { key, control, read };
     });
     const changes = () => Object.fromEntries(fields.filter(field => field.read() !== data[field.key]).map(field => [field.key, field.read()]));
-    panel.addEventListener('input', () => { S.playbackDirty = Object.keys(changes()).length > 0; refreshDirty(); });
+    const state = h('span', { class: 'hint ovr__state', 'aria-live': 'polite' });
+    // 다른 저장 버튼처럼 바꾼 게 없으면 꺼 두고, 몇 개를 바꿨는지 옆에 적는다.
+    const syncSave = () => {
+      const count = Object.keys(changes()).length;
+      S.playbackDirty = count > 0;
+      save.disabled = count === 0;
+      save.dataset.tip = count ? `바꾼 ${count}개 항목만 서버에 보내요` : '아직 바꾼 항목이 없어요';
+      state.textContent = count ? `바꾼 항목 ${count}개 · 아직 저장 안 함` : '저장된 값 그대로예요';
+      refreshDirty();
+    };
+    panel.addEventListener('input', () => syncSave());
+    panel.addEventListener('change', () => syncSave());
     const save = h('button', { class: 'btn btn--primary', type: 'button', onClick: async () => {
       if (!fields.every(field => field.control.reportValidity())) return;
       save.disabled = true;
@@ -5289,13 +5612,13 @@ function ownerPlaybackPanel() {
           if (field.control.type === 'checkbox') field.control.checked = data[field.key];
           else field.control.value = data[field.key];
         }
-        S.playbackDirty = false; refreshDirty();
         toast('전역 기본값을 저장했어요. 볼륨은 바로, 나머지는 다음 적용 시점부터 반영돼요.', 'ok');
       } catch (error) { toast(error.message, 'warn'); }
-      finally { save.disabled = false; }
-    } }, '전역 재생 기본값 저장');
+      finally { syncSave(); }
+    } }, '전역 기본값 저장');
     status.textContent = '빈 채널 강제를 끄면 각 서버가 정한 정책을 따라요. SponsorBlock은 새 캐시에만 적용되며 원본 음원과 길이가 달라질 수 있어요.';
-    panel.append(save);
+    panel.append(h('div', { class: 'ovr__foot' }, save, state));
+    syncSave();
   }).catch(error => { status.textContent = error.message; });
   return panel;
 }
