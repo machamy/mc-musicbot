@@ -219,6 +219,11 @@ const NUM_SPECS = {
       ? '500곡을 넘으면 순서를 5초가 아니라 15초마다 다시 정해요'
       : '5초마다 순서를 다시 정해요'),
   },
+  voiceMaxMinutes: {
+    label: '긴 영상 상한', min: 3, max: 60, step: 1, unit: '분',
+    desc: '음성으로 곡을 담을 때 이보다 긴 영상과 모음·플레이리스트·1시간 반복 영상은 후보에서 빼요. ' +
+      '「모음」, 「1시간」, 「메들리」처럼 직접 말하면 빼지 않아요. 긴 영상밖에 없으면 담을지 되물어요.',
+  },
   maxTrackSeconds: {
     label: '곡 최대 길이', min: 60, max: 86400, step: 60, unit: '초', unlimited: true,
     zeroLabel: '무제한 · 몇 시간짜리도 들어와요',
@@ -340,7 +345,7 @@ const SECTION_KEYS = {
     // 재생 동작 (§31 · §36)
     'requireVoiceForPlayback', 'webPlayerMode', 'publicNowPlaying', 'webSyncOffsetMs', 'skipLeadMs', 'seekLockoutMs',
   ],
-  perms:  PERM_FIELDS.map((field) => field.key).concat(['ruleRoleIds', 'managerRoleIds', 'disabledCommandGroups', 'voiceRequest', 'voiceListen']),
+  perms:  PERM_FIELDS.map((field) => field.key).concat(['ruleRoleIds', 'managerRoleIds', 'disabledCommandGroups', 'voiceRequest', 'voiceListen', 'voiceSmartSearch', 'voiceMaxMinutes']),
   limits: ['minVolume', 'maxVolume', 'maxQueuePerUser', 'maxQueuePerGuild', 'maxTrackSeconds', 'bulkEnqueueLimit', 'auditRetentionDays', 'chatRetentionDays'],
   chat:   ['chatEnabled', 'suggestionEnabled'],
 };
@@ -357,6 +362,7 @@ const SETTING_DEFAULTS = {
   // 빈 배열이 "전부 켜져 있다" 이다. 설정을 안 만진 서버는 늘 이 상태고,
   // 그때 봇은 이 기능이 생기기 전과 똑같이 동작한다.
   disabledCommandGroups: [],
+  voiceSmartSearch: true, voiceMaxMinutes: 10,
 };
 
 /** 정지 범위 · 기간 (사양서 결정 #14). */
@@ -421,6 +427,8 @@ const FIELD_LABELS = {
   disabledCommandGroups: '꺼 둔 디스코드 명령',
   voiceRequest: '음성으로 곡 담기',
   voiceListen: '「헤이 음악봇」 켜기·호출어',
+  voiceSmartSearch: '음성으로 곡 담기 — AI로 곡 알아듣기',
+  voiceMaxMinutes: '음성으로 곡 담기 — 긴 영상 상한',
   chatEnabled: '채팅 사용',
   suggestionEnabled: '제안 게시판 사용',
 };
@@ -2822,6 +2830,18 @@ function voiceRequestCard() {
   }
   card.append(h('div', { class: 'warnbox warnbox--info' }, h('span', null, 'ℹ'),
     h('span', null, '음성으로 담아도 위의 「곡 검색·신청」 권한과 정지·대기열 한도는 똑같이 걸려요.')));
+
+  // AI 곡 알아듣기 — 받아쓰기가 깨져도(「보쿠노코토」 → 僕のこと) 실제 곡을 추론해 담는다.
+  card.append(fieldShell('voiceSmartSearch', 'AI로 곡 알아듣기',
+    '받아쓴 말이 틀려도 Claude가 실제 곡을 추론해서 찾아요. 「보쿠노코토」를 僕のこと로, ' +
+    '「일본 노래」처럼 곡명이 없으면 어울리는 곡을 골라 담아요. 원곡(공식 채널·Topic·Official MV)을 먼저 골라요. ' +
+    '요청 한 번에 Claude를 최대 2번 부르고(한 번에 약 0.3원), 3초 넘게 걸리면 그냥 검색 결과로 담아요. ' +
+    '끄면 받아쓴 말 그대로 검색해요(원곡 우선·긴 모음 빼기는 그대로).',
+    toggleControl('voiceSmartSearch', '추론해서 찾아요', '받아쓴 말 그대로 찾아요', 'AI로 곡 알아듣기'),
+    info.smartAvailable === false
+      ? h('p', { class: 'hint' }, '지금은 봇에 Anthropic API 키가 없어서 켜 둬도 받아쓴 말 그대로 찾아요.')
+      : null));
+  card.append(numberField('voiceMaxMinutes'));
 
   // 서버 기본값 — 규칙에 안 걸린 사람. 무엇에 대한 선택인지 라벨과 설명을 바로 붙여 둔다.
   const picked = VOICE_DEFAULTS.find((option) => option.value === draft.default) || VOICE_DEFAULTS[0];

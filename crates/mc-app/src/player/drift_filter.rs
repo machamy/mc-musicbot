@@ -116,29 +116,14 @@ impl DriftFilter {
         if !enabled {
             return (Self::disabled(), "자동추천 AI 필터: 꺼짐".into());
         }
-        let key_file = std::env::var(ENV_KEY_FILE)
-            .ok()
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| data_root.join(DEFAULT_KEY_FILE));
-        let from_file = std::fs::read_to_string(&key_file).ok();
-        let from_env = std::env::var(ENV_KEY).ok();
-        let (key, source) = match resolve_key(from_file, from_env) {
-            Some(found) => found,
-            None => {
-                return (
-                    Self::disabled(),
-                    format!(
-                        "자동추천 AI 필터: {ENV_ENABLE} 는 켜져 있지만 API 키가 없어서 꺼 둡니다 (키 파일 {} 또는 {ENV_KEY}).",
-                        key_file.display()
-                    ),
-                );
-            }
-        };
-        let source = match source {
-            KeySource::File => format!("키 파일 {}", key_file.display()),
-            KeySource::Env => format!("환경변수 {ENV_KEY}"),
+        let Some((key, source)) = load_api_key(data_root) else {
+            return (
+                Self::disabled(),
+                format!(
+                    "자동추천 AI 필터: {ENV_ENABLE} 는 켜져 있지만 API 키가 없어서 꺼 둡니다 (키 파일 {} 또는 {ENV_KEY}).",
+                    key_file_path(data_root).display()
+                ),
+            );
         };
         match AnthropicJudge::new(key) {
             Ok(judge) => (
@@ -180,6 +165,32 @@ impl DriftFilter {
             )),
         }
     }
+}
+
+/// 키 파일 경로 — `MUSICBOT_ANTHROPIC_API_KEY_FILE`, 없으면 `<data_root>/anthropic-api-key.secret`.
+pub fn key_file_path(data_root: &Path) -> PathBuf {
+    std::env::var(ENV_KEY_FILE)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| data_root.join(DEFAULT_KEY_FILE))
+}
+
+/// Anthropic API 키와 「어디서 읽었나」 한 줄(**키 값은 안 들어간다**). 키 파일이 먼저,
+/// 없거나 비었으면 `ANTHROPIC_API_KEY`. 음성 곡 추론(`song_infer`)도 같은 키를 쓴다.
+pub fn load_api_key(data_root: &Path) -> Option<(String, String)> {
+    let key_file = key_file_path(data_root);
+    let from_file = std::fs::read_to_string(&key_file)
+        .ok()
+        .map(|text| text.trim_start_matches('\u{feff}').to_string());
+    let from_env = std::env::var(ENV_KEY).ok();
+    let (key, source) = resolve_key(from_file, from_env)?;
+    let source = match source {
+        KeySource::File => format!("키 파일 {}", key_file.display()),
+        KeySource::Env => format!("환경변수 {ENV_KEY}"),
+    };
+    Some((key, source))
 }
 
 fn switch_on(value: &str) -> bool {

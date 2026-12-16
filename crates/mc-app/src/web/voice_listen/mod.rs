@@ -673,7 +673,7 @@ impl Hub {
             ),
         );
         match kind {
-            intent::Intent::Play(query) => self.play(&session, &meta, query).await,
+            intent::Intent::Play(query) => self.play(&session, &meta, query, &result.text).await,
             intent::Intent::AskTitle => {
                 let wake = session
                     .inner
@@ -706,7 +706,14 @@ impl Hub {
         }
     }
 
-    async fn play(self: &Arc<Self>, session: &Arc<Session>, job: &JobMeta, query: String) {
+    /// `heard` 는 받아쓴 말 전체 — AI 곡 추론 입력으로만 쓰고 로그에는 남기지 않는다(`direct`).
+    async fn play(
+        self: &Arc<Self>,
+        session: &Arc<Session>,
+        job: &JobMeta,
+        query: String,
+        heard: &str,
+    ) {
         // 받아쓰는 사이 끄거나 채널을 옮겼으면 담지 않는다.
         if !session.active.load(Ordering::Relaxed)
             || session.channel.load(Ordering::Relaxed) != job.channel_id
@@ -728,6 +735,12 @@ impl Hub {
             query,
             request_id: format!("direct-{}-{}", job.guild_id, rand::random::<u64>()),
             ts: chrono::Utc::now().timestamp(),
+            transcript: Some(heard.trim().chars().take(500).collect()),
+            title_alt: None,
+            // 직접 듣기는 되물어 줄 목소리가 없다 — 확신이 낮아도 가장 그럴듯한 곡을 담는다.
+            can_ask: false,
+            exact: false,
+            direct: true,
         };
         let result = super::voice_api::handle_request(
             &VoicePolicy::shared(),

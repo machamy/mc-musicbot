@@ -75,6 +75,12 @@ const MAX_SKEW: Duration = Duration::from_secs(30);
 const RATE_INTERVAL: Duration = Duration::from_secs(10);
 const MAX_BODY_BYTES: usize = 8 * 1024;
 const MAX_QUERY_CHARS: usize = 200;
+/// 받아쓰기 원문 전체(`transcript`) 길이 상한. 넘으면 자른다(거절하지 않는다).
+const MAX_TRANSCRIPT_CHARS: usize = 500;
+/// 곡명 다시 받아쓰기(`title_alt`) 길이 상한.
+const MAX_TITLE_ALT_CHARS: usize = 200;
+/// 되물은 뒤 이 시간 안에 온 같은 사람의 대답은 속도 제한에 안 걸린다(「응」 하고 바로 다시 보냄).
+const ANSWER_WINDOW: Duration = Duration::from_secs(60);
 const MAX_REQUEST_ID_CHARS: usize = 128;
 
 // ───────────────────────── 서명 ─────────────────────────
@@ -148,6 +154,17 @@ pub struct PlayRequest {
     pub query: String,
     pub request_id: String,
     pub ts: i64,
+    /// 그 발화의 받아쓰기 원문 전체(호출어 포함). AI 곡 추론 입력. 없으면 `query` 만 쓴다.
+    pub transcript: Option<String>,
+    /// 곡명 부분을 언어 자동 감지(ja/en)로 다시 받아쓴 것. 확신이 높을 때만 온다.
+    pub title_alt: Option<String>,
+    /// 보낸 쪽이 「○○ 맞아?」 같은 되묻기를 읽어 줄 수 있다(`confirm`·`clarify` 응답을 받는다).
+    /// 없으면 확신이 낮아도 가장 그럴듯한 곡을 담고, 대상을 모르면 `not_found` 로 답한다.
+    pub can_ask: bool,
+    /// 되묻기에 「응」 한 뒤 보내는 확정 요청 — 추론하지 않고 `query`(보통 `suggestedQuery` 주소)를 그대로 찾는다.
+    pub exact: bool,
+    /// 음악봇 직접 듣기에서 온 요청 — 받아쓴 말을 로그에 남기지 않는다. 본문으로는 받지 않는다.
+    pub direct: bool,
 }
 
 /// 서명된 본문이 공통으로 가져야 하는 두 칸.
@@ -275,6 +292,16 @@ fn parse_request(body: &[u8]) -> Result<PlayRequest, VoiceError> {
             "request_id 는 1~{MAX_REQUEST_ID_CHARS}자여야 해요."
         )));
     }
+    // 선택 필드 — 너무 길면 자르고, 비었으면 없는 것으로 본다.
+    let optional = |key: &str, limit: usize| {
+        value
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(|text| text.chars().take(limit).collect::<String>())
+    };
+    let flag = |key: &str| value.get(key).and_then(Value::as_bool).unwrap_or(false);
     let ts = match value.get("ts") {
         Some(Value::Number(number)) => number.as_i64(),
         Some(Value::String(text)) => text.trim().parse().ok(),
@@ -288,6 +315,11 @@ fn parse_request(body: &[u8]) -> Result<PlayRequest, VoiceError> {
         query,
         request_id,
         ts,
+        transcript: optional("transcript", MAX_TRANSCRIPT_CHARS),
+        title_alt: optional("title_alt", MAX_TITLE_ALT_CHARS),
+        can_ask: flag("can_ask"),
+        exact: flag("exact"),
+        direct: false,
     })
 }
 
@@ -326,6 +358,15 @@ pub enum VoiceError {
     Disabled,
     /// 같은 사람의 같은 말을 다른 길(음성 비서 경유 ↔ 직접 듣기)이 방금 받았다. 계약상 `duplicate`.
     RecentDuplicate,
+    /// 곡을 담기 전에 확인을 받는다(「○○ 맞아?」·「긴 모음 영상뿐인데 담을까?」). `can_ask` 일 때만.
+    /// 「응」 이면 `suggested_query` 를 `query` 로, `exact: true` 로 다시 보낸다.
+    Confirm {
+        message: String,
+        title: String,
+        suggested_query: String,
+    },
+    /// 무엇을 틀지 알 수 없어 되묻는다(「이거 틀어줘」). `can_ask` 일 때만.
+    Clarify(String),
 }
 
 impl VoiceError {
@@ -351,6 +392,8 @@ impl VoiceError {
             Self::JoinFailed(_) => "join_failed",
             Self::Disabled => "disabled",
             Self::RecentDuplicate => "duplicate",
+            Self::Confirm { .. } => "confirm",
+            Self::Clarify(_) => "clarify",
         }
     }
 
@@ -369,6 +412,8 @@ impl VoiceError {
                 StatusCode::UNPROCESSABLE_ENTITY
             }
             Self::JoinFailed(_) => StatusCode::BAD_GATEWAY,
+            // 실패가 아니라 질문이다.
+            Self::Confirm { .. } | Self::Clarify(_) => StatusCode::OK,
             Self::Replayed
             | Self::NotInVoice
             | Self::OtherChannel
@@ -391,7 +436,9 @@ impl VoiceError {
             | Self::NotFound(reason)
             | Self::Blocked(reason)
             | Self::QueueFull(reason)
-            | Self::JoinFailed(reason) => reason.clone(),
+            | Self::JoinFailed(reason)
+            | Self::Clarify(reason) => reason.clone(),
+            Self::Confirm { message, .. } => message.clone(),
             Self::Unsupported => "재생목록은 음성 요청으로 담을 수 없어요. 한 곡을 말해 주세요.".into(),
             Self::NotAllowed => "이 서버에서 음성으로 곡을 담을 수 있게 허용되지 않았어요.".into(),
             Self::Disabled => "이 서버는 서버 관리 콘솔에서 음성으로 곡 담기를 꺼 두었어요.".into(),
@@ -415,6 +462,15 @@ impl VoiceError {
         if let Self::RateLimited { retry_after_secs } = &self {
             body["retryAfterSeconds"] = json!(retry_after_secs);
         }
+        if let Self::Confirm {
+            title,
+            suggested_query,
+            ..
+        } = &self
+        {
+            body["title"] = json!(title);
+            body["suggestedQuery"] = json!(suggested_query);
+        }
         (self.status(), axum::Json(body)).into_response()
     }
 }
@@ -428,6 +484,8 @@ pub struct Queued {
     pub queue_position: Option<usize>,
     /// 이번 요청으로 봇이 요청자 채널에 들어갔는가.
     pub joined: bool,
+    /// AI 가 추천으로 골랐을 때 대답에 붙일 말(「신나는 노래로 골랐어」).
+    pub note: Option<String>,
 }
 
 // ───────────────────────── 문지기 ─────────────────────────
@@ -446,6 +504,8 @@ pub struct VoicePolicy {
     /// (서버, 사람, 정규화한 검색어) → 처리를 시작한 시각. 두 길이 같은 발화를 각각 받아써도
     /// 먼저 온 쪽만 담고 뒤쪽은 `duplicate` 로 끝난다.
     recent: Mutex<HashMap<(u64, u64, String), Instant>>,
+    /// 방금 되물은 사람 — 그 대답 한 번은 속도 제한에 안 걸린다.
+    asked: Mutex<HashMap<(u64, u64), Instant>>,
 }
 
 /// 같은 요청을 같은 것으로 보는 시간. 두 받아쓰기가 끝나는 시각 차이(수 초)를 넉넉히 덮는다.
@@ -467,8 +527,26 @@ impl VoicePolicy {
         locks.entry(guild_id).or_default().clone()
     }
 
+    /// 되물었다고 적어 둔다.
+    fn note_asked(&self, guild_id: u64, user_id: u64, now: Instant) {
+        let mut asked = self.asked.lock().unwrap();
+        asked.retain(|_, at| now.duration_since(*at) < ANSWER_WINDOW);
+        asked.insert((guild_id, user_id), now);
+    }
+
     fn take_rate(&self, guild_id: u64, user_id: u64, now: Instant) -> Result<(), VoiceError> {
+        // 되물은 질문의 대답 한 번은 통과시킨다(「응」 하고 바로 다시 보낸다).
+        let answered = self
+            .asked
+            .lock()
+            .unwrap()
+            .remove(&(guild_id, user_id))
+            .is_some_and(|at| now.duration_since(at) < ANSWER_WINDOW);
         let mut last = self.last_request.lock().unwrap();
+        if answered {
+            last.insert((guild_id, user_id), now);
+            return Ok(());
+        }
         last.retain(|_, at| now.duration_since(*at) < RATE_INTERVAL);
         if let Some(at) = last.get(&(guild_id, user_id)) {
             let left = RATE_INTERVAL.saturating_sub(now.duration_since(*at));
@@ -672,8 +750,12 @@ pub trait VoiceHost: Send + Sync {
     fn voice_allowed(&self, guild_id: u64, user_id: u64, legacy: &[u64]) -> Result<(), VoiceError>;
     /// 서버 승인·정지·곡 담기 권한 규칙.
     fn check_access(&self, guild_id: u64, user_id: u64) -> Result<(), VoiceError>;
-    /// 한 곡 검색. 재생목록 링크는 이미 [`reject_collection`] 에서 걸렀다.
-    fn resolve<'a>(&'a self, query: &'a str) -> BoxFuture<'a, Result<TrackRef, VoiceError>>;
+    /// 한 곡 찾기(`song_infer::resolve_spoken` — AI 추론·원곡 우선·긴 모음 빼기).
+    /// 재생목록 링크는 이미 [`reject_collection`] 에서 걸렀다.
+    fn resolve<'a>(
+        &'a self,
+        request: &'a PlayRequest,
+    ) -> BoxFuture<'a, Result<crate::song_infer::Resolved, VoiceError>>;
     /// 합류 **전에** 보는 판정 — 차단·길이와, 잠금 없이 읽은 대기열로 본 중복·한도.
     /// 담을 수 없는 곡 때문에 봇이 괜히 들어오는 일을 막는다. 확정은 [`Self::enqueue`] 가 한다.
     fn precheck<'a>(
@@ -704,6 +786,44 @@ fn plan_join(bot: Option<u64>, requester: u64) -> Result<Option<u64>, VoiceError
         Some(channel) if channel == requester => Ok(None),
         Some(_) => Err(VoiceError::OtherChannel),
         None => Ok(Some(requester)),
+    }
+}
+
+/// 찾은 결과를 담을 곡 또는 되묻기로. `can_ask` 가 아니면 되묻지 않는다 —
+/// 확신이 낮아도 그 곡을 담고, 대상을 모르거나 긴 모음뿐이면 `not_found` 로 답한다.
+fn settle(
+    resolved: crate::song_infer::Resolved,
+    can_ask: bool,
+) -> Result<(TrackRef, Option<String>), VoiceError> {
+    use crate::song_infer::{LONG_ONLY_QUESTION, Resolved};
+    match resolved {
+        Resolved::Track {
+            track,
+            confident,
+            note,
+            ..
+        } => {
+            if confident || !can_ask {
+                return Ok((track, note));
+            }
+            let title = track.display_title().to_string();
+            Err(VoiceError::Confirm {
+                message: format!("「{title}」 맞아?"),
+                title,
+                suggested_query: track.source_url.clone(),
+            })
+        }
+        Resolved::Unclear { question } if can_ask => Err(VoiceError::Clarify(question)),
+        Resolved::Unclear { question } => Err(VoiceError::NotFound(question)),
+        Resolved::LongOnly { track } if can_ask => Err(VoiceError::Confirm {
+            message: LONG_ONLY_QUESTION.into(),
+            title: track.display_title().to_string(),
+            suggested_query: track.source_url.clone(),
+        }),
+        Resolved::LongOnly { .. } => Err(VoiceError::NotFound(
+            "찾은 게 긴 모음 영상뿐이에요. 곡 이름을 더 정확히 말해 주세요.".into(),
+        )),
+        Resolved::NotFound(reason) => Err(VoiceError::NotFound(reason)),
     }
 }
 
@@ -775,7 +895,14 @@ async fn admit(
     plan_join(host.bot_channel(guild_id).await, request.voice_channel_id)?;
     host.check_access(guild_id, user_id)?;
     reject_collection(&request.query)?;
-    let track = host.resolve(&request.query).await?;
+    let settled = settle(host.resolve(request).await?, request.can_ask);
+    if matches!(
+        settled,
+        Err(VoiceError::Confirm { .. } | VoiceError::Clarify(_))
+    ) {
+        policy.note_asked(guild_id, user_id, now);
+    }
+    let (track, note) = settled?;
     host.precheck(guild_id, user_id, &track).await?;
 
     let lock = policy.guild_lock(guild_id);
@@ -797,6 +924,7 @@ async fn admit(
     };
     drop(held);
     queued.joined = join.is_some();
+    queued.note = note;
     host.after_enqueue(guild_id, user_id, &queued);
     Ok(queued)
 }
@@ -1029,18 +1157,21 @@ impl VoiceHost for AppVoiceHost {
         }))
     }
 
-    fn resolve<'a>(&'a self, query: &'a str) -> BoxFuture<'a, Result<TrackRef, VoiceError>> {
-        use crate::commands::handlers::{ResolveOutcome, resolve_input};
+    fn resolve<'a>(
+        &'a self,
+        request: &'a PlayRequest,
+    ) -> BoxFuture<'a, Result<crate::song_infer::Resolved, VoiceError>> {
+        use crate::song_infer::{Spoken, resolve_spoken};
         Box::pin(async move {
-            match resolve_input(&self.state.app, query).await {
-                Ok(ResolveOutcome::Single(mut track)) => {
-                    track.ensure_source_url();
-                    Ok(track)
-                }
-                // `reject_collection` 이 못 알아본 모양이라도 여기서 한 번 더 막는다.
-                Ok(ResolveOutcome::Collection(_)) => Err(VoiceError::Unsupported),
-                Err(reason) => Err(VoiceError::NotFound(reason)),
-            }
+            let spoken = Spoken {
+                query: request.query.clone(),
+                transcript: request.transcript.clone(),
+                title_alt: request.title_alt.clone(),
+                requester: self.display_name(request.guild_id, request.user_id),
+                exact: request.exact,
+                quiet: request.direct,
+            };
+            Ok(resolve_spoken(&self.state.app, request.guild_id, &spoken).await)
         })
     }
 
@@ -1199,6 +1330,7 @@ impl VoiceHost for AppVoiceHost {
                 title,
                 duration_seconds,
                 joined: false,
+                note: None,
             })
         })
     }
@@ -1377,12 +1509,17 @@ async fn play_route(
                     "durationSeconds": queued.duration_seconds,
                     "queuePosition": queued.queue_position,
                     "joined": queued.joined,
+                    // AI 가 추천으로 골랐을 때만 — 「○○ 담았어(신나는 노래로 골랐어)」.
+                    "note": queued.note,
                 })),
             )
                 .into_response()
         }
         Err(error) => {
-            log.info("VoiceApi", &format!("Voice request rejected: {}.", error.code()));
+            log.info(
+                "VoiceApi",
+                &format!("Voice request answered without queueing: {}.", error.code()),
+            );
             error.into_response()
         }
     }
@@ -1546,13 +1683,30 @@ mod tests {
         fn check_access(&self, _: u64, _: u64) -> Result<(), VoiceError> {
             Ok(())
         }
-        fn resolve<'a>(&'a self, query: &'a str) -> BoxFuture<'a, Result<TrackRef, VoiceError>> {
+        fn resolve<'a>(
+            &'a self,
+            request: &'a PlayRequest,
+        ) -> BoxFuture<'a, Result<crate::song_infer::Resolved, VoiceError>> {
+            use crate::song_infer::Resolved;
             Box::pin(async move {
-                if query == "없는 곡" {
-                    Err(VoiceError::NotFound("찾은 곡이 없어요.".into()))
-                } else {
-                    Ok(track("abc", Some(200.0)))
-                }
+                let sure = |confident: bool, note: Option<&str>| Resolved::Track {
+                    track: track("abc", Some(200.0)),
+                    confident,
+                    reason: String::new(),
+                    note: note.map(str::to_string),
+                };
+                Ok(match request.query.as_str() {
+                    "없는 곡" => Resolved::NotFound("찾은 곡이 없어요.".into()),
+                    "애매한 곡" => sure(false, None),
+                    "이거" => Resolved::Unclear {
+                        question: "어떤 곡 말이야?".into(),
+                    },
+                    "긴 모음" => Resolved::LongOnly {
+                        track: track("long", Some(3600.0)),
+                    },
+                    "신나는 노래" => sure(true, Some("신나는 노래로 골랐어")),
+                    _ => sure(true, None),
+                })
             })
         }
         fn precheck<'a>(
@@ -1597,6 +1751,7 @@ mod tests {
                     duration_seconds: track.duration.map(|d| d.as_secs_f64() as u64),
                     queue_position: Some(1),
                     joined: false,
+                    note: None,
                 })
             })
         }
@@ -2037,6 +2192,157 @@ mod tests {
     }
 
     #[test]
+    fn transcript_and_title_alt_are_optional_and_capped() {
+        let request = parse_request(
+            br#"{"guild_id":"1","user_id":"2","voice_channel_id":"3","query":"q","request_id":"x","ts":1}"#,
+        )
+        .unwrap();
+        assert_eq!(request.transcript, None);
+        assert_eq!(request.title_alt, None);
+        assert!(!request.can_ask && !request.exact);
+        let long = "가".repeat(700);
+        let body = json!({
+            "guild_id": "1", "user_id": "2", "voice_channel_id": "3", "query": "보쿠노코토",
+            "request_id": "x", "ts": 1,
+            "transcript": format!("헤이 음악볶 {long}"), "title_alt": " 僕のこと ",
+            "can_ask": true, "exact": false,
+        })
+        .to_string();
+        let request = parse_request(body.as_bytes()).unwrap();
+        assert_eq!(
+            request.transcript.as_deref().map(|t| t.chars().count()),
+            Some(MAX_TRANSCRIPT_CHARS)
+        );
+        assert_eq!(request.title_alt.as_deref(), Some("僕のこと"));
+        assert!(request.can_ask);
+        // 빈 문자열은 없는 것으로.
+        let request = parse_request(
+            br#"{"guild_id":"1","user_id":"2","voice_channel_id":"3","query":"q","request_id":"x","ts":1,"transcript":"  "}"#,
+        )
+        .unwrap();
+        assert_eq!(request.transcript, None);
+    }
+
+    fn body_with(request_id: &str, query: &str, extra: Value) -> Vec<u8> {
+        let mut body: Value = serde_json::from_slice(&make_body(request_id, NOW, query)).unwrap();
+        for (key, value) in extra.as_object().unwrap() {
+            body[key] = value.clone();
+        }
+        body.to_string().into_bytes()
+    }
+
+    async fn send(
+        gate: &VoiceGate,
+        host: &FakeHost,
+        body: &[u8],
+        now: Instant,
+    ) -> Result<Queued, VoiceError> {
+        let signature = sign(KEY, &NOW.to_string(), body);
+        call(gate, host, body, NOW, Some(signature), NOW, now).await
+    }
+
+    #[tokio::test]
+    async fn low_confidence_asks_only_when_the_assistant_can_ask() {
+        // 되물을 수 있으면 「○○ 맞아?」 — 곡은 안 담고 봇도 안 들어온다.
+        let gate = gate("confirm", &allow_me());
+        let host = FakeHost::new(Some(CHANNEL), None);
+        let body = body_with("r1", "애매한 곡", json!({ "can_ask": true }));
+        let error = send(&gate, &host, &body, Instant::now()).await.unwrap_err();
+        assert_eq!(error.code(), "confirm");
+        assert_eq!(error.status(), StatusCode::OK);
+        assert_eq!(error.message(), "「곡 abc」 맞아?");
+        let VoiceError::Confirm {
+            suggested_query, ..
+        } = &error
+        else {
+            unreachable!()
+        };
+        assert_eq!(suggested_query, "https://www.youtube.com/watch?v=abc");
+        assert_eq!(host.commits.load(Ordering::SeqCst), 0);
+        assert_eq!(host.joins.load(Ordering::SeqCst), 0);
+        // 못 물으면(예전 음성 비서) 가장 그럴듯한 곡을 그대로 담는다.
+        let gate = gate_named_ok("confirm-old");
+        let host = FakeHost::new(Some(CHANNEL), None);
+        let body = body_with("r1", "애매한 곡", json!({}));
+        assert!(send(&gate, &host, &body, Instant::now()).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn answer_to_a_question_skips_the_rate_limit_once() {
+        let gate = gate("answer", &allow_me());
+        let host = FakeHost::new(Some(CHANNEL), None);
+        let start = Instant::now();
+        let body = body_with("r1", "애매한 곡", json!({ "can_ask": true }));
+        assert_eq!(
+            send(&gate, &host, &body, start).await.unwrap_err().code(),
+            "confirm"
+        );
+        // 「응」 — 3초 뒤 제안 주소로 확정 요청. 10초 제한에 걸리지 않는다.
+        let body = body_with(
+            "r2",
+            "https://www.youtube.com/watch?v=abc",
+            json!({ "can_ask": true, "exact": true }),
+        );
+        assert!(
+            send(&gate, &host, &body, start + Duration::from_secs(3))
+                .await
+                .is_ok()
+        );
+        // 그다음 새 요청은 다시 제한된다.
+        let body = body_with("r3", "밤편지", json!({}));
+        assert_eq!(
+            send(&gate, &host, &body, start + Duration::from_secs(5))
+                .await
+                .unwrap_err()
+                .code(),
+            "rate_limited"
+        );
+    }
+
+    #[tokio::test]
+    async fn unclear_and_long_only_answers() {
+        for (query, can_ask, code) in [
+            ("이거", true, "clarify"),
+            ("이거", false, "not_found"),
+            ("긴 모음", true, "confirm"),
+            ("긴 모음", false, "not_found"),
+        ] {
+            let gate = gate(&format!("unclear-{code}-{can_ask}"), &allow_me());
+            let host = FakeHost::new(Some(CHANNEL), None);
+            let body = body_with("r1", query, json!({ "can_ask": can_ask }));
+            let error = send(&gate, &host, &body, Instant::now()).await.unwrap_err();
+            assert_eq!(error.code(), code, "{query} {can_ask}");
+            if query == "긴 모음" && can_ask {
+                assert_eq!(error.message(), crate::song_infer::LONG_ONLY_QUESTION);
+            }
+            if query == "이거" {
+                assert_eq!(error.message(), "어떤 곡 말이야?");
+            }
+            assert_eq!(host.commits.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn recommendation_note_comes_back_with_the_queued_song() {
+        let gate = gate("note", &allow_me());
+        let host = FakeHost::new(Some(CHANNEL), None);
+        let body = body_with("r1", "신나는 노래", json!({ "can_ask": true }));
+        let queued = send(&gate, &host, &body, Instant::now()).await.unwrap();
+        assert_eq!(queued.note.as_deref(), Some("신나는 노래로 골랐어"));
+    }
+
+    #[test]
+    fn confirm_response_carries_title_and_suggested_query() {
+        let response = VoiceError::Confirm {
+            message: "「A」 맞아?".into(),
+            title: "A".into(),
+            suggested_query: "https://www.youtube.com/watch?v=a".into(),
+        }
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[test]
     fn default_port_avoids_the_stt_sidecar() {
         // 8695 는 음성 비서 STT 사이드카 자리다.
         assert_eq!(DEFAULT_PORT, 8696);
@@ -2067,6 +2373,11 @@ mod tests {
             query: "아이유 밤편지".into(),
             request_id: "direct-1".into(),
             ts: NOW,
+            transcript: None,
+            title_alt: None,
+            can_ask: false,
+            exact: false,
+            direct: true,
         };
         let legacy = legacy_users_in(&path, GUILD);
         assert!(
@@ -2125,7 +2436,10 @@ mod tests {
             fn check_access(&self, g: u64, u: u64) -> Result<(), VoiceError> {
                 self.0.check_access(g, u)
             }
-            fn resolve<'a>(&'a self, q: &'a str) -> BoxFuture<'a, Result<TrackRef, VoiceError>> {
+            fn resolve<'a>(
+                &'a self,
+                q: &'a PlayRequest,
+            ) -> BoxFuture<'a, Result<crate::song_infer::Resolved, VoiceError>> {
                 self.0.resolve(q)
             }
             fn precheck<'a>(

@@ -369,7 +369,7 @@ async function ").next().unwrap_or(chunk);
 
     #[test]
     fn version_hash_is_pinned() {
-        assert_eq!(version(), "9565c58d3d1ca657");
+        assert_eq!(version(), "8f42eb3345501e9f");
     }
 
     /// 이름과 바이트가 서로 **뒤바뀌어도** 버전 해시는 그대로다(같은 것을 다 더하므로).
@@ -379,11 +379,11 @@ async function ").next().unwrap_or(chunk);
         let expected: [(&str, &str); 13] = [
             (
                 "tokens.css",
-                "7883eae6b3bd112a19864801180421a9f3fc41bb66acdd8a0d485025c611f761",
+                "da35ba86838db23f84f6534f5795406242d554c001eabfba551ce8ab30860e3b",
             ),
             (
                 "portal.css",
-                "7004e9f4609a937f25c7d69a83eea0194c6e9811ee5ae7ee332af20e48a8c84a",
+                "0ea9e531c5e3abf5544f135ea4f257057b85b5ad03fc249d293705801a55fd4a",
             ),
             (
                 "console.css",
@@ -391,11 +391,11 @@ async function ").next().unwrap_or(chunk);
             ),
             (
                 "apidoc.css",
-                "abd2ac070236056d4600447bb8dfe8be63b77b5117234790aff32cf76a584ec3",
+                "245d4ab0d6ff6eb0db59cbcfc105e7fa82937260f3ed5f00bbfad5f5d1e329af",
             ),
             (
                 "core.js",
-                "6c2f8551fe770e2a12784b694a9f3e8a0a5f2fd3f606d26b99fcf1c357bbc515",
+                "277cb81b61886a29aca6d2bd057c8a198d6dd69caea4f35604087cd0fea53135",
             ),
             (
                 "portal.js",
@@ -403,15 +403,15 @@ async function ").next().unwrap_or(chunk);
             ),
             (
                 "console.js",
-                "d02f29e3c719c5a0d8e56db9d072260215c464085d49f896155f9f832cdb231f",
+                "b19ab6c338c3bd621c46dc17d7687008c64f60a3418abbd61b06493e84d309e0",
             ),
             (
                 "manifest.webmanifest",
-                "5915414f652f30793140b61b3ebaef02d194a535912e9aa9312348a148ab29c8",
+                "1f4e93814b349836c5eecf9c231001b5ecb7b70ac902a7ac8f0f9d49febf6ea1",
             ),
             (
                 "favicon.svg",
-                "9a8e1a34a49b547644f4b63515510db1b3a801cf3146893a88b6dcec4456ba0b",
+                "9650b98b5a081811cca2b0f5e7bcaef3d07b37a0b83ccb94cc36417b94be3b26",
             ),
             (
                 "icon-192.png",
@@ -428,7 +428,7 @@ async function ").next().unwrap_or(chunk);
             // 화이트리스트 밖이지만 바이트는 똑같이 못 박는다.
             (
                 "sw.js",
-                "90f8f8dd3a1859d953ad0d803e2ad13d4126686425669504910a1f7fb3859686",
+                "8371a37c1443bf71657a8ff226bc46f10b9f75c927deb90c6c111171281ec416",
             ),
         ];
         for (name, want) in expected {
@@ -440,7 +440,7 @@ async function ").next().unwrap_or(chunk);
         }
         assert_eq!(
             sha256_hex(apidoc_body().as_bytes()),
-            "94b5c25d7519cb2cebdfd3ece99ae59aac1001fa762ab18abbd7765664c0763a"
+            "c538f22ccb80f1ddd1aca3445188c5ceabb1b762cd2b621a555b7ab3e5d717af"
         );
     }
 

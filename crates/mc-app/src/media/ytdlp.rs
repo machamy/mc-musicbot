@@ -7,6 +7,15 @@ use serde_json::Value;
 use std::process::Stdio;
 use tokio::process::Command;
 
+/// 검색 결과 한 건 + 고를 때 쓰는 신호.
+#[derive(Debug, Clone)]
+pub struct SearchHit {
+    pub track: TrackRef,
+    pub views: Option<u64>,
+    /// 유튜브 인증 채널(✓).
+    pub verified: bool,
+}
+
 #[derive(Clone)]
 pub struct YtDlp {
     pub exe: String,
@@ -916,6 +925,39 @@ impl YtDlp {
     pub async fn search(&self, query: &str, count: usize) -> Vec<TrackRef> {
         self.search_provider(query, count, ProviderKind::YouTube)
             .await
+    }
+
+    /// 유튜브 검색 — 곡과 함께 조회수·채널 인증 여부를 준다. 음성 곡 요청이 「원곡 우선」으로
+    /// 고를 때 쓴다(`song_infer::rank`). flat 검색 결과에 이미 들어 있어서 추가 비용이 없다.
+    pub async fn search_hits(&self, query: &str, count: usize) -> Vec<SearchHit> {
+        let args: Vec<String> = vec![
+            "--flat-playlist".into(),
+            "--dump-single-json".into(),
+            "--no-warnings".into(),
+            "--".into(),
+            format!("ytsearch{count}:{query}"),
+        ];
+        let Some(json) = self.run_json(&args).await else {
+            return Vec::new();
+        };
+        json.get("entries")
+            .and_then(|e| e.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|entry| {
+                        let track = Self::entry_to_track(entry, ProviderKind::YouTube)?;
+                        Some(SearchHit {
+                            track,
+                            views: entry.get("view_count").and_then(Value::as_u64),
+                            verified: entry
+                                .get("channel_is_verified")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// 공급자별 키워드 검색 — YouTube=ytsearchN, SoundCloud=scsearchN.

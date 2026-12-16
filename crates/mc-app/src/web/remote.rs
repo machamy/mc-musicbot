@@ -9491,10 +9491,14 @@ async fn admin_settings_snapshot(state: &Arc<WebState>, guild_id: u64) -> Value 
         .clone()
         .unwrap_or_else(|| crate::remote::voice_acl::from_legacy(&legacy));
     snapshot["voiceRequest"] = crate::remote::voice_acl::to_json(&acl);
+    snapshot["voiceSmartSearch"] = json!(settings.voice_smart_search);
+    snapshot["voiceMaxMinutes"] = json!(settings.voice_max_minutes);
     snapshot["voiceRequestInfo"] = json!({
         "configured": settings.voice_request.is_some(),
         "legacyCount": legacy.len(),
         "globalDefault": state.app.db.load_global_settings().voice_request_default,
+        // AI 곡 추론이 실제로 돌 수 있나(API 키가 있나). 없으면 화면이 「키가 없어 꺼져 있어요」를 보여 준다.
+        "smartAvailable": state.app.song_infer.is_enabled(),
         "userNames": voice_rule_user_names(state, guild_id, &acl, false),
         // 동명이인을 가르려고 계정명도 같이 준다(규칙 행에 「이름 (@계정명)」).
         "userHandles": voice_rule_user_names(state, guild_id, &acl, true),
@@ -10010,6 +10014,30 @@ async fn admin_settings_put(
                 match crate::remote::voice_acl::parse_listen(value) {
                     Ok(listen) => settings.voice_listen = Some(listen),
                     Err(error) => return json_error(StatusCode::BAD_REQUEST, error),
+                }
+            }
+            // ── 음성 곡 요청 — AI 추론 켜기/끄기, 긴 영상 상한(분) ──
+            if let Some(value) = body.get("voiceSmartSearch") {
+                let Some(value) = value.as_bool() else {
+                    return json_error(StatusCode::BAD_REQUEST, "voiceSmartSearch 는 true/false 여야 해요.");
+                };
+                settings.voice_smart_search = value;
+            }
+            if let Some(value) = body.get("voiceMaxMinutes") {
+                use crate::song_infer::rank::{MAX_MAX_MINUTES, MIN_MAX_MINUTES};
+                match value.as_u64() {
+                    Some(minutes)
+                        if (u64::from(MIN_MAX_MINUTES)..=u64::from(MAX_MAX_MINUTES))
+                            .contains(&minutes) =>
+                    {
+                        settings.voice_max_minutes = minutes as u32;
+                    }
+                    _ => {
+                        return json_error(
+                            StatusCode::BAD_REQUEST,
+                            format!("긴 영상 상한은 {MIN_MAX_MINUTES}~{MAX_MAX_MINUTES}분 사이여야 해요."),
+                        );
+                    }
                 }
             }
             // ── 디스코드 명령 그룹 on/off ──

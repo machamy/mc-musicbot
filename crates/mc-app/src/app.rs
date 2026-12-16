@@ -182,6 +182,8 @@ pub struct App {
     pub pending_leaves: Mutex<HashMap<u64, u64>>,
     /// `/검색` 후보 세션 (토큰 → 후보 목록). 선택/취소 시 소비, 오래된 항목은 lazy 정리.
     pub search_sessions: Mutex<HashMap<String, SearchSession>>,
+    /// 말로 한 곡 요청 추론(`song_infer`). 키가 없으면 꺼진 채로 원래 검색만 한다.
+    pub song_infer: crate::song_infer::SongInfer,
     pub build_id: String,
 }
 
@@ -224,6 +226,9 @@ impl App {
         let (drift, drift_status) =
             crate::player::drift_filter::DriftFilter::from_env(&config.data_root);
         log.info("Autoplay", &drift_status);
+        let (song_infer, song_infer_status) =
+            crate::song_infer::SongInfer::from_env(&config.data_root);
+        log.info("SongInfer", &song_infer_status);
         let autoplay = Arc::new(AutoplayEngine {
             ytdlp: ytdlp.clone(),
             blacklist: blacklist.clone(),
@@ -286,6 +291,7 @@ impl App {
             last_np_message: Mutex::new(HashMap::new()),
             pending_leaves: Mutex::new(HashMap::new()),
             search_sessions: Mutex::new(HashMap::new()),
+            song_infer,
             build_id,
         });
         app.spawn_background_tasks();

@@ -18,6 +18,8 @@ mod models;
 mod player;
 mod profile_about;
 mod remote;
+/// 말로 한 곡 요청 → 실제 곡 추론 (음성 비서 API·음악봇 직접 듣기 공용).
+mod song_infer;
 /// 끊김을 줄이는 종료·복구 (V3 §24).
 mod shutdown;
 /// 개인 통계와 우리 차트. **musicbot.sqlite 와 파일이 분리된 별도 DB**를 쓴다 (V3 §22.1).
