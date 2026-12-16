@@ -26,7 +26,7 @@ pub mod segmenter;
 pub mod stt;
 
 use super::WebState;
-use super::voice_api::{AppVoiceHost, PlayRequest, VoiceError, VoiceHost, VoicePolicy};
+use super::voice_api::{AppVoiceHost, Origin, PlayRequest, VoiceError, VoiceHost, VoicePolicy};
 use segmenter::{SegmentConfig, Segmenter, Utterance};
 use serde_json::{Value, json};
 use songbird::events::{CoreEvent, Event, EventContext, EventHandler as VoiceEventHandler};
@@ -41,6 +41,9 @@ use tokio::sync::{Notify, mpsc};
 pub const ASSISTANT_POLL_SECONDS: u64 = 30;
 /// 이만큼 소식이 없으면 그 비서 봇은 꺼진 것으로 본다(양보 해제).
 const ASSISTANT_TTL: Duration = Duration::from_secs(ASSISTANT_POLL_SECONDS * 5);
+/// 비서가 「지금 듣는 채널」을 알려 줬을 때 그 말을 믿는 시간 — 폴링 두 번 + 여유. 비서가 듣기를
+/// 멈추면(주인 부재 등) 다음 폴링에서 빠지고, 비서가 죽으면 이 시간 뒤 음악봇이 다시 듣는다.
+const LISTENING_TTL: Duration = Duration::from_secs(ASSISTANT_POLL_SECONDS * 2 + 15);
 const REFRESH_EVERY: Duration = Duration::from_secs(2);
 const HEALTH_EVERY: Duration = Duration::from_secs(30);
 /// 콘솔이 열려 있을 때 이보다 오래된 상태면 다시 본다.
@@ -57,24 +60,54 @@ const QUEUE_CAPACITY: usize = 16;
 
 // ───────────────────────── 음성 비서 기억 ─────────────────────────
 
-fn assistants() -> &'static Mutex<HashMap<u64, Instant>> {
-    static SEEN: OnceLock<Mutex<HashMap<u64, Instant>>> = OnceLock::new();
+/// 비서 봇 하나에 대해 마지막으로 들은 것.
+#[derive(Debug, Clone)]
+struct AssistantSeen {
+    at: Instant,
+    /// 비서가 알려 준 「지금 듣는 (서버, 채널)」. `None` 은 이 칸을 모르는 예전 비서.
+    listening: Option<Vec<(u64, u64)>>,
+}
+
+fn assistants() -> &'static Mutex<HashMap<u64, AssistantSeen>> {
+    static SEEN: OnceLock<Mutex<HashMap<u64, AssistantSeen>>> = OnceLock::new();
     SEEN.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// 음성 비서가 설정을 읽어 갔다 — 그 봇 계정을 기억한다(양보 판정용).
-pub fn note_assistant(bot_user_id: u64, _guild_ids: &[u64]) {
+/// 음성 비서가 설정을 읽어 갔다 — 그 봇 계정과 지금 듣는 채널을 기억한다(양보 판정용).
+pub fn note_assistant(bot_user_id: u64, listening: Option<&[(u64, u64)]>) {
     let mut seen = assistants().lock().unwrap();
-    seen.retain(|_, at| at.elapsed() < ASSISTANT_TTL);
-    seen.insert(bot_user_id, Instant::now());
+    seen.retain(|_, entry| entry.at.elapsed() < ASSISTANT_TTL);
+    seen.insert(
+        bot_user_id,
+        AssistantSeen {
+            at: Instant::now(),
+            listening: listening.map(<[_]>::to_vec),
+        },
+    );
 }
 
-fn live_assistants() -> Vec<u64> {
+fn live_assistants() -> Vec<(u64, AssistantSeen)> {
     let seen = assistants().lock().unwrap();
     seen.iter()
-        .filter(|(_, at)| at.elapsed() < ASSISTANT_TTL)
-        .map(|(id, _)| *id)
+        .filter(|(_, entry)| entry.at.elapsed() < ASSISTANT_TTL)
+        .map(|(id, entry)| (*id, entry.clone()))
         .collect()
+}
+
+/// 이 비서가 그 채널을 맡고 있다고 볼 수 있나. 듣는 채널을 알려 주는 비서는 **그 말만** 믿는다
+/// (채널에 앉아만 있고 주인 부재로 듣기를 멈춘 비서에게 무기한 양보하지 않게).
+fn assistant_covers(
+    entry: &AssistantSeen,
+    guild_id: u64,
+    channel_id: u64,
+    present_in_channel: bool,
+) -> bool {
+    match &entry.listening {
+        Some(list) => {
+            entry.at.elapsed() < LISTENING_TTL && list.contains(&(guild_id, channel_id))
+        }
+        None => present_in_channel,
+    }
 }
 
 // ───────────────────────── 상태 판정 ─────────────────────────
@@ -150,6 +183,8 @@ struct Counters {
     dropped_quiet: u64,
     dropped_busy: u64,
     dropped_stale: u64,
+    /// 끄기·권한 철회·퇴장·채널 이동으로 버린 발화.
+    dropped_cancelled: u64,
     transcribed: u64,
     woke: u64,
     near_miss: u64,
@@ -172,8 +207,11 @@ struct Inner {
 struct Session {
     guild_id: u64,
     epoch: u64,
+    /// 끄기·권한 변경·채널 이동·연결 끊김마다 올린다. 이전 세대의 대기 발화·권한 조회 결과는 버린다.
+    generation: AtomicU64,
     active: AtomicBool,
-    announced: AtomicBool,
+    /// 「듣고 있어요」를 알린 채널(0 = 아직). 채널을 옮기면 새 채널에 다시 알린다.
+    announced_channel: AtomicU64,
     pending: AtomicUsize,
     /// 지금 듣는 채널(0 = 모름).
     channel: AtomicU64,
@@ -182,12 +220,22 @@ struct Session {
 }
 
 impl Session {
+    /// 지금까지 모은 소리·줄 선 발화·권한 판정을 무효로 한다.
+    fn cancel(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        let mut inner = self.inner.lock().unwrap();
+        inner.allowed.clear();
+        inner.fetching.clear();
+        inner.segmenter.clear();
+    }
+
     fn new(guild_id: u64, epoch: u64) -> Self {
         Self {
             guild_id,
             epoch,
+            generation: AtomicU64::new(0),
             active: AtomicBool::new(false),
-            announced: AtomicBool::new(false),
+            announced_channel: AtomicU64::new(0),
             pending: AtomicUsize::new(0),
             channel: AtomicU64::new(0),
             live: Mutex::new(Live::NotConnected),
@@ -208,6 +256,7 @@ impl Session {
 struct Job {
     guild_id: u64,
     epoch: u64,
+    generation: u64,
     user_id: u64,
     channel_id: u64,
     pcm: Vec<i16>,
@@ -256,13 +305,21 @@ pub fn spawn(state: Arc<WebState>) {
     tokio::spawn(refresher(hub));
 }
 
-/// 콘솔에서 이 서버 설정·권한을 저장했다 — 권한 캐시를 버리고 바로 다시 판정한다.
+/// 콘솔에서 이 서버 설정·권한을 저장했다 — 모으던 소리·줄 선 발화·권한 캐시를 버리고 다시 판정한다.
 pub fn invalidate(guild_id: u64) {
     let Some(hub) = HUB.get() else { return };
     if let Some(session) = hub.session(guild_id) {
-        let mut inner = session.inner.lock().unwrap();
-        inner.allowed.clear();
-        inner.segmenter.clear();
+        session.cancel();
+    }
+    hub.wake_up.notify_one();
+}
+
+/// 봇 주인이 전역 설정(직접 듣기 허용·음성 곡 담기 전역 기본값)을 바꿨다 — 모든 서버에 [`invalidate`].
+pub fn invalidate_all() {
+    let Some(hub) = HUB.get() else { return };
+    let sessions: Vec<Arc<Session>> = hub.sessions.lock().unwrap().values().cloned().collect();
+    for session in sessions {
+        session.cancel();
     }
     hub.wake_up.notify_one();
 }
@@ -448,6 +505,13 @@ impl Hub {
                 .swap(channel.unwrap_or(0), Ordering::Relaxed);
             let was = session.active.swap(listening, Ordering::Relaxed);
             *session.live.lock().unwrap() = live;
+            // 듣기를 멈췄거나 채널이 바뀌면 모으던 소리·줄 선 발화·권한 판정을 모두 버린다.
+            if (was && !listening) || previous_channel != channel.unwrap_or(0) {
+                session.cancel();
+            }
+            if !listening {
+                session.announced_channel.store(0, Ordering::Relaxed);
+            }
             let words = intent::effective_wake(
                 &settings
                     .voice_listen
@@ -461,10 +525,6 @@ impl Hub {
                     inner.wake_words = words.clone();
                 }
                 inner.allowed.retain(|_, (_, at)| at.elapsed() < ALLOW_TTL);
-                // 듣기를 멈췄거나 채널이 바뀌면 모으던 소리는 버린다.
-                if !listening || previous_channel != channel.unwrap_or(0) {
-                    inner.segmenter.clear();
-                }
             }
             if listening && !was {
                 self.state.app.log.info(
@@ -475,9 +535,10 @@ impl Hub {
                     ),
                 );
             }
+            // 듣기 시작했거나 다른 채널로 옮겼으면 **그 채널에** 알린다.
             if listening
                 && let Some(channel) = channel
-                && !session.announced.swap(true, Ordering::Relaxed)
+                && session.announced_channel.swap(channel, Ordering::Relaxed) != channel
             {
                 let wake = words
                     .first()
@@ -560,12 +621,17 @@ impl Hub {
             }
             fetch.retain(|user| inner.fetching.insert(*user));
         }
+        let generation = session.generation.load(Ordering::SeqCst);
         for user in fetch {
             let hub = self.clone();
             let session = session.clone();
             tokio::spawn(async move {
                 let allowed = hub.compute_allowed(session.guild_id, user);
                 let mut inner = session.inner.lock().unwrap();
+                // 조회하는 사이 설정·권한이 바뀌었으면 옛 판정을 캐시에 되살리지 않는다.
+                if session.generation.load(Ordering::SeqCst) != generation {
+                    return;
+                }
                 inner.fetching.remove(&user);
                 inner.allowed.insert(user, (allowed, Instant::now()));
             });
@@ -582,6 +648,7 @@ impl Hub {
             let job = Job {
                 guild_id: session.guild_id,
                 epoch: session.epoch,
+                generation,
                 user_id: utterance.user_id,
                 channel_id: channel,
                 pcm: utterance.pcm,
@@ -607,21 +674,37 @@ impl Hub {
         let host = AppVoiceHost {
             state: state.clone(),
         };
-        host.voice_allowed(guild_id, user_id, &legacy).is_ok()
+        // 승인·정지·곡 담기 권한도 받아쓰기 **전에** 본다 — 어차피 못 담을 사람의 소리로 GPU 를 쓰지 않게.
+        host.direct_enabled(guild_id)
+            && host.voice_allowed(guild_id, user_id, &legacy).is_ok()
+            && host.check_access(guild_id, user_id).is_ok()
+    }
+
+    /// 이 발화를 **지금** 처리해도 되나 — 받아쓰기 직전과 곡 담기 직전에 본다(캐시 아님).
+    /// 듣기 중, 같은 세대, 같은 채널, 요청자가 아직 그 채널에 있고 권한이 있어야 한다.
+    fn still_valid(&self, session: &Session, job: &JobMeta) -> bool {
+        session.active.load(Ordering::SeqCst)
+            && session.generation.load(Ordering::SeqCst) == job.generation
+            && session.channel.load(Ordering::SeqCst) == job.channel_id
+            && user_voice_channel(&self.state.app, job.guild_id, job.user_id)
+                == Some(job.channel_id)
+            && self.compute_allowed(job.guild_id, job.user_id)
     }
 
     async fn handle_job(self: &Arc<Self>, job: Job) {
         let Some(session) = self.session(job.guild_id).filter(|s| s.epoch == job.epoch) else {
             return;
         };
-        if !session.active.load(Ordering::Relaxed) {
-            return;
-        }
         if job.ended.elapsed() > STALE_AFTER {
             session.inner.lock().unwrap().counters.dropped_stale += 1;
             return;
         }
         let meta = job_meta(&job);
+        // 줄 서 있는 사이 끄기·권한 철회·퇴장·채널 이동이 있었으면 받아쓰기로 보내지 않는다.
+        if !self.still_valid(&session, &meta) {
+            session.inner.lock().unwrap().counters.dropped_cancelled += 1;
+            return;
+        }
         let audio_ms = job.pcm.len() as u64 / segmenter::SAMPLES_PER_MS;
         let started = Instant::now();
         let result = stt::transcribe(&self.http, &self.stt_base, &job.pcm).await;
@@ -714,10 +797,10 @@ impl Hub {
         query: String,
         heard: &str,
     ) {
-        // 받아쓰는 사이 끄거나 채널을 옮겼으면 담지 않는다.
-        if !session.active.load(Ordering::Relaxed)
-            || session.channel.load(Ordering::Relaxed) != job.channel_id
-        {
+        // 받아쓰는 사이 끄기·권한 철회·퇴장·채널 이동이 있었으면 담지 않는다.
+        // (검색하는 사이 바뀐 것은 `handle_request` 가 길드 잠금 안에서 다시 본다.)
+        if !self.still_valid(session, job) {
+            session.inner.lock().unwrap().counters.dropped_cancelled += 1;
             return;
         }
         let state = &self.state;
@@ -747,6 +830,7 @@ impl Hub {
             &host,
             &legacy,
             request,
+            Origin::Direct,
             Instant::now(),
         )
         .await;
@@ -758,8 +842,8 @@ impl Hub {
                     &format!("Direct voice request queued '{}'.", queued.title),
                 );
             }
-            // 음성 비서가 같은 말을 방금 담았다 — 조용히 끝낸다.
-            Err(VoiceError::RecentDuplicate) => {}
+            // 음성 비서가 같은 말을 방금 담았거나, 기다리는 사이 끄기·퇴장 — 조용히 끝낸다.
+            Err(VoiceError::RecentDuplicate | VoiceError::Cancelled) => {}
             Err(error) => {
                 state.app.log.info(
                     "VoiceListen",
@@ -796,6 +880,7 @@ impl Hub {
 
 struct JobMeta {
     guild_id: u64,
+    generation: u64,
     user_id: u64,
     channel_id: u64,
 }
@@ -803,6 +888,7 @@ struct JobMeta {
 fn job_meta(job: &Job) -> JobMeta {
     JobMeta {
         guild_id: job.guild_id,
+        generation: job.generation,
         user_id: job.user_id,
         channel_id: job.channel_id,
     }
@@ -883,26 +969,26 @@ fn is_bot(app: &Arc<crate::app::App>, guild_id: u64, user_id: u64) -> bool {
         .unwrap_or(false)
 }
 
-/// 같은 음성 채널에 (설정을 읽어 간) 음성 비서 봇이 있나.
+/// 같은 음성 채널을 음성 비서가 **듣고 있나** — 비서가 알려 준 듣는 채널로 본다([`assistant_covers`]).
 fn assistant_in_channel(app: &Arc<crate::app::App>, guild_id: u64, channel_id: u64) -> bool {
-    use serenity::all::{GuildId, UserId};
     let bots = live_assistants();
-    if bots.is_empty() {
-        return false;
-    }
-    let Some(cache) = app.discord_cache.get() else {
-        return false;
-    };
-    let Some(guild) = cache.guild(GuildId::new(guild_id)) else {
-        return false;
-    };
-    bots.iter().any(|bot| {
-        guild
-            .voice_states
-            .get(&UserId::new(*bot))
-            .and_then(|voice| voice.channel_id)
-            .is_some_and(|channel| channel.get() == channel_id)
+    bots.iter().any(|(bot, entry)| {
+        let present = entry.listening.is_none()
+            && user_voice_channel(app, guild_id, *bot) == Some(channel_id);
+        assistant_covers(entry, guild_id, channel_id, present)
     })
+}
+
+/// 게이트웨이 캐시로 본 이 사람의 음성 채널.
+fn user_voice_channel(app: &Arc<crate::app::App>, guild_id: u64, user_id: u64) -> Option<u64> {
+    use serenity::all::{GuildId, UserId};
+    let cache = app.discord_cache.get()?;
+    let guild = cache.guild(GuildId::new(guild_id))?;
+    guild
+        .voice_states
+        .get(&UserId::new(user_id))
+        .and_then(|voice| voice.channel_id)
+        .map(|channel| channel.get())
 }
 
 // ───────────────────────── songbird 이벤트 ─────────────────────────
@@ -938,9 +1024,8 @@ impl VoiceEventHandler for Receiver {
                 inner.allowed.remove(&user);
             }
             EventContext::DriverDisconnect(_) => {
-                let mut inner = session.inner.lock().unwrap();
-                inner.segmenter.clear();
-                inner.ssrc_user.clear();
+                session.cancel();
+                session.inner.lock().unwrap().ssrc_user.clear();
             }
             _ => {}
         }
@@ -961,6 +1046,28 @@ mod tests {
             assistant_in_channel: false,
             stt_usable: true,
         }
+    }
+
+    /// 듣는 채널을 알려 주는 비서는 그 채널에서만 양보받는다 — 앉아만 있으면(주인 부재) 양보하지 않는다.
+    #[test]
+    fn yield_follows_reported_listening() {
+        let fresh = |listening: Option<Vec<(u64, u64)>>| AssistantSeen {
+            at: Instant::now(),
+            listening,
+        };
+        let reporting = fresh(Some(vec![(1, 10)]));
+        assert!(assistant_covers(&reporting, 1, 10, false));
+        assert!(!assistant_covers(&reporting, 1, 11, true), "다른 채널에 앉아 있어도 양보 안 함");
+        let idle = fresh(Some(vec![]));
+        assert!(!assistant_covers(&idle, 1, 10, true), "채널에 있지만 듣지 않는 비서");
+        let old = fresh(None);
+        assert!(assistant_covers(&old, 1, 10, true), "예전 비서는 채널에 있으면 양보");
+        assert!(!assistant_covers(&old, 1, 10, false));
+        let stale = AssistantSeen {
+            at: Instant::now() - LISTENING_TTL - Duration::from_secs(1),
+            listening: Some(vec![(1, 10)]),
+        };
+        assert!(!assistant_covers(&stale, 1, 10, true), "소식이 끊기면 다시 듣는다");
     }
 
     #[test]
@@ -1029,12 +1136,16 @@ mod tests {
 
     #[test]
     fn assistants_expire() {
-        note_assistant(4242, &[1]);
-        assert!(live_assistants().contains(&4242));
+        let ids = || live_assistants().into_iter().map(|(id, _)| id).collect::<Vec<_>>();
+        note_assistant(4242, Some(&[(1, 2)]));
+        assert!(ids().contains(&4242));
         assistants().lock().unwrap().insert(
             4243,
-            Instant::now() - ASSISTANT_TTL - Duration::from_secs(1),
+            AssistantSeen {
+                at: Instant::now() - ASSISTANT_TTL - Duration::from_secs(1),
+                listening: None,
+            },
         );
-        assert!(!live_assistants().contains(&4243));
+        assert!(!ids().contains(&4243));
     }
 }

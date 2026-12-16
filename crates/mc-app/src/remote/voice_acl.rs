@@ -258,6 +258,16 @@ impl Default for VoiceListenSettings {
     }
 }
 
+/// 저장한 적 없는 서버가 **지금 실제로** 하는 일 — 음성 비서 경유는 예전처럼 받고, 음악봇 직접 듣기는 안 한다.
+/// 콘솔은 이 값을 보여 준다(「꺼짐」으로 보이는데 비서 경유가 되는 일이 없게, 「끄기」가 저장할 변경이 되게).
+pub fn legacy_listen() -> VoiceListenSettings {
+    VoiceListenSettings {
+        enabled: true,
+        direct: false,
+        wake_words: Vec::new(),
+    }
+}
+
 /// 음성 비서 경유 요청을 받는가. **저장한 적 없는 서버(`None`)는 예전처럼 받는다** — 업그레이드만으로
 /// 이미 쓰던 서버가 갑자기 막히지 않게. 한 번 저장하면 그 값을 따른다.
 pub fn relay_enabled(listen: Option<&VoiceListenSettings>) -> bool {
@@ -327,6 +337,16 @@ pub fn parse_listen(value: &Value) -> Result<VoiceListenSettings, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 저장 전 서버: 화면에 보이는 값과 실제 동작이 같다(비서 경유 켜짐, 직접 듣기 꺼짐).
+    #[test]
+    fn unsaved_server_shows_what_it_does() {
+        let shown = legacy_listen();
+        assert_eq!(relay_enabled(None), relay_enabled(Some(&shown)));
+        assert_eq!(direct_enabled(None, true), direct_enabled(Some(&shown), true));
+        let off = VoiceListenSettings { enabled: false, ..legacy_listen() };
+        assert!(!relay_enabled(Some(&off)), "끄기로 저장하면 비서 경유도 막힌다");
+    }
 
     const ME: u64 = 10;
     const FRIEND_ROLE: u64 = 500;

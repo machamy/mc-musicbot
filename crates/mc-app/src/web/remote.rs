@@ -9504,8 +9504,12 @@ async fn admin_settings_snapshot(state: &Arc<WebState>, guild_id: u64) -> Value 
         "userHandles": voice_rule_user_names(state, guild_id, &acl, true),
     });
     // ── 「헤이 음악봇」 켜기·호출어 ── 저장한 적 없으면 기본값(꺼짐)을 보여 주고, 지금 상태를 같이 싣는다.
+    // 저장 전 서버는 **지금 하는 일**(비서 경유 켜짐·직접 듣기 꺼짐)을 보여 준다.
     snapshot["voiceListen"] = crate::remote::voice_acl::listen_to_json(
-        &settings.voice_listen.clone().unwrap_or_default(),
+        &settings
+            .voice_listen
+            .clone()
+            .unwrap_or_else(crate::remote::voice_acl::legacy_listen),
     );
     snapshot["voiceListenInfo"] =
         super::voice_listen::status_json(state, guild_id, &settings).await;
@@ -12260,6 +12264,8 @@ async fn api_owner_playback_put(State(state): State<Arc<WebState>>, cookies: Coo
         Ok(settings) => settings, Err(error) => return json_error(StatusCode::BAD_REQUEST, error),
     };
     state.app.db.save_global_settings(&settings);
+    // 직접 듣기 허용·음성 곡 담기 전역 기본값이 바뀌었을 수 있다 — 듣는 중인 서버의 판정을 새로 한다.
+    super::voice_listen::invalidate_all();
     for guild_id in state.app.coordinator.active_guild_ids().await {
         let player = state.app.player.apply_configured_settings(guild_id).await;
         state.app.coordinator.apply_volume(guild_id, player.effective_volume).await;

@@ -2979,8 +2979,8 @@ function voiceListenBlock(busy) {
 
   if (info.configured === false) {
     box.append(h('div', { class: 'warnbox warnbox--info' }, h('span', null, 'ℹ'),
-      h('span', null, '아직 이 화면에서 저장한 적이 없어요. 그동안 음성 비서는 예전 자기 설정(호출어)대로 곡을 담고, ' +
-        '음악봇은 직접 듣지 않아요. 여기서 한 번 저장하면 두 봇 모두 이 설정을 따라요.')));
+      h('span', null, '아직 이 화면에서 저장한 적이 없어요. 지금은 예전처럼 음성 비서 경유만 켜져 있고(호출어는 음성 비서의 예전 설정), ' +
+        '음악봇은 직접 듣지 않아요. 아래에서 켜기·끄기를 골라 저장하면 그때부터 두 봇 모두 이 설정을 따라요.')));
   }
 
   const onOff = h('div', { class: 'vacl__default' },
@@ -5258,6 +5258,9 @@ async function saveSection(id) {
     // 화면 쪽에서 값이 한 톨이라도 어긋나면(기본값 채우기·클램프·정규화) 403 이 떨어지고
     // 그 순간 잠긴 항목 하나 때문에 **그 섹션이 통째로 저장 불능**이 된다. 보낼 이유도 없다.
     if (isLocked(key)) return;
+    // 「헤이 음악봇」 설정은 **바꿨을 때만** 보낸다. 다른 권한만 저장했는데 화면 기본값이 같이 가서
+    // 저장 전 서버가 조용히 「설정함」으로 바뀌면(호출어가 비서 설정에서 기본값으로 바뀐다) 안 된다.
+    if (key === 'voiceListen' && !keys.includes(key)) return;
     payload[key] = S.draft[key];
   });
 
