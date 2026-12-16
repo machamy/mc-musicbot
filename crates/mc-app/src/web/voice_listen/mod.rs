@@ -798,7 +798,8 @@ impl Hub {
         heard: &str,
     ) {
         // 받아쓰는 사이 끄기·권한 철회·퇴장·채널 이동이 있었으면 담지 않는다.
-        // (검색하는 사이 바뀐 것은 `handle_request` 가 길드 잠금 안에서 다시 본다.)
+        // (검색·합류하는 사이 바뀐 것은 `handle_request_live` 가 담기 직전 잠금 안에서 이 세션의
+        // 세대·켜짐·채널까지 다시 본다.)
         if !self.still_valid(session, job) {
             session.inner.lock().unwrap().counters.dropped_cancelled += 1;
             return;
@@ -825,13 +826,20 @@ impl Hub {
             exact: false,
             direct: true,
         };
-        let result = super::voice_api::handle_request(
+        let live = {
+            let hub = self.clone();
+            let session = session.clone();
+            let job = job.clone();
+            move || hub.still_valid(&session, &job)
+        };
+        let result = super::voice_api::handle_request_live(
             &VoicePolicy::shared(),
             &host,
             &legacy,
             request,
             Origin::Direct,
             Instant::now(),
+            &live,
         )
         .await;
         match result {
@@ -878,6 +886,7 @@ impl Hub {
     }
 }
 
+#[derive(Clone)]
 struct JobMeta {
     guild_id: u64,
     generation: u64,

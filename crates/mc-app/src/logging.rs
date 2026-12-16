@@ -16,6 +16,19 @@ pub struct LogService {
 
 const RING_CAP: usize = 2000;
 
+/// DEBUG 줄을 남기는 스위치. 기본 꺼짐.
+pub const ENV_DEBUG: &str = "MUSICBOT_LOG_DEBUG";
+
+/// 매번 읽는다(재시작 없이 끄고 켜기는 못 하지만, 시험이 환경변수를 바꿔 볼 수 있게).
+pub fn debug_enabled() -> bool {
+    std::env::var(ENV_DEBUG).is_ok_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "on" | "yes"
+        )
+    })
+}
+
 impl LogService {
     pub fn new(dir: PathBuf) -> LogService {
         let _ = std::fs::create_dir_all(&dir);
@@ -110,6 +123,13 @@ impl LogService {
 
     pub fn info(&self, category: &str, message: &str) {
         self.write("Info", category, message);
+    }
+    /// 받아쓴 말·모델 자유문처럼 **사람 말이 들어간 줄**. 기본은 아무 데도 남기지 않는다 —
+    /// `MUSICBOT_LOG_DEBUG=1` 일 때만 같은 파일·링버퍼에 `Debug` 로 쓴다(문제를 좇을 때만 잠깐 켠다).
+    pub fn debug(&self, category: &str, message: &str) {
+        if debug_enabled() {
+            self.write("Debug", category, message);
+        }
     }
     pub fn warn(&self, category: &str, message: &str) {
         self.write("Warn", category, message);

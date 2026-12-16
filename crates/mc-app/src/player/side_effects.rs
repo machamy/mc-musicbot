@@ -948,7 +948,7 @@ mod skip_settlement_tests {
             .nth(1)
             .expect("reject_preview 가 있어야 한다");
         assert!(
-            arm[..arm.len().min(900)].contains("block_autoplay_candidate("),
+            arm.chars().take(900).collect::<String>().contains("block_autoplay_candidate("),
             "차단은 사람이 뺀 갈래에서만 일어나야 해요"
         );
     }

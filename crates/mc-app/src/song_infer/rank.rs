@@ -4,8 +4,9 @@
 //!
 //! - 원곡을 우선한다. 공식 아티스트 채널(인증 ✓), `… - Topic` 채널, Official MV/Audio 를 앞에
 //!   두고, 비슷하면 조회수가 많은 쪽.
-//! - 커버·불러봤다·歌ってみた·리믹스·nightcore·라이브는 사용자가 직접 그렇게 말했을 때만
-//!   고른다. 말했으면 그쪽을 앞에 둔다.
+//! - 커버·불러봤다·歌ってみた·리믹스·nightcore·라이브·노래방은 사용자가 직접 그렇게 말했을 때만
+//!   고른다 — 말하지 않았으면 감점이 아니라 **후보에서 뺀다.** 말했으면 그쪽을 앞에 둔다.
+//! - 길이를 모르는 영상과 생방송은 늘 뺀다(끝나지 않는 방송·길이 상한을 못 지키는 영상).
 //! - 모음·플레이리스트·1시간·메들리처럼 긴 영상은 사용자가 따로 말하지 않으면 **후보에서 뺀다**.
 //!   길이 상한(서버 설정, 기본 10분)을 넘는 영상도 뺀다. 전부 빠지면 더 넓게 다시 검색하고,
 //!   그래도 없으면 「긴 모음 영상뿐인데 담을까?」로 되묻는다.
@@ -110,6 +111,8 @@ pub struct Traits {
     /// Official MV/Audio·公式.
     pub official: bool,
     pub verified: bool,
+    /// 생방송(검색 결과의 `live_status`)이거나 길이를 모른다 — 늘 뺀다.
+    pub unbounded: bool,
 }
 
 const COMPILATION: &[&str] = &[
@@ -225,6 +228,17 @@ pub fn traits_of(hit: &SearchHit, max_secs: f64) -> Traits {
         topic: channel.ends_with(" - topic"),
         official: has(OFFICIAL) || channel.contains("official"),
         verified: hit.verified,
+        unbounded: hit.track.is_live || hit.track.duration.is_none(),
+    }
+}
+
+impl Traits {
+    /// 사용자가 바라지 않은 버전(커버·노래방·리믹스·라이브)인가.
+    pub fn unwanted(&self, wants: Wants) -> bool {
+        (self.cover && !wants.cover)
+            || (self.karaoke && !wants.karaoke)
+            || (self.remix && !wants.remix)
+            || (self.live && !wants.live)
     }
 }
 
@@ -320,6 +334,7 @@ fn score(traits: &Traits, wants: Wants, position: usize, views: Option<u64>) -> 
         (traits.live, wants.live),
     ] {
         match (has, wanted) {
+            // 바라지 않은 버전은 [`rank`] 가 아예 뺀다. 여기 점수는 남겨도 순서에 영향이 없다.
             (true, false) => score -= 8.0,
             (true, true) => score += 4.0,
             (false, true) => score -= 1.5,
@@ -339,6 +354,9 @@ pub struct Ranking {
     pub kept: Vec<Ranked>,
     /// 길거나 모음이라 뺀 후보(점수 순). `kept` 가 비면 「이걸로 담을까?」에 쓴다.
     pub long_only: Vec<Ranked>,
+    /// 바라지 않은 버전·생방송·길이 모름이라 뺀 후보. 되묻기에도 쓰지 않는다(시험·진단용으로 남긴다).
+    #[allow(dead_code)]
+    pub dropped: Vec<Ranked>,
 }
 
 /// 검색 결과 묶음(검색어별)을 합쳐 순위를 매긴다. 같은 영상은 한 번만(가장 좋은 순위로).
@@ -364,8 +382,15 @@ pub fn rank(lists: &[Vec<SearchHit>], wants: Wants, max_minutes: u32) -> Ranking
         }
     }
     all.sort_by(|left, right| right.score.total_cmp(&left.score));
-    let (long_only, kept): (Vec<Ranked>, Vec<Ranked>) = all
+    let (dropped, rest): (Vec<Ranked>, Vec<Ranked>) = all
+        .into_iter()
+        .partition(|ranked| ranked.traits.unbounded || ranked.traits.unwanted(wants));
+    let (long_only, kept): (Vec<Ranked>, Vec<Ranked>) = rest
         .into_iter()
         .partition(|ranked| !wants.long && (ranked.traits.compilation || ranked.traits.long));
-    Ranking { kept, long_only }
+    Ranking {
+        kept,
+        long_only,
+        dropped,
+    }
 }
