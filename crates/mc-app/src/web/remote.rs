@@ -839,6 +839,8 @@ pub fn router() -> Router<Arc<WebState>> {
             put(admin_settings_put),
         )
         .route("/music/api/guilds/{guild_id}/admin/roles", get(admin_roles))
+        // 사용자 고르기용 멤버 목록 — 음성으로 곡 담기 규칙의 「사용자」 대상.
+        .route("/music/api/guilds/{guild_id}/admin/members", get(admin_members))
         // 인원수 미리보기 — "이 규칙이면 지금 몇 명이 통과하나".
         .route(
             "/music/api/guilds/{guild_id}/admin/preview",
@@ -9477,7 +9479,48 @@ async fn admin_settings_snapshot(state: &Arc<WebState>, guild_id: u64) -> Value 
             base.insert(key.clone(), value.clone());
         }
     }
+    // ── 음성으로 곡 담기 (`remote::voice_acl`) ──
+    // 저장한 적 없는 서버는 예전 허용 목록 파일의 사용자들을 「사용자 허용」으로 채워 보여 준다.
+    // 판정도 저장 전까지 그 파일로 하므로, 화면과 실제가 같고 저장 한 번이면 이관이 끝난다.
+    let legacy = super::voice_api::legacy_users_in(
+        &super::voice_api::legacy_allow_path(&state.app.config.data_root),
+        guild_id,
+    );
+    let acl = settings
+        .voice_request
+        .clone()
+        .unwrap_or_else(|| crate::remote::voice_acl::from_legacy(&legacy));
+    snapshot["voiceRequest"] = crate::remote::voice_acl::to_json(&acl);
+    snapshot["voiceRequestInfo"] = json!({
+        "configured": settings.voice_request.is_some(),
+        "legacyCount": legacy.len(),
+        "globalDefault": state.app.db.load_global_settings().voice_request_default,
+        "userNames": voice_rule_user_names(state, guild_id, &acl),
+    });
     snapshot
+}
+
+/// 규칙에 들어간 사용자들의 표시 이름(캐시에 있는 사람만). 없는 사람은 화면이 ID 로 보여 준다.
+fn voice_rule_user_names(
+    state: &WebState,
+    guild_id: u64,
+    acl: &crate::remote::voice_acl::VoiceRequestAcl,
+) -> Value {
+    use crate::remote::voice_acl::VoiceTarget;
+    let guild = state
+        .app
+        .discord_cache
+        .get()
+        .and_then(|cache| cache.guild(GuildId::new(guild_id)));
+    let mut names = serde_json::Map::new();
+    if let Some(guild) = guild {
+        for rule in acl.rules.iter().filter(|rule| rule.target == VoiceTarget::User) {
+            if let Some(member) = guild.members.get(&UserId::new(rule.id)) {
+                names.insert(rule.id.to_string(), json!(member.display_name()));
+            }
+        }
+    }
+    Value::Object(names)
 }
 
 /// 디스코드 명령 그룹 표를 그대로 실어 보낸다 (`commands::catalog::GROUPS`).
@@ -9940,6 +9983,13 @@ async fn admin_settings_put(
                     Err(error) => return json_error(StatusCode::BAD_REQUEST, error),
                 }
             }
+            // ── 음성으로 곡 담기 ── 보낸 대로 통째로 갈아 끼운다. 한 번 저장하면 예전 파일은 이 서버에 안 쓰인다.
+            if let Some(value) = body.get("voiceRequest") {
+                match crate::remote::voice_acl::parse(value) {
+                    Ok(acl) => settings.voice_request = Some(acl),
+                    Err(error) => return json_error(StatusCode::BAD_REQUEST, error),
+                }
+            }
             // ── 디스코드 명령 그룹 on/off ──
             // **꺼 둘 그룹의 전체 목록**을 받는다(보낸 대로 통째로 갈아 끼운다).
             // 스위치 화면이 늘 전체 상태를 알고 있어서 부분 갱신보다 이쪽이 어긋날 자리가 없다.
@@ -10140,6 +10190,50 @@ async fn admin_roles(
         }
     }
     json_ok(json!({ "roles": roles }))
+}
+
+/// 멤버 목록 상한. 친구 서버는 한참 남고, 큰 서버라도 화면이 멈추지 않는 정도.
+const ADMIN_MEMBERS_LIMIT: usize = 2000;
+
+/// `GET /admin/members` — 디스코드 캐시의 멤버(봇 제외). 사용자 규칙을 이름으로 고르게 한다.
+/// 캐시에 없는 사람(멤버 인텐트가 없을 때 등)은 화면에서 ID 로 직접 넣는다.
+async fn admin_members(
+    State(state): State<Arc<WebState>>,
+    cookies: Cookies,
+    Path(guild_id): Path<u64>,
+) -> Response {
+    if let Err(response) = authorize_admin(&state, &cookies, guild_id, None).await {
+        return response;
+    }
+    let mut members: Vec<(String, Value)> = Vec::new();
+    let mut truncated = false;
+    if let Some(guild) = state
+        .app
+        .discord_cache
+        .get()
+        .and_then(|cache| cache.guild(GuildId::new(guild_id)))
+    {
+        for member in guild.members.values().filter(|member| !member.user.bot) {
+            if members.len() >= ADMIN_MEMBERS_LIMIT {
+                truncated = true;
+                break;
+            }
+            let name = member.display_name().to_string();
+            members.push((
+                name.to_lowercase(),
+                json!({
+                    "id": member.user.id.get().to_string(),
+                    "name": name,
+                    "username": member.user.name,
+                }),
+            ));
+        }
+    }
+    members.sort_by(|left, right| left.0.cmp(&right.0));
+    json_ok(json!({
+        "members": members.into_iter().map(|(_, value)| value).collect::<Vec<_>>(),
+        "truncated": truncated,
+    }))
 }
 
 #[derive(Debug, Deserialize)]

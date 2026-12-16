@@ -382,6 +382,9 @@ pub struct GlobalSettings {
     /// 켜면 우리가 받은(toolsRoot 안의) yt-dlp 를 하루 1회 자동 업데이트(`yt-dlp -U`)한다.
     /// YouTube 변경으로 다운로드가 깨지는 것을 예방. PATH/시스템 yt-dlp 는 건드리지 않는다.
     pub auto_update_tools: bool,
+    /// 음성으로 곡 담기의 **전역 기본값**(모든 서버). 서버가 「전역 기본값 따름」이고
+    /// 그 사람에게 맞는 규칙이 없을 때만 쓰인다. 기본은 허용 안 함 (`remote::voice_acl`).
+    pub voice_request_default: bool,
 }
 
 impl Default for GlobalSettings {
@@ -411,6 +414,7 @@ impl Default for GlobalSettings {
             voice_bitrate_kbps: 128,
             sponsorblock_remove: false,
             auto_update_tools: true,
+            voice_request_default: false,
         }
     }
 }

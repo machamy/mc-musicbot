@@ -2192,6 +2192,13 @@ pub struct RemoteGuildSettings {
     /// 서버마다 끌 수 있다. 활동을 밖에 안 보이고 싶은 서버가 있을 수 있다.
     #[serde(default = "default_true")]
     pub public_now_playing: bool,
+    /// 음성 비서로 곡 담기(「헤이 음악봇 ○○ 틀어줘」) 허용 규칙. 판정은 [`super::voice_acl`].
+    ///
+    /// **`None` = 이 서버는 아직 화면에서 한 번도 저장하지 않았다.** 그동안은 예전
+    /// `voice-api-allow.json` 의 이 서버 사용자 목록을 「사용자 허용」 규칙으로 읽는다(하위 호환).
+    /// 한 번 저장하면 `Some` 이 되고 그때부터 파일은 이 서버에 쓰이지 않는다.
+    #[serde(default)]
+    pub voice_request: Option<super::voice_acl::VoiceRequestAcl>,
 }
 
 fn default_empty_voice_delay() -> u32 {
@@ -2551,6 +2558,7 @@ impl Default for RemoteGuildSettings {
             chart_super_weight: default_chart_super_weight(),
             // 비어 있음 = 전 그룹 켜짐. 기본이 조여지면 안 된다.
             disabled_command_groups: Vec::new(),
+            voice_request: None,
         }
     }
 }

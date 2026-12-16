@@ -14,8 +14,12 @@
 //! ```
 //!
 //! 서명이 맞아도 타임스탬프가 30초 넘게 어긋나거나 같은 `request_id` 를 다시 쓰면 거부한다.
-//! 서명이 통과한 뒤에도 **길드별 허용 사용자 목록**(매 요청마다 파일을 다시 읽는다)·
-//! 기존 승인/정지/권한 규칙·사용자당 속도 제한을 차례로 거친다.
+//! 서명이 통과한 뒤에도 **음성 곡 담기 권한**(서버 관리 콘솔 → 권한 → 「음성으로 곡 담기」,
+//! 판정은 `remote::voice_acl`)·사용자당 속도 제한·기존 승인/정지/`search` 규칙을 차례로 거친다.
+//!
+//! 예전 허용 목록 파일(`voice-api-allow.json`)은 **화면에서 한 번도 저장하지 않은 서버**에만
+//! 하위 호환으로 읽는다(매 요청마다 다시 읽는다). 콘솔이 그 목록을 미리 채워 보여 주므로
+//! 저장 한 번이면 이관이 끝난다.
 //!
 //! 곡 처리는 디스코드 `/재생` 과 같은 길이다 — `resolve_input` 으로 한 곡을 찾고,
 //! 웹 `api_enqueue` 와 같은 차단·길이·중복·대기열 한도를 본 뒤 `QueueItem::new_user`
@@ -51,7 +55,8 @@ pub const ENV_PORT: &str = "MUSICBOT_VOICE_API_PORT";
 /// **키 값 자체를 환경변수로 받지 않는다** — 프로세스 목록·덤프에 남는다.
 pub const ENV_KEY_FILE: &str = "MUSICBOT_VOICE_API_KEY_FILE";
 pub const DEFAULT_KEY_FILE: &str = "voice-api-key.secret";
-/// 허용 사용자 목록 파일 경로를 바꿀 때. 없으면 `<data_root>/voice-api-allow.json`.
+/// 예전 허용 사용자 목록 파일 경로를 바꿀 때. 없으면 `<data_root>/voice-api-allow.json`.
+/// **하위 호환 전용** — 콘솔에서 음성 곡 담기 권한을 저장한 서버에는 안 쓰인다.
 pub const ENV_ALLOW_FILE: &str = "MUSICBOT_VOICE_API_ALLOW_FILE";
 pub const DEFAULT_ALLOW_FILE: &str = "voice-api-allow.json";
 /// 8695 는 같은 PC 의 음성 비서 STT 사이드카가 쓴다 — 겹치면 이쪽 바인드가 실패한다.
@@ -291,7 +296,7 @@ impl VoiceError {
             | Self::QueueFull(reason)
             | Self::JoinFailed(reason) => reason.clone(),
             Self::Unsupported => "재생목록은 음성 요청으로 담을 수 없어요. 한 곡을 말해 주세요.".into(),
-            Self::NotAllowed => "음성 요청이 허용된 사용자가 아니에요.".into(),
+            Self::NotAllowed => "이 서버에서 음성으로 곡을 담을 수 있게 허용되지 않았어요.".into(),
             Self::RateLimited { retry_after_secs } => {
                 format!("너무 자주 불렀어요. {retry_after_secs}초 뒤에 다시 해 주세요.")
             }
@@ -403,14 +408,10 @@ impl VoiceGate {
         Ok(request)
     }
 
-    /// 매 요청마다 파일을 다시 읽는다 — 목록을 고치면 재시작 없이 바로 먹는다.
-    fn check_allowed(&self, guild_id: u64, user_id: u64) -> Result<(), VoiceError> {
-        match load_allow_list(&self.allow_file) {
-            Ok(list) if list.get(&guild_id).is_some_and(|users| users.contains(&user_id)) => {
-                Ok(())
-            }
-            _ => Err(VoiceError::NotAllowed),
-        }
+    /// 예전 허용 목록 파일의 이 서버 사용자들. 매 요청마다 다시 읽는다.
+    /// 파일이 없거나 깨졌으면 빈 목록 — 그때는 콘솔 설정(과 기본값)만으로 판정한다.
+    fn legacy_users(&self, guild_id: u64) -> Vec<u64> {
+        legacy_users_in(&self.allow_file, guild_id)
     }
 
     fn take_rate(&self, guild_id: u64, user_id: u64, now: Instant) -> Result<(), VoiceError> {
@@ -426,6 +427,19 @@ impl VoiceGate {
         last.insert((guild_id, user_id), now);
         Ok(())
     }
+}
+
+/// 예전 허용 목록 파일 경로(환경변수 → `<data_root>/voice-api-allow.json`).
+pub fn legacy_allow_path(data_root: &Path) -> PathBuf {
+    path_from_env(ENV_ALLOW_FILE, data_root, DEFAULT_ALLOW_FILE)
+}
+
+/// 파일의 한 서버 사용자 목록. 못 읽으면 빈 목록.
+pub fn legacy_users_in(path: &Path, guild_id: u64) -> Vec<u64> {
+    load_allow_list(path)
+        .ok()
+        .and_then(|mut list| list.remove(&guild_id))
+        .unwrap_or_default()
 }
 
 /// `{"guilds": {"<guild_id>": ["<user_id>", ...]}}`. ID 는 문자열·숫자 둘 다 받는다.
@@ -460,6 +474,8 @@ pub trait VoiceHost: Send + Sync {
     fn requester_channel(&self, guild_id: u64, user_id: u64) -> Option<u64>;
     /// 봇이 실제로 연결된 음성 채널(songbird 라이브 연결).
     fn bot_channel(&self, guild_id: u64) -> BoxFuture<'_, Option<u64>>;
+    /// 음성 곡 담기 권한(`remote::voice_acl`). `legacy` 는 예전 파일의 이 서버 사용자들.
+    fn voice_allowed(&self, guild_id: u64, user_id: u64, legacy: &[u64]) -> Result<(), VoiceError>;
     /// 서버 승인·정지·곡 담기 권한 규칙.
     fn check_access(&self, guild_id: u64, user_id: u64) -> Result<(), VoiceError>;
     /// 한 곡 검색. 재생목록 링크는 이미 [`reject_collection`] 에서 걸렀다.
@@ -523,7 +539,7 @@ pub async fn handle_play(
 ) -> Result<Queued, VoiceError> {
     let request = gate.verify(timestamp, signature, body, now_unix, now)?;
     let (guild_id, user_id) = (request.guild_id, request.user_id);
-    gate.check_allowed(guild_id, user_id)?;
+    host.voice_allowed(guild_id, user_id, &gate.legacy_users(guild_id))?;
     gate.take_rate(guild_id, user_id, now)?;
     // 음성 비서가 본 채널과 디스코드가 아는 채널이 다르면 받지 않는다.
     if host.requester_channel(guild_id, user_id) != Some(request.voice_channel_id) {
@@ -687,6 +703,36 @@ impl VoiceHost for AppVoiceHost {
             &self.state.app,
             guild_id,
         ))
+    }
+
+    fn voice_allowed(&self, guild_id: u64, user_id: u64, legacy: &[u64]) -> Result<(), VoiceError> {
+        use crate::remote::voice_acl::{VoiceSource, VoiceSubject, decide};
+        let settings = self.state.app.remote.load_guild_settings(guild_id);
+        let global_default = self.state.app.db.load_global_settings().voice_request_default;
+        let member = self.member(guild_id, user_id);
+        let role_ids: Vec<u64> = member
+            .as_ref()
+            .map(|member| member.roles.iter().map(|role| role.get()).collect())
+            .unwrap_or_default();
+        let verdict = decide(
+            settings.voice_request.as_ref(),
+            legacy,
+            global_default,
+            VoiceSubject {
+                user_id,
+                role_ids: &role_ids,
+                roles_known: member.is_some(),
+            },
+        );
+        if verdict.allowed {
+            return Ok(());
+        }
+        if verdict.source == VoiceSource::RolesUnknown {
+            return Err(VoiceError::Forbidden(
+                "역할을 확인하지 못해 음성 곡 담기 권한을 판정할 수 없어요.".into(),
+            ));
+        }
+        Err(VoiceError::NotAllowed)
     }
 
     fn check_access(&self, guild_id: u64, user_id: u64) -> Result<(), VoiceError> {
@@ -986,12 +1032,15 @@ pub fn spawn(state: Arc<WebState>) {
         );
         return;
     }
-    let allow_file = path_from_env(ENV_ALLOW_FILE, &data_root, DEFAULT_ALLOW_FILE);
-    if let Err(error) = load_allow_list(&allow_file) {
+    let allow_file = legacy_allow_path(&data_root);
+    // 예전 파일은 이제 선택이다. 있는데 못 읽을 때만 알린다 — 없으면 콘솔 설정만 쓴다.
+    if allow_file.exists()
+        && let Err(error) = load_allow_list(&allow_file)
+    {
         app.log.warn(
             "VoiceApi",
             &format!(
-                "허용 사용자 목록을 못 읽었어요 ({}): {error} — 고칠 때까지 모든 요청이 not_allowed 로 거부됩니다.",
+                "예전 음성 허용 목록 파일을 못 읽었어요 ({}): {error} — 콘솔에서 저장하지 않은 서버는 기본값으로만 판정합니다.",
                 allow_file.display()
             ),
         );
@@ -1141,6 +1190,9 @@ mod tests {
         commits: AtomicUsize,
         after: AtomicUsize,
         last_join: Mutex<Option<Option<u64>>>,
+        /// 콘솔에서 저장한 음성 곡 담기 규칙(없으면 예전 파일로 판정).
+        acl: Option<crate::remote::voice_acl::VoiceRequestAcl>,
+        global_default: bool,
     }
 
     impl FakeHost {
@@ -1155,6 +1207,8 @@ mod tests {
                 commits: AtomicUsize::new(0),
                 after: AtomicUsize::new(0),
                 last_join: Mutex::new(None),
+                acl: None,
+                global_default: false,
             }
         }
     }
@@ -1165,6 +1219,15 @@ mod tests {
         }
         fn bot_channel(&self, _: u64) -> BoxFuture<'_, Option<u64>> {
             Box::pin(async move { *self.bot.lock().unwrap() })
+        }
+        fn voice_allowed(&self, _: u64, user_id: u64, legacy: &[u64]) -> Result<(), VoiceError> {
+            use crate::remote::voice_acl::{VoiceSubject, decide};
+            let subject = VoiceSubject { user_id, role_ids: &[], roles_known: true };
+            if decide(self.acl.as_ref(), legacy, self.global_default, subject).allowed {
+                Ok(())
+            } else {
+                Err(VoiceError::NotAllowed)
+            }
         }
         fn check_access(&self, _: u64, _: u64) -> Result<(), VoiceError> {
             Ok(())
@@ -1383,6 +1446,32 @@ mod tests {
             KEY.to_vec(),
             std::env::temp_dir().join("mc-voice-api-definitely-missing.json"),
         )
+    }
+
+    #[tokio::test]
+    async fn console_settings_win_over_the_legacy_file() {
+        use crate::remote::voice_acl::{VoiceDefault, VoiceRequestAcl, VoiceRule, VoiceTarget};
+        // 파일에는 있어도 콘솔에서 막았으면 막힌다.
+        let gate = gate("console-deny", &allow_me());
+        let mut host = FakeHost::new(Some(CHANNEL), None);
+        host.acl = Some(VoiceRequestAcl {
+            default: VoiceDefault::Inherit,
+            rules: vec![VoiceRule { target: VoiceTarget::User, id: USER, allow: false }],
+        });
+        assert_eq!(
+            signed(&gate, &host, "r1", Instant::now()).await,
+            Err(VoiceError::NotAllowed)
+        );
+        // 파일이 없어도 콘솔에서 서버 기본값을 허용으로 두면 된다.
+        let missing = gate_with_missing_file();
+        let mut host = FakeHost::new(Some(CHANNEL), None);
+        host.acl = Some(VoiceRequestAcl { default: VoiceDefault::Allow, rules: vec![] });
+        assert!(signed(&missing, &host, "r2", Instant::now()).await.is_ok());
+        // 전역 기본값 허용은 저장 안 한 서버에도 먹는다.
+        let mut host = FakeHost::new(Some(CHANNEL), None);
+        host.global_default = true;
+        // 같은 사람의 10초 속도 제한에 안 걸리게 문지기를 새로 둔다.
+        assert!(signed(&gate_with_missing_file(), &host, "r3", Instant::now()).await.is_ok());
     }
 
     #[tokio::test]

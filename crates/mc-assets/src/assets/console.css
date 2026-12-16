@@ -1685,3 +1685,13 @@ body.is-offline .cs__head { filter: grayscale(0.6); }
   .ovr__seg .seg__btn { padding: 9px var(--sp-3); }
   .ovr__numbox .btn--sm { min-width: 40px; height: 34px; }
 }
+
+/* ── 음성으로 곡 담기 규칙 ── */
+.vacl { display: flex; flex-direction: column; gap: var(--sp-2); margin-top: var(--sp-3); }
+.vacl__row { display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; }
+.vacl__kind { color: var(--text-4); font-size: var(--fs-xs); }
+.vacl__name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vacl__add { display: flex; flex-direction: column; gap: var(--sp-2); margin-top: var(--sp-4); }
+.vacl__members { display: flex; flex-direction: column; gap: 2px; max-height: 260px; overflow-y: auto; }
+.vacl__member { display: flex; align-items: center; gap: var(--sp-2); cursor: pointer; }
+.vacl__actions { display: flex; gap: var(--sp-2); flex-wrap: wrap; }

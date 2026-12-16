@@ -13,6 +13,7 @@ pub mod models;
 pub mod ranking;
 pub mod store;
 pub mod tj;
+pub mod voice_acl;
 
 pub use models::*;
 pub use store::RemoteStore;
