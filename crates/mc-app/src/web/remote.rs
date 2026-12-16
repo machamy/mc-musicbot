@@ -13338,6 +13338,7 @@ mod tests {
             ffmpeg_path: "ffmpeg".into(),
             config_dir: root.clone(),
             portable_root: root.clone(),
+            profile_about: Default::default(),
         };
         let app = App::new(config);
         let (remote_events, _) = tokio::sync::broadcast::channel(256);

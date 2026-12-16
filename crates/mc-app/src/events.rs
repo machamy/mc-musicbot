@@ -89,6 +89,9 @@ impl EventHandler for Handler {
         // 아바타 자동 적용 (assets/avatar.png 해시 변경 시 1회).
         apply_pending_avatar(&app, &ctx).await;
 
+        // 봇 소개란에 웹 리모컨 주소를 맞춘다. 기다리지 않는다 — 이어듣기를 늦추면 안 된다.
+        tokio::spawn(crate::profile_about::sync(app.clone()));
+
         // 로그 보관 정리.
         let retention = app.db.load_global_settings().log_retention_days as i64;
         app.log.prune(retention);

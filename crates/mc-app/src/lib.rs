@@ -16,6 +16,7 @@ mod logging;
 mod media;
 mod models;
 mod player;
+mod profile_about;
 mod remote;
 /// 끊김을 줄이는 종료·복구 (V3 §24).
 mod shutdown;

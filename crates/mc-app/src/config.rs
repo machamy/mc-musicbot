@@ -22,6 +22,10 @@ pub struct BotSettingsFile {
     pub tools_root_override: Option<String>,
     pub yt_dlp_path_override: Option<String>,
     pub ffmpeg_path_override: Option<String>,
+    /// 봇 소개란 자동 동기화 (`profile_about`). 없으면 켜짐.
+    pub profile_about_sync: Option<bool>,
+    /// 봇 소개란 템플릿. `{url}` 자리에 웹 리모컨 공개 주소가 들어간다. 없으면 기본 문구.
+    pub profile_about_template: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -48,6 +52,23 @@ pub struct Config {
     pub config_dir: PathBuf,
     /// 포터블 루트 추정치 (BUILD_ID.txt / assets 탐색용).
     pub portable_root: PathBuf,
+    pub profile_about: ProfileAboutConfig,
+}
+
+/// 봇 소개란 자동 동기화 설정 (`crate::profile_about`).
+#[derive(Debug, Clone)]
+pub struct ProfileAboutConfig {
+    pub sync: bool,
+    pub template: Option<String>,
+}
+
+impl Default for ProfileAboutConfig {
+    fn default() -> Self {
+        Self {
+            sync: true,
+            template: None,
+        }
+    }
 }
 
 fn exe_dir() -> PathBuf {
@@ -198,6 +219,12 @@ impl Config {
             ffmpeg_path,
             config_dir,
             portable_root,
+            profile_about: crate::config::ProfileAboutConfig {
+                sync: settings.profile_about_sync.unwrap_or(true),
+                template: settings
+                    .profile_about_template
+                    .filter(|template| !template.trim().is_empty()),
+            },
         })
     }
 
