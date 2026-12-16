@@ -756,7 +756,11 @@ impl Hub {
             ),
         );
         match kind {
-            intent::Intent::Play(query) => self.play(&session, &meta, query, &result.text).await,
+            // AI 곡 추론에는 호출어 뒤 요청 부분만 넘긴다 — 호출어 앞 대화는 밖으로 안 나간다
+            intent::Intent::Play(query) => {
+                let heard = decision.rest.unwrap_or_default();
+                self.play(&session, &meta, query, &heard).await
+            }
             intent::Intent::AskTitle => {
                 let wake = session
                     .inner
@@ -789,7 +793,7 @@ impl Hub {
         }
     }
 
-    /// `heard` 는 받아쓴 말 전체 — AI 곡 추론 입력으로만 쓰고 로그에는 남기지 않는다(`direct`).
+    /// `heard` 는 받아쓴 말 중 **호출어 뒤** 요청 부분 — AI 곡 추론 입력으로만 쓰고 로그에는 남기지 않는다(`direct`).
     async fn play(
         self: &Arc<Self>,
         session: &Arc<Session>,
@@ -819,9 +823,10 @@ impl Hub {
             query,
             request_id: format!("direct-{}-{}", job.guild_id, rand::random::<u64>()),
             ts: chrono::Utc::now().timestamp(),
-            transcript: Some(heard.trim().chars().take(500).collect()),
+            transcript: Some(heard.trim().chars().take(500).collect::<String>())
+                .filter(|t| !t.is_empty()),
             title_alt: None,
-            // 직접 듣기는 되물어 줄 목소리가 없다 — 확신이 낮아도 가장 그럴듯한 곡을 담는다.
+            // 직접 듣기는 되물어 줄 목소리가 없다 — 확신이 낮아도 고른 곡을 담는다(「맞는 후보 없음」이면 못 찾음).
             can_ask: false,
             exact: false,
             direct: true,

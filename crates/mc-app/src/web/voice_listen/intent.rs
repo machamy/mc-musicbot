@@ -11,7 +11,7 @@
 use regex::Regex;
 
 /// 옮겨 온 원본 커밋(discord-voice-assistant main).
-pub const UPSTREAM_COMMIT: &str = "f48ac04";
+pub const UPSTREAM_COMMIT: &str = "e4244c3";
 
 /// 비교용 — 공백·문장부호를 빼고 소문자로(원본 `convo::name_key`).
 pub fn name_key(word: &str) -> String {
@@ -329,6 +329,13 @@ pub struct Decision {
     pub span: Option<(usize, usize)>,
     /// 규칙에는 안 걸렸지만 판단 모델에 물어볼 후보
     pub ask: Option<JudgeAsk>,
+    /// 호출어 **뒤** 말(곡 요청 부분). AI 곡 추론에는 이것만 보낸다 — 호출어 앞 대화는 밖으로 안 나간다
+    pub rest: Option<String>,
+}
+
+/// 받아쓴 말에서 호출어 뒤 요청 부분만. 호출어를 못 찾으면 `None`
+pub fn request_part(text: &str, words: &[String]) -> Option<String> {
+    decide(text, words).rest.filter(|r| !r.trim().is_empty())
 }
 
 fn alnum_count(s: &str) -> usize {
@@ -410,6 +417,7 @@ pub fn decide(text: &str, words: &[String]) -> Decision {
             note: Some(note),
             span,
             ask: None,
+            rest: Some(rest),
         };
     }
     // 규칙에는 안 걸렸지만 헤이 뒤가 조금 비슷하고 곡 담기 꼴이면 판단 모델에 묻는다
@@ -426,6 +434,7 @@ pub fn decide(text: &str, words: &[String]) -> Decision {
             note: Some(note),
             span,
             ask: Some(JudgeAsk { word, query: q }),
+            rest: Some(rest),
         };
     }
     // 안 걸렸어도 음악봇 근처 말이면 이유를 남긴다
@@ -450,6 +459,7 @@ pub fn decide(text: &str, words: &[String]) -> Decision {
             note: None,
             span: None,
             ask: None,
+            rest: None,
         };
     };
     Decision {
@@ -457,6 +467,7 @@ pub fn decide(text: &str, words: &[String]) -> Decision {
         note: Some(format!("안 걸림: {why}")),
         span: None,
         ask: None,
+        rest: None,
     }
 }
 
@@ -761,6 +772,15 @@ mod tests {
     }
 
     /// 2026-12-16 운영에서 안 걸린 실제 받아쓰기와 large-v3-turbo가 흔히 적는 변형
+    #[test]
+    fn rest_drops_talk_before_the_wake_word() {
+        let d = decide("어제 팀장이 야근하래서 짜증나 헤이 음악봇 밤편지 틀어줘", &d());
+        assert!(matches!(d.intent, Some(Intent::Play(_))));
+        let rest = d.rest.unwrap();
+        assert!(rest.contains("밤편지") && !rest.contains("팀장"), "{rest}");
+        assert_eq!(request_part("오늘 저녁 뭐 먹지", &[DEFAULT_WAKE.into()]), None);
+    }
+
     #[test]
     fn decide_real_transcripts() {
         let play = |t: &str| match decide(t, &d()).intent {

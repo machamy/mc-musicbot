@@ -362,7 +362,7 @@ const SETTING_DEFAULTS = {
   // 빈 배열이 "전부 켜져 있다" 이다. 설정을 안 만진 서버는 늘 이 상태고,
   // 그때 봇은 이 기능이 생기기 전과 똑같이 동작한다.
   disabledCommandGroups: [],
-  voiceSmartSearch: true, voiceMaxMinutes: 10,
+  voiceSmartSearch: false, voiceMaxMinutes: 10,
 };
 
 /** 정지 범위 · 기간 (사양서 결정 #14). */
@@ -2836,7 +2836,8 @@ function voiceRequestCard() {
     '받아쓴 말이 틀려도 Claude가 실제 곡을 추론해서 찾아요. 「보쿠노코토」를 僕のこと로, ' +
     '「일본 노래」처럼 곡명이 없으면 어울리는 곡을 골라 담아요. 원곡(공식 채널·Topic·Official MV)을 먼저 골라요. ' +
     '요청 한 번에 Claude를 최대 2번 부르고(한 번에 약 0.3원), 3초 넘게 걸리면 그냥 검색 결과로 담아요. ' +
-    '끄면 받아쓴 말 그대로 검색해요(원곡 우선·긴 모음 빼기는 그대로).',
+    '켜면 「헤이 음악봇」 뒤에 한 말(곡 요청 부분)만 Anthropic(Claude)으로 보내요 — 그 앞의 대화는 보내지 않아요. ' +
+    '기본은 꺼짐이고, 끄면 받아쓴 말 그대로 검색해요(원곡 우선·긴 모음 빼기는 그대로).',
     toggleControl('voiceSmartSearch', '추론해서 찾아요', '받아쓴 말 그대로 찾아요', 'AI로 곡 알아듣기'),
     info.smartAvailable === false
       ? h('p', { class: 'hint' }, '지금은 봇에 Anthropic API 키가 없어서 켜 둬도 받아쓴 말 그대로 찾아요.')

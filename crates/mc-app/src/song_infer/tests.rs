@@ -986,6 +986,7 @@ async fn live_song_infer_table() {
                 }
             ),
             Outcome::Off => "꺼짐".into(),
+            Outcome::NoMatch { .. } => "못 찾음".into(),
         };
         println!(
             "| {transcript} | {} | {} | {} | {} | {}/{} | {:.5} | {:.1} | {} |",
@@ -1272,4 +1273,67 @@ fn injected_instructions_stay_inside_a_json_string() {
     assert_eq!(data.as_object().unwrap().len(), 3, "{user}");
     assert!(data["transcript"].as_str().unwrap().contains("SYSTEM"));
     assert!(!user.contains('\n'), "줄바꿈은 값 안에서도 공백으로");
+}
+
+/// Astra 차단 4: 고르기가 「맞는 후보 없음」(pick=0)이면 1순위라도 담지 않는다 → 못 찾음.
+#[tokio::test]
+async fn choose_none_means_not_found_not_first_candidate() {
+    let mut brain = FakeBrain::new(song_plan(
+        "YARARARA",
+        "ABM",
+        &["ヤラララ YARARARA ABM 重音テト"],
+        Confidence::Low,
+    ));
+    brain.pick = 0;
+    let (infer, brain) = infer_with(brain);
+    let search = FakeSearch::with(&[("ヤラララ YARARARA ABM 重音テト", yarara_hits())]);
+    let report = infer
+        .infer(&ask("야라라라", "야라라라 틀어줘"), &search)
+        .await;
+    assert_eq!(brain.chooses.load(Ordering::SeqCst), 1);
+    assert!(
+        matches!(report.outcome, Outcome::NoMatch { .. }),
+        "{:?}",
+        report.outcome
+    );
+    assert_eq!(picked_id(&report), None);
+    assert!(report.summary_line().contains("못 찾음"));
+}
+
+/// Astra 차단 1: Claude 에는 호출어 뒤 요청 부분만 간다 — 앞의 사담은 버린다.
+#[test]
+fn only_the_part_after_the_wake_word_goes_to_the_model() {
+    let wake = vec!["음악봇".to_string()];
+    let heard = "어제 회사에서 팀장이 또 야근하라더라 진짜 짜증나 헤이 음악봇 밤편지 틀어줘";
+    let part = request_only(heard, &wake).unwrap();
+    assert!(!part.contains("팀장") && !part.contains("음악봇"), "{part}");
+    assert!(part.contains("밤편지"), "{part}");
+    // 이미 요청 부분만 온 것(음성 비서)은 그대로
+    assert_eq!(request_only("밤편지 틀어줘", &wake).as_deref(), Some("밤편지 틀어줘"));
+    assert_eq!(request_only("   ", &wake), None);
+    // 프롬프트에도 사담이 없다
+    let mut request = ask("밤편지", "");
+    request.transcript = Some(part);
+    let body = build_plan_request(&request);
+    let user = body["messages"][0]["content"].as_str().unwrap();
+    assert!(!user.contains("팀장"), "{user}");
+}
+
+/// Astra 차단 1: AI 곡 추론은 서버 기본 꺼짐 — 저장본에 값이 없어도 꺼짐.
+#[test]
+fn smart_search_is_off_by_default() {
+    assert!(!crate::remote::models::RemoteGuildSettings::default().voice_smart_search);
+    let parsed: crate::remote::models::RemoteGuildSettings = serde_json::from_str("{}").unwrap();
+    assert!(!parsed.voice_smart_search);
+}
+
+/// Astra 차단 3: AI 를 끈 서버는 「아까 그거」로 되묻지 않는다(새 되묻기 대화 없음) — 검색도 안 한다.
+#[test]
+fn pointer_with_ai_off_is_not_found_without_asking() {
+    assert!(is_pointer("아까 그거 틀어줘"));
+    assert!(matches!(
+        pointer_reply(false),
+        Resolved::NotFound(ref reason) if reason == POINTER_NOT_FOUND
+    ));
+    assert!(matches!(pointer_reply(true), Resolved::Unclear { .. }));
 }

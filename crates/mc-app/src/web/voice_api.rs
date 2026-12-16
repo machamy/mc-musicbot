@@ -154,7 +154,8 @@ pub struct PlayRequest {
     pub query: String,
     pub request_id: String,
     pub ts: i64,
-    /// 그 발화의 받아쓰기 원문 전체(호출어 포함). AI 곡 추론 입력. 없으면 `query` 만 쓴다.
+    /// 그 발화의 받아쓰기 — 호출어 **뒤** 요청 부분(음성 비서가 자른다). 원문 전체가 와도 음악봇이 호출어 앞을 버린다
+    /// ([`crate::song_infer::request_only`]). AI 곡 추론 입력. 없으면 `query` 만 쓴다.
     pub transcript: Option<String>,
     /// 곡명 부분을 언어 자동 감지(ja/en)로 다시 받아쓴 것. 확신이 높을 때만 온다.
     pub title_alt: Option<String>,
@@ -1977,6 +1978,10 @@ mod tests {
                 };
                 Ok(match request.query.as_str() {
                     "없는 곡" => Resolved::NotFound("찾은 곡이 없어요.".into()),
+                    // song_infer 가 고르기 pick=0 을 받으면 이렇게 돌려준다(Outcome::NoMatch)
+                    "맞는 후보 없음" => {
+                        Resolved::NotFound(crate::song_infer::NO_MATCH.into())
+                    }
                     "애매한 곡" => sure(false, None),
                     "이거" => Resolved::Unclear {
                         question: "어떤 곡 말이야?".into(),
@@ -2706,6 +2711,26 @@ mod tests {
                 .is_ok()
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// Astra 차단 4: 직접 듣기(되묻기 못 함)에서 Claude 가 「맞는 후보 없음」이라 하면 1위를 담지 않고 못 찾음.
+    #[tokio::test]
+    async fn direct_no_match_enqueues_nothing() {
+        let host = FakeHost::new(Some(CHANNEL), Some(CHANNEL));
+        let result = handle_request(
+            &VoicePolicy::default(),
+            &host,
+            &[USER],
+            direct_request("맞는 후보 없음", "nm1"),
+            Origin::Direct,
+            Instant::now(),
+        )
+        .await;
+        assert_eq!(
+            result,
+            Err(VoiceError::NotFound(crate::song_infer::NO_MATCH.into()))
+        );
+        assert_eq!(host.commits.load(Ordering::SeqCst), 0);
     }
 
     fn direct_request(query: &str, id: &str) -> PlayRequest {

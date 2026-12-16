@@ -2203,8 +2203,9 @@ pub struct RemoteGuildSettings {
     /// [`super::voice_acl::direct_enabled`]. **`None` = 저장한 적 없음** — 음성 비서 경유만 예전처럼.
     #[serde(default)]
     pub voice_listen: Option<super::voice_acl::VoiceListenSettings>,
-    /// 음성 곡 요청을 AI 로 추론할까(`song_infer`). 기본 켜짐 — API 키가 없으면 어차피 안 돈다.
-    #[serde(default = "default_true")]
+    /// 음성 곡 요청을 AI 로 추론할까(`song_infer`). **기본 꺼짐** — 받아쓴 말(호출어 뒤 요청 부분)이
+    /// 외부 AI(Claude)로 나가므로 서버 주인이 콘솔에서 켜야만 돈다. API 키가 없으면 켜도 안 돈다.
+    #[serde(default)]
     pub voice_smart_search: bool,
     /// 음성 곡 요청에서 사용자가 「모음」·「1시간」 등을 말하지 않으면 이보다 긴 영상은 빼는 상한(분).
     #[serde(default = "default_voice_max_minutes")]
@@ -2574,7 +2575,7 @@ impl Default for RemoteGuildSettings {
             disabled_command_groups: Vec::new(),
             voice_request: None,
             voice_listen: None,
-            voice_smart_search: true,
+            voice_smart_search: false,
             voice_max_minutes: default_voice_max_minutes(),
         }
     }

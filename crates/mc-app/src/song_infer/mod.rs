@@ -218,6 +218,8 @@ pub enum Outcome {
     Unclear { question: String },
     /// 찾은 게 긴 모음 영상뿐이다.
     LongOnly { track: TrackRef },
+    /// 고르기에서 「맞는 후보 없음」(pick=0)이라고 했다. **아무것도 담지 않는다**(못 찾음).
+    NoMatch { reason: String },
     /// 추론 실패·시간 초과. 원래 검색 결과로 간다.
     Fallback { reason: String, baseline: PlainPick },
 }
@@ -259,19 +261,20 @@ impl Report {
         };
         let result = match &self.outcome {
             Outcome::Off => "추론 꺼짐".to_string(),
+            // 모델 이유·추천 말(자유문)은 INFO 에 넣지 않는다 — DEBUG(`detail_line`)에만.
             Outcome::Picked {
                 track,
                 confident,
-                reason,
                 note,
+                ..
             } => format!(
-                "\"{}\"{}{} — {}",
+                "\"{}\"{}{}",
                 track.display_title(),
                 if *confident { "" } else { " (확신 낮음)" },
                 if note.is_some() { " [추천]" } else { "" },
-                short(reason)
             ),
             Outcome::Unclear { .. } => "대상을 모름 — 되묻기".to_string(),
+            Outcome::NoMatch { .. } => "맞는 후보 없음 — 못 찾음".to_string(),
             Outcome::LongOnly { track } => {
                 format!("긴 모음 영상뿐 \"{}\" — 되묻기", track.display_title())
             }
@@ -324,6 +327,7 @@ impl Report {
                     .unwrap_or_default()
             ),
             Outcome::Unclear { question } => format!("질문: {question}"),
+            Outcome::NoMatch { reason } => format!("이유: {reason}"),
             _ => String::new(),
         };
         format!("음성 곡 추론 원문: \"{heard}\"{alt} → [{queries}] {said}")
@@ -686,13 +690,10 @@ async fn smart(
             reason: choice.reason,
             note,
         },
-        // 맞는 곡이 없다고 했다 — 1순위 후보로 되묻는다.
-        None => Outcome::Picked {
-            track: kept[0].hit.track.clone(),
-            confident: note.is_some(),
-            note,
+        // 맞는 곡이 없다고 했다 — 1순위라도 담지 않는다(직접 듣기는 되물을 수 없어 엉뚱한 곡이 담긴다).
+        None => Outcome::NoMatch {
             reason: if choice.reason.is_empty() {
-                "후보 중 확실한 곡이 없음".into()
+                "후보 중 맞는 곡이 없음".into()
             } else {
                 choice.reason
             },
@@ -1263,6 +1264,9 @@ fn from_plain(pick: PlainPick) -> Resolved {
     }
 }
 
+/// 고르기가 「맞는 후보 없음」이라고 했을 때 — 아무것도 담지 않고 이렇게 답한다.
+pub const NO_MATCH: &str = "그 곡을 못 찾았어요. 곡 이름이나 가수를 다시 말해 주세요.";
+
 const LONG_ONLY_NOT_FOUND: &str =
     "찾은 게 긴 모음 영상뿐이에요. 곡 이름을 더 정확히 말해 주세요.";
 
@@ -1289,20 +1293,29 @@ pub async fn resolve_spoken(
     }
     let settings = app.remote.load_guild_settings(guild_id);
     let ytdlp = app.ytdlp();
+    let wake = crate::web::voice_listen::intent::effective_wake(
+        &settings
+            .voice_listen
+            .as_ref()
+            .map(|v| v.wake_words.clone())
+            .unwrap_or_default(),
+    );
     let mut ask = SongAsk {
         query: spoken.query.clone(),
-        transcript: spoken.transcript.clone(),
+        transcript: spoken
+            .transcript
+            .as_deref()
+            .and_then(|t| request_only(t, &wake)),
         title_alt: spoken.title_alt.clone(),
         max_minutes: settings.voice_max_minutes,
         ..SongAsk::default()
     };
+    let smart = app.song_infer.is_enabled() && !spoken.exact && settings.voice_smart_search;
     // 「이거 틀어줘」 — 무엇인지 모르는 말로 검색하지 않는다(AI 가 꺼져 있어도).
     if !spoken.exact && is_pointer(&spoken.query) {
-        return Resolved::Unclear {
-            question: "어떤 곡을 틀까? 곡 이름이나 가수를 말해 줘.".into(),
-        };
+        return pointer_reply(smart);
     }
-    if !app.song_infer.is_enabled() || spoken.exact || !settings.voice_smart_search {
+    if !smart {
         return from_plain(plain_pick(&ask, &ytdlp).await);
     }
     if !app
@@ -1332,12 +1345,37 @@ pub async fn resolve_spoken(
             note,
         } => finish(track, confident, reason, note),
         Outcome::Unclear { question } => Resolved::Unclear { question },
+        Outcome::NoMatch { .. } => Resolved::NotFound(NO_MATCH.into()),
         Outcome::LongOnly { mut track } => {
             track.ensure_source_url();
             Resolved::LongOnly { track }
         }
         Outcome::Fallback { baseline, .. } => from_plain(baseline),
     }
+}
+
+/// 「이거」·「아까 그거」처럼 가리키는 말만 왔을 때. AI 가 켜진 서버만 되묻는다(대답을 다시 추론할 수 있으니까).
+/// **AI 가 꺼진 서버는 새 되묻기를 만들지 않는다** — 검색하지 않고 못 찾음으로 끝낸다.
+fn pointer_reply(smart: bool) -> Resolved {
+    if smart {
+        Resolved::Unclear {
+            question: "어떤 곡을 틀까? 곡 이름이나 가수를 말해 줘.".into(),
+        }
+    } else {
+        Resolved::NotFound(POINTER_NOT_FOUND.into())
+    }
+}
+
+/// AI 가 꺼진 서버에서 가리키는 말만 왔을 때의 대답.
+pub const POINTER_NOT_FOUND: &str = "어떤 곡인지 몰라요. 곡 이름이나 가수를 말해 주세요.";
+
+/// AI 에 보낼 받아쓴 말 — 호출어가 보이면 **그 뒤** 요청 부분만(호출어 앞 대화는 버린다).
+/// 호출어가 안 보이면 이미 요청 부분만 온 것으로 본다(음성 비서는 호출어 뒤만 보낸다).
+pub fn request_only(transcript: &str, wake: &[String]) -> Option<String> {
+    let part = crate::web::voice_listen::intent::request_part(transcript, wake)
+        .unwrap_or_else(|| transcript.to_string());
+    let part = part.trim();
+    (!part.is_empty()).then(|| part.to_string())
 }
 
 #[cfg(test)]
