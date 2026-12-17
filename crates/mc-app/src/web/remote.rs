@@ -896,6 +896,11 @@ pub fn router() -> Router<Arc<WebState>> {
             "/music/api/guilds/{guild_id}/admin/diagnostics",
             get(admin_diagnostics),
         )
+        // 「최근 음성 요청」 — 음악봇이 직접 들은 호출·결과(서버 관리 권한).
+        .route(
+            "/music/api/guilds/{guild_id}/admin/voice-requests",
+            get(admin_voice_requests),
+        )
         // 서버 차단 목록 (V3 §19.2) — 자기 길드 항목만 만질 수 있다.
         .route(
             "/music/api/guilds/{guild_id}/admin/blacklist",
@@ -10959,6 +10964,60 @@ async fn admin_audit(
     json_ok(json!({
         "items": items,
         "nextCursor": if raw.len() < limit { Value::Null } else { json!(next_cursor) },
+    }))
+}
+
+/// 「최근 음성 요청」 화면 — 최근 50건(7일). 받아쓴 글은 이 서버의 받아쓰기 디버그 기록이 켜져 있을 때만 붙는다.
+async fn admin_voice_requests(
+    State(state): State<Arc<WebState>>,
+    cookies: Cookies,
+    Path(guild_id): Path<u64>,
+) -> Response {
+    if let Err(response) = authorize_admin(&state, &cookies, guild_id, None).await {
+        return response;
+    }
+    let settings = state.app.remote.load_guild_settings(guild_id);
+    let debug_on = settings
+        .voice_listen
+        .as_ref()
+        .is_some_and(|listen| listen.debug_transcripts);
+    let mut entries =
+        super::voice_listen::history::entries(&state.app.config.data_root, guild_id, debug_on);
+    // 말한 사람 이름·아바타(캐시에 있는 사람만 — 없으면 화면이 ID 로 보여 준다).
+    let cache = state.app.discord_cache.get();
+    let guild = cache.and_then(|cache| cache.guild(GuildId::new(guild_id)));
+    if let Some(guild) = guild.as_ref() {
+        for entry in &mut entries {
+            let Some(user) = entry
+                .get("user")
+                .and_then(Value::as_str)
+                .and_then(|id| id.parse::<u64>().ok())
+            else {
+                continue;
+            };
+            if let Some(member) = guild.members.get(&UserId::new(user)) {
+                entry["userName"] = json!(member.display_name());
+                entry["avatarUrl"] = json!(member.face());
+            }
+            if let Some(channel) = entry
+                .pointer("/notice/channel")
+                .and_then(Value::as_str)
+                .and_then(|id| id.parse::<u64>().ok())
+                && let Some(found) = guild.channels.get(&serenity::model::id::ChannelId::new(channel))
+            {
+                entry["notice"]["channelName"] = json!(found.name);
+            }
+        }
+    }
+    let bot = cache.map(|cache| {
+        let me = cache.current_user();
+        json!({ "name": me.name, "avatarUrl": me.face() })
+    });
+    json_ok(json!({
+        "entries": entries,
+        "debugTranscripts": debug_on,
+        "bot": bot,
+        "maxEntries": super::voice_listen::history::MAX_ENTRIES,
     }))
 }
 

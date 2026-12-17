@@ -17,7 +17,12 @@ pub fn path(data_root: &Path, guild_id: u64) -> PathBuf {
 }
 
 /// 한 줄 더하고 50건·24시간 넘는 것은 버린다. 실패해도 듣기는 계속한다.
-pub fn append(data_root: &Path, guild_id: u64, mut entry: Value) {
+pub fn append(data_root: &Path, guild_id: u64, entry: Value) {
+    append_file(&path(data_root, guild_id), entry, MAX_ENTRIES, MAX_AGE_SECS);
+}
+
+/// 줄 단위 기록 파일에 한 줄 더하고, `max_entries`·`max_age_secs` 를 넘는 줄은 버린다.
+pub fn append_file(file: &Path, mut entry: Value, max_entries: usize, max_age_secs: i64) {
     let now = chrono::Utc::now().timestamp();
     if let Some(object) = entry.as_object_mut() {
         object.insert("ts".into(), json!(now));
@@ -26,18 +31,16 @@ pub fn append(data_root: &Path, guild_id: u64, mut entry: Value) {
             json!(chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string()),
         );
     }
-    let file = path(data_root, guild_id);
-    let old = std::fs::read_to_string(&file).unwrap_or_default();
-    let kept = prune(&old, now);
-    let mut lines: Vec<String> = kept;
+    let old = std::fs::read_to_string(file).unwrap_or_default();
+    let mut lines = prune(&old, now, max_age_secs);
     lines.push(entry.to_string());
-    let start = lines.len().saturating_sub(MAX_ENTRIES);
+    let start = lines.len().saturating_sub(max_entries);
     let mut body = lines[start..].join("\n");
     body.push('\n');
     if let Some(dir) = file.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let _ = std::fs::write(&file, body);
+    let _ = std::fs::write(file, body);
 }
 
 /// 설정을 끄면 남긴 기록을 지운다.
@@ -48,14 +51,24 @@ pub fn clear(data_root: &Path, guild_id: u64) {
     }
 }
 
-/// 24시간 안의 줄만(읽지 못하는 줄은 버린다).
-fn prune(old: &str, now: i64) -> Vec<String> {
+/// 기록을 읽는다(오래된 것 먼저). 없거나 못 읽는 줄은 건너뛴다.
+pub fn read(file: &Path, max_age_secs: i64) -> Vec<Value> {
+    let now = chrono::Utc::now().timestamp();
+    let old = std::fs::read_to_string(file).unwrap_or_default();
+    prune(&old, now, max_age_secs)
+        .iter()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
+}
+
+/// `max_age_secs` 안의 줄만(읽지 못하는 줄은 버린다).
+fn prune(old: &str, now: i64, max_age_secs: i64) -> Vec<String> {
     old.lines()
         .filter(|line| {
             serde_json::from_str::<Value>(line)
                 .ok()
                 .and_then(|v| v.get("ts").and_then(Value::as_i64))
-                .is_some_and(|ts| now - ts < MAX_AGE_SECS)
+                .is_some_and(|ts| now - ts < max_age_secs)
         })
         .map(str::to_string)
         .collect()

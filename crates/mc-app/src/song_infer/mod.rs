@@ -236,6 +236,18 @@ pub struct Report {
     /// 단계별 시간(계획·검색·고르기). 시간 초과로 끊겼으면 끝난 단계까지만.
     pub stages: Vec<(&'static str, Duration)>,
     pub elapsed: Duration,
+    /// AI 계획(종류·곡·확신) — 「최근 음성 요청」 화면의 생각 블록용.
+    pub plan: Option<PlanNote>,
+    /// 고르기 전에 본 후보 제목(최대 [`MAX_CANDIDATES`]개).
+    pub candidates: Vec<String>,
+}
+
+/// 계획 요약(모델이 정한 곡 이름 — 받아쓴 말이 아니다).
+#[derive(Debug, Clone)]
+pub struct PlanNote {
+    pub kind: &'static str,
+    pub label: String,
+    pub confidence: &'static str,
 }
 
 /// INFO 에 남기는 이유 글자 수 상한. 모델이 쓴 자유문은 짧게만.
@@ -305,6 +317,60 @@ impl Report {
             self.usage.output,
             self.usage.cost_usd()
         )
+    }
+
+    /// 「최근 음성 요청」 화면의 생각 블록. `detail` 아래(검색어·모델 이유·추천 말)는 받아쓴 말에서 나온 글이라
+    /// 받아쓰기 디버그 기록을 켠 서버만 보여 준다(호출부가 뺀다).
+    pub fn trace_json(&self) -> serde_json::Value {
+        use serde_json::json;
+        let plain = |pick: &PlainPick| match pick {
+            PlainPick::Track(track) => json!({ "kind": "track", "title": track.display_title() }),
+            PlainPick::LongOnly(track) => json!({ "kind": "long", "title": track.display_title() }),
+            PlainPick::NotFound => json!({ "kind": "none" }),
+        };
+        let (outcome, extra) = match &self.outcome {
+            Outcome::Off => ("off", json!({})),
+            Outcome::Picked {
+                track,
+                confident,
+                reason,
+                note,
+            } => (
+                "picked",
+                json!({ "title": track.display_title(), "confident": confident,
+                        "detail": { "reason": reason, "note": note } }),
+            ),
+            Outcome::Unclear { question } => ("unclear", json!({ "detail": { "question": question } })),
+            Outcome::LongOnly { track } => ("long_only", json!({ "title": track.display_title() })),
+            Outcome::NoMatch { reason } => ("no_match", json!({ "detail": { "reason": reason } })),
+            Outcome::Fallback { reason, baseline } => (
+                "fallback",
+                json!({ "fallbackReason": reason, "baseline": plain(baseline) }),
+            ),
+        };
+        let mut trace = json!({
+            "mode": "ai",
+            "outcome": outcome,
+            "elapsedMs": self.elapsed.as_millis() as u64,
+            "stages": self.stages.iter().map(|(name, took)| json!([name, took.as_millis() as u64])).collect::<Vec<_>>(),
+            "calls": self.calls,
+            "costUsd": self.usage.cost_usd(),
+            "plan": self.plan.as_ref().map(|plan| json!({ "kind": plan.kind, "label": plan.label, "confidence": plan.confidence })),
+            "candidates": self.candidates,
+        });
+        if let (Some(target), Some(extra)) = (trace.as_object_mut(), extra.as_object()) {
+            for (key, value) in extra {
+                target.insert(key.clone(), value.clone());
+            }
+        }
+        let detail = trace
+            .as_object_mut()
+            .and_then(|object| object.entry("detail").or_insert_with(|| json!({})).as_object_mut().cloned());
+        if let Some(mut detail) = detail {
+            detail.insert("queries".into(), json!(self.queries));
+            trace["detail"] = serde_json::Value::Object(detail);
+        }
+        trace
     }
 
     /// **DEBUG 한 줄** — 받아쓴 말·다시 받아쓰기·추론 검색어·모델 자유문(이유·질문·추천 말).
@@ -564,6 +630,8 @@ impl SongInfer {
                 usage: Usage::default(),
                 stages: Vec::new(),
                 elapsed: started.elapsed(),
+                plan: None,
+                candidates: Vec::new(),
             };
         };
         // 원래 검색과 AI 를 같이 돌린다.
@@ -586,6 +654,8 @@ impl SongInfer {
                 usage: progress.usage,
                 stages: progress.stages,
                 elapsed: started.elapsed(),
+                plan: progress.plan,
+                candidates: progress.candidates,
             }
         };
         // 시간이 넘었다 — AI 가 어디까지 왔든 원래 검색으로 간다. 고르기 전의 AI 1순위는
@@ -652,6 +722,8 @@ struct Progress {
     usage: Usage,
     /// (단계, 걸린 시간).
     stages: Vec<(&'static str, Duration)>,
+    plan: Option<PlanNote>,
+    candidates: Vec<String>,
 }
 
 async fn smart(
@@ -670,6 +742,19 @@ async fn smart(
         let mut progress = progress.lock().unwrap();
         progress.usage.add(usage);
         progress.stages.push(("계획", step.elapsed()));
+        progress.plan = Some(PlanNote {
+            kind: match plan.kind {
+                PlanKind::Song => "song",
+                PlanKind::Recommend => "recommend",
+                PlanKind::Unclear => "unclear",
+            },
+            label: plan_label(&plan),
+            confidence: match plan.confidence {
+                Confidence::High => "high",
+                Confidence::Medium => "medium",
+                Confidence::Low => "low",
+            },
+        });
     }
     if plan.kind == PlanKind::Unclear && !is_pointer(&ask.query) {
         // 「이거」·「아까 그거」처럼 가리키는 말이 아니면 되묻지 않는다(오너 규칙: 막연한 말은 추천,
@@ -736,6 +821,10 @@ async fn smart(
     // 실측: 「배드 애플」에서 다른 곡(「Bad Apple (from Lovelight)」)의 인증 채널이 1순위로 올라왔다.
     kept.sort_by_key(|ranked| !title_matches(ranked.track(), &plan.title));
     kept.truncate(MAX_CANDIDATES);
+    progress.lock().unwrap().candidates = kept
+        .iter()
+        .map(|ranked| ranked.track().display_title().to_string())
+        .collect();
     let first_matches = clean_pick(&kept[0], wants) && matches_plan(kept[0].track(), &plan);
     // 확신이 낮지 않고 1순위가 그 곡이 분명하면 두 번째 호출을 건너뛴다(≈1초 절약).
     if plan.confidence != Confidence::Low && first_matches {
@@ -1274,6 +1363,23 @@ pub struct Spoken {
     pub exact: bool,
     /// 받아쓴 말·검색어를 로그에 남기지 않는다(음악봇 직접 듣기).
     pub quiet: bool,
+    /// 있으면 추론 과정을 [`take_trace`] 로 꺼낼 수 있게 남긴다(「최근 음성 요청」 화면).
+    pub trace_id: Option<String>,
+}
+
+static TRACES: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, (Instant, serde_json::Value)>>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn put_trace(id: Option<&str>, trace: serde_json::Value) {
+    let Some(id) = id else { return };
+    let mut traces = TRACES.lock().unwrap();
+    traces.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(120));
+    traces.insert(id.to_string(), (Instant::now(), trace));
+}
+
+/// [`Spoken::trace_id`] 로 남긴 추론 과정을 꺼낸다(한 번만).
+pub fn take_trace(id: &str) -> Option<serde_json::Value> {
+    TRACES.lock().unwrap().remove(id).map(|(_, trace)| trace)
 }
 
 /// [`resolve_spoken`] 결과.
@@ -1392,7 +1498,9 @@ pub async fn resolve_spoken(
     if !spoken.exact && is_pointer(&spoken.query) {
         return pointer_reply(smart);
     }
+    let trace_id = spoken.trace_id.as_deref();
     if !smart {
+        put_trace(trace_id, serde_json::json!({ "mode": "plain" }));
         return from_plain(plain_pick(&ask, &ytdlp).await);
     }
     if !app
@@ -1403,12 +1511,14 @@ pub async fn resolve_spoken(
             "SongInfer",
             &format!("음성 곡 추론: 오늘 호출 상한에 닿아 원래 검색으로 (guild {guild_id})"),
         );
+        put_trace(trace_id, serde_json::json!({ "mode": "budget" }));
         return from_plain(plain_pick(&ask, &ytdlp).await);
     }
     let state = app.player.get_state(guild_id).await;
     (ask.recent, ask.queue) = guild_context(&state);
     let report = app.song_infer.infer(&ask, &ytdlp).await;
     app.log.info("SongInfer", &report.summary_line());
+    put_trace(trace_id, report.trace_json());
     // 받아쓴 말·모델 자유문은 DEBUG 로만. 직접 듣기(quiet)는 DEBUG 로도 남기지 않는다.
     if !spoken.quiet {
         app.log.debug("SongInfer", &report.detail_line(&ask));

@@ -1406,6 +1406,7 @@ impl VoiceHost for AppVoiceHost {
                 title_alt: request.title_alt.clone(),
                 exact: request.exact,
                 quiet: request.direct,
+                trace_id: request.direct.then(|| request.request_id.clone()),
             };
             Ok(resolve_spoken(&self.state.app, request.guild_id, &spoken).await)
         })

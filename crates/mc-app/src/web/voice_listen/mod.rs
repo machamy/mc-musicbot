@@ -22,6 +22,7 @@
 //! 받아쓰기는 한 번에 하나. 받아쓴 글·녹음은 저장하지 않는다(로그에는 길이·시간·결과 종류만).
 
 mod debug_log;
+pub mod history;
 pub mod intent;
 pub mod segmenter;
 pub mod stt;
@@ -760,6 +761,7 @@ impl Hub {
         self.debug_record(
             job.guild_id,
             serde_json::json!({
+                "id": meta.id,
                 "kind": "stt",
                 "user": job.user_id.to_string(),
                 "audioMs": audio_ms,
@@ -780,10 +782,43 @@ impl Hub {
                 // 판단 모델 후보(decision.ask)도 여기로 온다: 음악봇에는 판단 모델이 없어 담지 않는다
                 // (음성 비서가 같은 채널에 있으면 그쪽이 판단 모델로 처리한다).
                 session.inner.lock().unwrap().counters.near_miss += 1;
+                history::append(
+                    &self.state.app.config.data_root,
+                    job.guild_id,
+                    serde_json::json!({
+                        "id": meta.id,
+                        "kind": "near",
+                        "user": job.user_id.to_string(),
+                        "audioMs": audio_ms,
+                        "sttMs": result.ms,
+                        "wake": { "caught": false, "note": decision.note.as_deref().map(history::safe_note) },
+                    }),
+                );
             }
             return;
         };
         session.inner.lock().unwrap().counters.woke += 1;
+        let intent_name = match &kind {
+            intent::Intent::Play(_) => "play",
+            intent::Intent::AskTitle => "ask_title",
+            intent::Intent::Stop => "stop",
+            intent::Intent::Skip => "skip",
+            intent::Intent::NotCommand => "not_command",
+        };
+        {
+            let mut rec = meta.rec.lock().unwrap();
+            rec.insert("id".into(), serde_json::json!(meta.id));
+            rec.insert("kind".into(), serde_json::json!("wake"));
+            rec.insert("user".into(), serde_json::json!(job.user_id.to_string()));
+            rec.insert("audioMs".into(), serde_json::json!(audio_ms));
+            rec.insert("sttMs".into(), serde_json::json!(result.ms));
+            rec.insert(
+                "wake".into(),
+                serde_json::json!({ "caught": true, "note": decision.note.as_deref().map(history::safe_note) }),
+            );
+            rec.insert("intent".into(), serde_json::json!(intent_name));
+        }
+        let handled = Instant::now();
         // 받아쓴 글은 남기지 않는다 — 길이·시간·의도 종류만.
         self.state.app.log.info(
             "VoiceListen",
@@ -807,7 +842,7 @@ impl Hub {
             intent::Intent::Play(query) => {
                 let heard = decision.rest.unwrap_or_default();
                 let alt = match decision.span {
-                    Some((head, tail)) => self.retitle(job.guild_id, &pcm, head, tail).await,
+                    Some((head, tail)) => self.retitle(&meta, &pcm, head, tail).await,
                     None => None,
                 };
                 drop(pcm);
@@ -825,10 +860,10 @@ impl Hub {
                     .first()
                     .cloned()
                     .unwrap_or_else(|| intent::DEFAULT_WAKE.into());
+                meta.set("result", serde_json::json!({ "kind": "hint", "why": "곡 이름 없이 불렀어요" }));
                 self.notice_user(
                     &session,
-                    job.user_id,
-                    job.channel_id,
+                    &meta,
                     &format!(
                         "곡 이름까지 한 번에 말해 주세요. 예: 「헤이 {wake} 아이유 밤편지 틀어줘」"
                     ),
@@ -836,10 +871,10 @@ impl Hub {
                 .await;
             }
             intent::Intent::Stop => {
+                meta.set("result", serde_json::json!({ "kind": "hint", "why": "멈추기는 음성으로 못 해요" }));
                 self.notice_user(
                     &session,
-                    job.user_id,
-                    job.channel_id,
+                    &meta,
                     "멈추기는 아직 음성으로 못 해요. 리모컨이나 디스코드 명령을 써 주세요. (넘기기는 「헤이 음악봇 넘겨줘」)",
                 )
                 .await;
@@ -847,6 +882,17 @@ impl Hub {
             intent::Intent::Skip => self.skip(&session, &meta).await,
             intent::Intent::NotCommand => {}
         }
+        // 「최근 음성 요청」 화면용 한 줄(받아쓴 글 없이).
+        let mut rec = std::mem::take(&mut *meta.rec.lock().unwrap());
+        rec.insert(
+            "handleMs".into(),
+            serde_json::json!(handled.elapsed().as_millis() as u64),
+        );
+        history::append(
+            &self.state.app.config.data_root,
+            job.guild_id,
+            serde_json::Value::Object(rec),
+        );
     }
 
     /// 「헤이 음악봇 넘겨줘」 — 디스코드 `/스킵`과 같은 길(`player.skip` → `settle_manual_skip`).
@@ -863,6 +909,7 @@ impl Hub {
                 .last_skip
                 .is_some_and(|at| at.elapsed() < SKIP_COOLDOWN)
             {
+                job.set("result", serde_json::json!({ "kind": "dropped", "why": "방금 다른 넘기기가 있었어요" }));
                 return;
             }
             inner.last_skip = Some(Instant::now());
@@ -870,22 +917,18 @@ impl Hub {
         let app = &self.state.app;
         let before = app.player.get_state(job.guild_id).await;
         let Some(current) = before.current_item else {
-            self.notice_user(
-                session,
-                job.user_id,
-                job.channel_id,
-                "지금 넘길 곡이 없어요.",
-            )
-            .await;
+            job.set("result", serde_json::json!({ "kind": "hint", "why": "넘길 곡이 없어요" }));
+            self.notice_user(session, job, "지금 넘길 곡이 없어요.").await;
             return;
         };
+        job.set("result", track_result("skipped", &current.track));
         app.player.skip(job.guild_id).await;
         crate::commands::handlers::settle_manual_skip(app, job.guild_id).await;
         app.log.info(
             "VoiceListen",
             &format!("Direct voice skip in guild {}.", job.guild_id),
         );
-        notice(
+        let sent = notice(
             app,
             job.guild_id,
             job.channel_id,
@@ -896,13 +939,15 @@ impl Hub {
             ),
         )
         .await;
+        job.note_notice(sent);
     }
 
     /// `heard` 는 받아쓴 말 중 **호출어 뒤** 요청 부분 — AI 곡 추론 입력으로만 쓰고 로그에는 남기지 않는다(`direct`).
     /// 곡명 다시 받아쓰기 — 음성 비서와 같은 사이드카 `/stt-title`(언어 자동 감지). 일본어·영어로 확신할 때만
     /// 그 곡명을 쓴다([`intent::pick_title`]). 실패·시간 초과면 `None`(처음 받아쓴 곡명으로).
     /// 로그에는 걸린 시간·언어·씀/안 씀만 — 받아쓴 글은 남기지 않는다.
-    async fn retitle(&self, guild_id: u64, pcm: &[i16], head: usize, tail: usize) -> Option<String> {
+    async fn retitle(&self, job: &JobMeta, pcm: &[i16], head: usize, tail: usize) -> Option<String> {
+        let guild_id = job.guild_id;
         let result =
             stt::transcribe_title(&self.http, &self.stt_base, pcm, head, tail, RETITLE_TIMEOUT)
                 .await;
@@ -919,6 +964,7 @@ impl Hub {
                 self.debug_record(
                     guild_id,
                     serde_json::json!({
+                        "id": job.id,
                         "kind": "title",
                         "skip": [head, tail],
                         "text": pass.text,
@@ -936,15 +982,27 @@ impl Hub {
                     pass.logprob,
                     if pick.is_some() { "used" } else { "kept first" }
                 ));
+                job.set(
+                    "retitle",
+                    serde_json::json!({
+                        "language": pass.language,
+                        "prob": pass.prob,
+                        "logprob": pass.logprob,
+                        "ms": ms,
+                        "used": pick.is_some(),
+                    }),
+                );
                 pick
             }
             Ok((None, ms)) => {
+                job.set("retitle", serde_json::json!({ "ms": ms, "used": false, "why": "곡명 자리 못 찾음" }));
                 log(format!(
                     "Title re-transcription in guild {guild_id}: {ms} ms, no title span → kept first"
                 ));
                 None
             }
             Err(reason) => {
+                job.set("retitle", serde_json::json!({ "used": false, "why": "다시 받아쓰기 실패" }));
                 log(format!(
                     "Title re-transcription failed in guild {guild_id} ({reason}) → kept first"
                 ));
@@ -966,6 +1024,7 @@ impl Hub {
         // 세대·켜짐·채널까지 다시 본다.)
         if !self.still_valid(session, job) {
             session.inner.lock().unwrap().counters.dropped_cancelled += 1;
+            job.set("result", serde_json::json!({ "kind": "dropped", "why": "받아쓰는 사이 끄기·퇴장·채널 이동" }));
             return;
         }
         let state = &self.state;
@@ -986,7 +1045,7 @@ impl Hub {
             user_id: job.user_id,
             voice_channel_id: job.channel_id,
             query,
-            request_id: format!("direct-{}-{}", job.guild_id, rand::random::<u64>()),
+            request_id: job.id.clone(),
             ts: chrono::Utc::now().timestamp(),
             transcript: Some(heard.trim().chars().take(500).collect::<String>())
                 .filter(|t| !t.is_empty()),
@@ -1012,28 +1071,48 @@ impl Hub {
             &live,
         )
         .await;
+        job.set(
+            "ai",
+            crate::song_infer::take_trace(&job.id).unwrap_or_else(|| serde_json::json!({ "mode": "none" })),
+        );
         match result {
             Ok(queued) => {
                 session.inner.lock().unwrap().counters.queued += 1;
                 self.debug_record(
                     job.guild_id,
-                    serde_json::json!({ "kind": "queued", "said": said, "title": queued.title, "note": queued.note }),
+                    serde_json::json!({ "id": job.id, "kind": "queued", "said": said, "title": queued.title, "note": queued.note }),
                 );
+                let state_now = state.app.player.get_state(job.guild_id).await;
+                let item = state_now
+                    .current_item
+                    .iter()
+                    .chain(state_now.upcoming.iter())
+                    .find(|item| item.id == queued.item_id);
+                let mut queued_json = match item {
+                    Some(item) => track_result("queued", &item.track),
+                    None => serde_json::json!({ "kind": "queued", "title": queued.title }),
+                };
+                queued_json["note"] = serde_json::json!(queued.note);
+                queued_json["position"] = serde_json::json!(queued.queue_position);
+                job.set("result", queued_json);
                 state.app.log.info(
                     "VoiceListen",
                     &format!("Direct voice request queued '{}'.", queued.title),
                 );
                 // 무엇을 담았는지 **늘** 채팅에 남긴다(넘기기 ⏭ 처럼, 30초 제한 없이). 2026-12-17 오너 요청.
-                notice(
+                let sent = notice(
                     &state.app,
                     job.guild_id,
                     job.channel_id,
                     &queued_notice(job.user_id, &queued.title, &said, queued.note.as_deref()),
                 )
                 .await;
+                job.note_notice(sent);
             }
             // 음성 비서가 같은 말을 방금 담았거나, 기다리는 사이 끄기·퇴장 — 조용히 끝낸다.
-            Err(VoiceError::RecentDuplicate | VoiceError::Cancelled) => {}
+            Err(error @ (VoiceError::RecentDuplicate | VoiceError::Cancelled)) => {
+                job.set("result", serde_json::json!({ "kind": "dropped", "why": error.message() }));
+            }
             // 못 찾음도 늘 남긴다(30초 제한 없이) — 무반응처럼 보이지 않게.
             Err(
                 error @ (VoiceError::NotFound(_)
@@ -1046,29 +1125,32 @@ impl Hub {
                 );
                 self.debug_record(
                     job.guild_id,
-                    serde_json::json!({ "kind": "not_found", "said": said, "why": error.message() }),
+                    serde_json::json!({ "id": job.id, "kind": "not_found", "said": said, "why": error.message() }),
                 );
-                notice(
+                job.set("result", serde_json::json!({ "kind": "not_found", "why": error.message() }));
+                let sent = notice(
                     &state.app,
                     job.guild_id,
                     job.channel_id,
                     &not_found_notice(job.user_id, &said, &error.message()),
                 )
                 .await;
+                job.note_notice(sent);
             }
             Err(error) => {
                 state.app.log.info(
                     "VoiceListen",
                     &format!("Direct voice request rejected: {}.", error.code()),
                 );
-                self.notice_user(session, job.user_id, job.channel_id, &error.message())
-                    .await;
+                job.set("result", serde_json::json!({ "kind": "error", "why": error.message() }));
+                self.notice_user(session, job, &error.message()).await;
             }
         }
     }
 
     /// 한 사람에게 짧게 알린다(30초에 한 번까지 — 채팅을 도배하지 않게).
-    async fn notice_user(&self, session: &Arc<Session>, user_id: u64, channel_id: u64, text: &str) {
+    async fn notice_user(&self, session: &Arc<Session>, job: &JobMeta, text: &str) {
+        let user_id = job.user_id;
         {
             let mut inner = session.inner.lock().unwrap();
             if inner
@@ -1076,17 +1158,19 @@ impl Hub {
                 .get(&user_id)
                 .is_some_and(|at| at.elapsed() < NOTICE_COOLDOWN)
             {
+                job.set("notice", serde_json::json!({ "sent": false, "cooldown": true }));
                 return;
             }
             inner.notices.insert(user_id, Instant::now());
         }
-        notice(
+        let sent = notice(
             &self.state.app,
             session.guild_id,
-            channel_id,
+            job.channel_id,
             &format!("🎙 <@{user_id}> {text}"),
         )
         .await;
+        job.note_notice(sent);
     }
 }
 
@@ -1096,6 +1180,28 @@ struct JobMeta {
     generation: u64,
     user_id: u64,
     channel_id: u64,
+    /// 이 발화의 「최근 음성 요청」 기록 id(디버그 기록·추론 과정과 같은 id).
+    id: String,
+    /// 처리하면서 채우는 기록 — `handle_job` 끝에서 한 줄로 남긴다([`history`]).
+    rec: Arc<Mutex<serde_json::Map<String, serde_json::Value>>>,
+}
+
+impl JobMeta {
+    fn set(&self, key: &str, value: serde_json::Value) {
+        self.rec.lock().unwrap().insert(key.into(), value);
+    }
+
+    /// 채팅 알림을 어디에 보냈나(못 보냈으면 sent=false).
+    fn note_notice(&self, sent: Option<u64>) {
+        self.set(
+            "notice",
+            serde_json::json!({
+                "sent": sent.is_some(),
+                "channel": sent.map(|channel| channel.to_string()),
+                "voiceChat": sent == Some(self.channel_id),
+            }),
+        );
+    }
 }
 
 fn job_meta(job: &Job) -> JobMeta {
@@ -1104,6 +1210,8 @@ fn job_meta(job: &Job) -> JobMeta {
         generation: job.generation,
         user_id: job.user_id,
         channel_id: job.channel_id,
+        id: format!("vr-{:x}", rand::random::<u64>()),
+        rec: Arc::new(Mutex::new(serde_json::Map::new())),
     }
 }
 
@@ -1131,16 +1239,21 @@ async fn refresher(hub: Arc<Hub>) {
 /// 음성 곡 담기 결과(🎵·🔎·⏭·🎙 안내)를 채팅에 남긴다. **재생 안내가 가는 채널(마지막 슬래시 명령 채널, DB 에 기억)**
 /// 먼저, 없거나 실패하면 음성 채널 내장 채팅. 둘 다 실패하면 로그에 남긴다.
 /// (2026-12-17: 음성 채널 채팅에만 보내서 늘 보던 「명령어용」 채널에서는 안 보였다.)
-async fn notice(app: &Arc<crate::app::App>, guild_id: u64, voice_channel: u64, text: &str) {
+async fn notice(
+    app: &Arc<crate::app::App>,
+    guild_id: u64,
+    voice_channel: u64,
+    text: &str,
+) -> Option<u64> {
     let targets = notice_targets(app.announce_channel(guild_id), voice_channel);
-    send_notice(app, guild_id, &targets, text).await;
+    send_notice(app, guild_id, &targets, text).await
 }
 
 /// 「이 음성 채널에서 듣고 있어요」처럼 그 음성 채널 이야기는 음성 채널 채팅 먼저.
 async fn notice_here(app: &Arc<crate::app::App>, guild_id: u64, voice_channel: u64, text: &str) {
     let mut targets = vec![voice_channel];
     targets.extend(app.announce_channel(guild_id).filter(|c| *c != voice_channel));
-    send_notice(app, guild_id, &targets, text).await;
+    let _ = send_notice(app, guild_id, &targets, text).await;
 }
 
 /// 보낼 채널 순서 — 알림 채널, 그다음 음성 채널 채팅(같으면 한 번).
@@ -1152,8 +1265,15 @@ fn notice_targets(announce: Option<u64>, voice_channel: u64) -> Vec<u64> {
     targets
 }
 
-async fn send_notice(app: &Arc<crate::app::App>, guild_id: u64, targets: &[u64], text: &str) {
-    let Some(http) = app.http.get() else { return };
+async fn send_notice(
+    app: &Arc<crate::app::App>,
+    guild_id: u64,
+    targets: &[u64],
+    text: &str,
+) -> Option<u64> {
+    let Some(http) = app.http.get() else {
+        return None;
+    };
     let mut failures = Vec::new();
     for &channel in targets {
         let message = serenity::builder::CreateMessage::new()
@@ -1173,7 +1293,7 @@ async fn send_notice(app: &Arc<crate::app::App>, guild_id: u64, targets: &[u64],
                         ),
                     );
                 }
-                return;
+                return Some(channel);
             }
             Err(error) => failures.push(format!("channel {channel}: {error}")),
         }
@@ -1189,6 +1309,7 @@ async fn send_notice(app: &Arc<crate::app::App>, guild_id: u64, targets: &[u64],
             }
         ),
     );
+    None
 }
 
 /// 채팅 알림에 넣는 「들은 말」 — 40자까지, 줄바꿈·백틱 없이.
@@ -1203,6 +1324,23 @@ fn clip_said(query: &str) -> String {
     } else {
         flat
     }
+}
+
+/// 기록·화면용 곡 정보(제목·주소·유튜브 id — 화면이 썸네일을 그린다).
+fn track_result(kind: &str, track: &crate::models::TrackRef) -> serde_json::Value {
+    let youtube = matches!(
+        track.provider,
+        crate::models::ProviderKind::YouTube | crate::models::ProviderKind::YouTubeMusic
+    );
+    let mut track = track.clone();
+    track.ensure_source_url();
+    serde_json::json!({
+        "kind": kind,
+        "title": track.display_title(),
+        "url": track.source_url,
+        "youtubeId": youtube.then(|| track.content_id.clone()),
+        "seconds": track.duration.map(|d| d.as_secs_f64().round() as u64),
+    })
 }
 
 /// 「🎵 @사람 음성으로 담았어요: 곡명 (들은 말 「…」)」 — 들은 말과 고른 곡을 나란히 본다.

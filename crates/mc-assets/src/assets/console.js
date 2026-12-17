@@ -54,6 +54,7 @@ const CAN_MANAGE = IS_OWNER || M.tier === 'manager';
 const SECTIONS = [
   { id: 'order',   icon: '🎚', label: '순서와 재생', desc: '대기열이 어떤 기준으로 줄을 서는지, 재생이 어떻게 이어지는지 정해요.' },
   { id: 'perms',   icon: '🛡', label: '권한',        desc: '어떤 사람이 어떤 조작을 할 수 있는지 기능별로 정해요. 고르면 지금 몇 명이 통과하는지 바로 보여드려요.' },
+  { id: 'voice',   icon: '🎙', label: '최근 음성 요청', desc: '「헤이 음악봇」으로 부른 말을 음악봇이 어떻게 듣고 무엇을 담았는지 대화처럼 보여드려요. 최근 50건(7일)까지 남아요.' },
   { id: 'limits',  icon: '📐', label: '제한값',      desc: '한 사람이 얼마나 쓸 수 있는지, 기록을 얼마나 보관할지 숫자로 정해요.' },
   { id: 'users',   icon: '👥', label: '유저 관리',   desc: '리모컨을 써 본 사람 목록과 접속 상태예요. 문제를 일으킨 사람은 기능별·기간제로 정지할 수 있어요.' },
   { id: 'chat',    icon: '💬', label: '채팅과 제안', desc: '웹 채팅과 제안 게시판을 켜고 꺼요. 신고된 메시지와 들어온 제안도 여기서 처리해요.' },
@@ -451,6 +452,7 @@ const SEARCH_SPOTS = [
   { section: 'chat',    anchor: null,        label: '제안 게시판 글',   desc: '올라온 제안의 상태를 바꿔요' },
   { section: 'blocked', anchor: '.testbox',  label: '막히는지 시험해 보기', desc: '곡 제목을 넣어 지금 규칙에 걸리는지 확인해요' },
   { section: 'blocked', anchor: '.blocklist', label: '차단 규칙 목록',  desc: '이 서버에서 막아 둔 곡 규칙이에요' },
+  { section: 'voice',   anchor: '.vreq',     label: '최근 음성 요청',   desc: '「헤이 음악봇」 호출이 어떻게 들렸고 무엇을 담았는지' },
   { section: 'audit',   anchor: null,        label: '활동 기록 검색',   desc: '누가 언제 무엇을 바꿨는지 찾아봐요' },
   { section: 'diag',    anchor: '.diag',     label: '봇 · 서버 상태',   desc: '봇 연결·음성 참가·지연·빌드 ID' },
   { section: 'diag',    anchor: '.srvstats', label: '이번 달 서버 기록', desc: '최근 30일 많이 나간 곡과 사랑받은 곡' },
@@ -504,6 +506,8 @@ const S = {
     failedOnly: false,
   },
   diag: null,
+  /** 최근 음성 요청 (`/admin/voice-requests`). filter: all·queued·not_found·near·skipped. */
+  voiceReq: { data: null, error: null, filter: 'all', open: {} },
   /** 서버 통계 (§22.6 `GET /stats/server`). `{available:false}` 도 그대로 담는다. */
   serverStats: null,
   /** 차트 관리 (§15.5). */
@@ -5168,6 +5172,322 @@ function sectionOwner() {
   return body;
 }
 
+/* ═══════════════════════════ 섹션 · 최근 음성 요청 ═══════════════════════════
+ * 상용 챗봇 대화 화면처럼 — 왼쪽은 말한 사람(아바타·이름·들은 말), 그 아래 접을 수 있는 「생각」
+ * (호출어 판정 → 의도 → 다시 받아쓰기 → AI 추론), 오른쪽은 음악봇의 대답(담은 곡 카드·못 찾음·넘김)과
+ * 채팅 알림을 어디에 보냈는지. 받아쓴 글은 서버가 「받아쓰기 디버그 기록」을 켠 서버만 준다.
+ * 섹션이 보이는 동안 8초마다 가볍게 다시 받는다(새 요청이 아래에 붙는다).
+ */
+
+const VREQ_POLL_MS = 8000;
+const VREQ_FILTERS = [
+  { value: 'all', label: '전체' },
+  { value: 'queued', label: '🎵 담음' },
+  { value: 'not_found', label: '🔎 못 찾음' },
+  { value: 'skipped', label: '⏭ 넘김' },
+  { value: 'near', label: '👂 안 잡힘' },
+];
+const VREQ_INTENT = { play: '곡 담기', skip: '넘기기', stop: '멈추기', ask_title: '곡명 없이 부름', not_command: '명령 아님' };
+const VREQ_PLAN_KIND = { song: '곡을 말함', recommend: '추천 요청', unclear: '무엇인지 모름' };
+const VREQ_CONF = { high: '확신 높음', medium: '확신 보통', low: '확신 낮음' };
+
+function sectionVoiceRequests() {
+  const body = h('div', { class: 'sec__body vreq' });
+  const bar = h('div', { class: 'vreq__bar' });
+  const thread = h('div', { class: 'vreq__thread', role: 'log', 'aria-live': 'polite', 'aria-label': '최근 음성 요청' });
+  body.append(bar, thread);
+
+  let stuckToBottom = true;
+  thread.addEventListener('scroll', () => {
+    stuckToBottom = thread.scrollHeight - thread.scrollTop - thread.clientHeight < 48;
+  });
+
+  const paint = () => {
+    paintVoiceBar(bar, paint);
+    const before = thread.scrollTop;
+    paintVoiceThread(thread);
+    if (stuckToBottom) thread.scrollTop = thread.scrollHeight;
+    else thread.scrollTop = before;
+  };
+
+  let alive = true;
+  let timer = null;
+  const load = async () => {
+    try {
+      const data = await api('/admin/voice-requests');
+      const last = (list) => (list && list.length ? list[list.length - 1].id : null);
+      const changed = !S.voiceReq.data || last(S.voiceReq.data.entries) !== last(data.entries)
+        || S.voiceReq.data.debugTranscripts !== data.debugTranscripts || S.voiceReq.error;
+      S.voiceReq.data = data;
+      S.voiceReq.error = null;
+      if (alive && changed) paint();
+    } catch (error) {
+      S.voiceReq.error = error.message;
+      if (alive) paint();
+    }
+    if (alive && !document.hidden) timer = setTimeout(load, VREQ_POLL_MS);
+    else if (alive) timer = setTimeout(load, VREQ_POLL_MS * 4);
+  };
+  paint();
+  load();
+  body._cleanup = () => { alive = false; clearTimeout(timer); };
+  return body;
+}
+
+function paintVoiceBar(bar, repaint) {
+  const data = S.voiceReq.data;
+  const chips = h('div', { class: 'vreq__filters', role: 'group', 'aria-label': '결과로 거르기' },
+    ...VREQ_FILTERS.map((filter) => h('button', {
+      class: 'kindchip' + (S.voiceReq.filter === filter.value ? ' is-on' : ''), type: 'button',
+      'aria-pressed': S.voiceReq.filter === filter.value ? 'true' : 'false',
+      onclick: () => { S.voiceReq.filter = filter.value; repaint(); },
+    }, filter.label)));
+  const debugOn = data && data.debugTranscripts;
+  const pill = data ? h('button', {
+    class: 'vreq__pill' + (debugOn ? ' is-on' : ''), type: 'button',
+    'data-tip': debugOn
+      ? '받아쓴 글을 최근 50건·24시간만 남기고 있어요. 권한 → 「헤이 음악봇」에서 끌 수 있어요.'
+      : '받아쓴 글은 남기지 않아요. 권한 → 「헤이 음악봇」 → 받아쓰기 디버그 기록을 켜면 보여요.',
+    onclick: () => goSection('perms'),
+  }, debugOn ? '📝 받아쓰기 디버그 기록 켜짐' : '🔒 디버그 기록 꺼짐 — 받아쓴 글 숨김') : null;
+  const live = h('span', { class: 'vreq__live', 'aria-hidden': 'true' }, h('i'), '자동 갱신');
+  bar.replaceChildren(chips, h('div', { class: 'vreq__barend' }, live, pill));
+  tooltip(bar);
+}
+
+function vreqMatches(entry, filter) {
+  if (filter === 'all') return true;
+  if (filter === 'near') return entry.kind === 'near';
+  const kind = entry.result && entry.result.kind;
+  return kind === filter;
+}
+
+function paintVoiceThread(thread) {
+  const { data, error } = S.voiceReq;
+  if (!data && !error) {
+    thread.replaceChildren(h('div', { class: 'skel', style: 'height:160px' }));
+    return;
+  }
+  if (!data) {
+    thread.replaceChildren(h('p', { class: 'hint' }, `음성 요청 기록을 못 불러왔어요 — ${error}`));
+    return;
+  }
+  const entries = (data.entries || []).filter((entry) => vreqMatches(entry, S.voiceReq.filter));
+  if (!entries.length) {
+    thread.replaceChildren(h('div', { class: 'vreq__empty' },
+      h('div', { class: 'vreq__emptyicon' }, '🎙'),
+      h('p', null, S.voiceReq.filter === 'all'
+        ? '아직 음성 요청이 없어요. 음성 채널에서 「헤이 음악봇 ○○ 틀어줘」라고 말하면 여기에 대화처럼 쌓여요.'
+        : '이 조건에 맞는 요청이 없어요.')));
+    return;
+  }
+  const nodes = [];
+  let lastDay = null;
+  for (const entry of entries) {
+    const when = new Date((entry.ts || 0) * 1000);
+    const day = when.toLocaleDateString('ko-KR', { month: 'long', day: 'numeric', weekday: 'short' });
+    if (day !== lastDay) {
+      nodes.push(h('div', { class: 'vreq__day' }, h('span', null, day)));
+      lastDay = day;
+    }
+    nodes.push(voiceTurn(entry, data));
+  }
+  if (S.voiceReq.error) nodes.push(h('p', { class: 'hint' }, `새로 받지 못했어요 — ${S.voiceReq.error}`));
+  thread.replaceChildren(...nodes);
+  tooltip(thread);
+}
+
+function vreqAvatar(url, name, cls) {
+  const letter = (name || '?').trim().charAt(0) || '?';
+  if (!url) return h('div', { class: `vreq__avatar ${cls || ''}`, 'aria-hidden': 'true' }, letter);
+  return h('img', {
+    class: `vreq__avatar ${cls || ''}`, src: url, alt: '', loading: 'lazy', referrerpolicy: 'no-referrer',
+    onerror: (event) => { event.target.replaceWith(h('div', { class: `vreq__avatar ${cls || ''}`, 'aria-hidden': 'true' }, letter)); },
+  });
+}
+
+function vreqClock(entry) {
+  const when = new Date((entry.ts || 0) * 1000);
+  return when.toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+}
+
+function voiceTurn(entry, data) {
+  const name = entry.userName || (entry.user ? `사용자 ${String(entry.user).slice(-4)}` : '알 수 없음');
+  const transcript = entry.transcript || null;
+  const near = entry.kind === 'near';
+
+  // ── 왼쪽: 말한 사람 ──
+  let said;
+  if (transcript && transcript.text) {
+    said = h('p', { class: 'vreq__said' }, transcript.text);
+  } else if (data.debugTranscripts) {
+    said = h('p', { class: 'vreq__said is-muted' }, '받아쓴 글이 없어요(디버그 기록을 켜기 전 요청이거나 24시간이 지났어요).');
+  } else {
+    said = h('p', { class: 'vreq__said is-muted' }, '🔒 받아쓴 글은 디버그 기록이 켜져 있을 때만 보여요.');
+  }
+  const altLine = transcript && transcript.alt
+    ? h('p', { class: 'vreq__alt' }, h('span', { class: 'vreq__tag' }, '다시 받아쓰기'), transcript.alt)
+    : null;
+  const user = h('div', { class: 'vreq__row vreq__row--user' },
+    vreqAvatar(entry.avatarUrl, name),
+    h('div', { class: 'vreq__col' },
+      h('div', { class: 'vreq__meta' }, h('b', null, name), h('time', null, vreqClock(entry))),
+      h('div', { class: 'vreq__bubble vreq__bubble--user' + (near ? ' is-near' : '') }, said, altLine),
+      voiceThinking(entry),
+    ),
+  );
+  if (near) return h('article', { class: 'vreq__turn' }, user);
+
+  // ── 오른쪽: 음악봇 ──
+  const bot = data.bot || {};
+  const reply = h('div', { class: 'vreq__row vreq__row--bot' },
+    h('div', { class: 'vreq__col' },
+      h('div', { class: 'vreq__meta vreq__meta--bot' }, h('b', null, bot.name || '음악봇')),
+      h('div', { class: 'vreq__bubble vreq__bubble--bot' }, voiceReply(entry)),
+      voiceNoticeLine(entry),
+    ),
+    vreqAvatar(bot.avatarUrl, bot.name || '음', 'vreq__avatar--bot'),
+  );
+  return h('article', { class: 'vreq__turn' }, user, reply);
+}
+
+function vreqSecs(ms) {
+  return ms == null ? null : `${(Number(ms) / 1000).toFixed(1)}초`;
+}
+
+/** 접을 수 있는 「생각」 — 호출어 판정 → 의도 → 다시 받아쓰기 → AI 추론. */
+function voiceThinking(entry) {
+  const steps = [];
+  const wake = entry.wake || {};
+  steps.push(vreqStep(wake.caught ? '✅' : '👂', '호출어',
+    wake.caught ? '잡힘' : '안 잡힘',
+    wake.note || null));
+  if (entry.kind === 'near') {
+    return vreqThink(entry, steps, `음악봇을 부른 것 같지만 안 잡혔어요 · 받아쓰기 ${vreqSecs(entry.sttMs) || '-'}`);
+  }
+  steps.push(vreqStep('🧭', '의도', VREQ_INTENT[entry.intent] || entry.intent || '-', null));
+  const re = entry.retitle;
+  if (re) {
+    const lang = re.language ? `${re.language} · 확률 ${Number(re.prob || 0).toFixed(2)}` : (re.why || '');
+    steps.push(vreqStep('🈂', '곡명 다시 받아쓰기', re.used ? 'AI 힌트로 씀' : '안 씀',
+      [lang, vreqSecs(re.ms)].filter(Boolean).join(' · ')));
+  }
+  const ai = entry.ai;
+  if (ai) steps.push(...vreqAiSteps(ai));
+  const took = vreqSecs((entry.sttMs || 0) + (entry.handleMs || 0));
+  const head = entry.intent === 'play' && ai && ai.mode === 'ai'
+    ? `생각했어요 · ${took}`
+    : `처리 과정 · ${took}`;
+  return vreqThink(entry, steps, head);
+}
+
+function vreqThink(entry, steps, label) {
+  const open = Boolean(S.voiceReq.open[entry.id]);
+  return h('details', {
+    class: 'vreq__think', open,
+    ontoggle: (event) => { S.voiceReq.open[entry.id] = event.target.open; },
+  },
+    h('summary', null, h('span', { class: 'vreq__spark', 'aria-hidden': 'true' }, '✦'), label),
+    h('ol', { class: 'vreq__steps' }, ...steps));
+}
+
+function vreqStep(icon, title, value, detail) {
+  return h('li', { class: 'vreq__step' },
+    h('span', { class: 'vreq__stepicon', 'aria-hidden': 'true' }, icon),
+    h('div', null,
+      h('div', { class: 'vreq__steptitle' }, h('b', null, title), value ? h('span', null, value) : null),
+      detail ? (typeof detail === 'string' ? h('div', { class: 'vreq__stepdetail' }, detail) : detail) : null,
+    ));
+}
+
+function vreqAiSteps(ai) {
+  if (ai.mode === 'plain') return [vreqStep('🔍', 'AI 곡 추론', '꺼짐', '받아쓴 말 그대로 검색했어요')];
+  if (ai.mode === 'budget') return [vreqStep('🔍', 'AI 곡 추론', '오늘 상한', '받아쓴 말 그대로 검색했어요')];
+  if (ai.mode !== 'ai') return [];
+  const out = [];
+  const stages = (ai.stages || []).map(([name, ms]) => `${name} ${vreqSecs(ms)}`).join(' → ');
+  if (ai.plan) {
+    out.push(vreqStep('🧠', 'AI 계획', `${VREQ_PLAN_KIND[ai.plan.kind] || ai.plan.kind}${ai.plan.label ? ` — ${ai.plan.label}` : ''}`,
+      [VREQ_CONF[ai.plan.confidence] || '', ai.detail && ai.detail.queries && ai.detail.queries.length
+        ? `검색어: ${ai.detail.queries.join(' · ')}` : ''].filter(Boolean).join(' · ')));
+  }
+  if (ai.candidates && ai.candidates.length) {
+    out.push(vreqStep('📋', '후보', `${ai.candidates.length}개`,
+      h('ul', { class: 'vreq__cands' }, ...ai.candidates.map((title) => h('li', {
+        class: ai.title && title === ai.title ? 'is-picked' : null,
+      }, title)))));
+  }
+  const verdict = {
+    picked: ['🎯', ai.confident === false ? '골랐어요 (확신 낮음)' : '골랐어요'],
+    no_match: ['🚫', '맞는 후보 없음'],
+    unclear: ['❓', '무엇인지 모름'],
+    long_only: ['⏱', '긴 모음 영상뿐'],
+    fallback: ['↩', '원래 검색으로'],
+    off: ['🔍', '꺼짐'],
+  }[ai.outcome] || ['•', ai.outcome];
+  const why = [];
+  if (ai.title) why.push(ai.title);
+  if (ai.fallbackReason) why.push(ai.fallbackReason);
+  if (ai.baseline && ai.baseline.title) why.push(`→ ${ai.baseline.title}`);
+  if (ai.detail && ai.detail.reason) why.push(`이유: ${ai.detail.reason}`);
+  if (ai.detail && ai.detail.note) why.push(`말: ${ai.detail.note}`);
+  out.push(vreqStep(verdict[0], 'AI 판단', verdict[1], why.join(' · ') || null));
+  out.push(vreqStep('⏱', '걸린 시간', vreqSecs(ai.elapsedMs),
+    [stages, ai.calls ? `Claude ${ai.calls}회` : '', ai.costUsd ? `$${Number(ai.costUsd).toFixed(5)}` : ''].filter(Boolean).join(' · ')));
+  return out;
+}
+
+function vreqFmtLen(seconds) {
+  if (!seconds) return null;
+  return fmtTime(Number(seconds));
+}
+
+function voiceReply(entry) {
+  const result = entry.result || {};
+  if (result.kind === 'queued' || result.kind === 'skipped') {
+    const thumb = result.youtubeId
+      ? h('img', {
+        class: 'vreq__thumb', loading: 'lazy', alt: '', src: `https://i.ytimg.com/vi/${encodeURIComponent(result.youtubeId)}/mqdefault.jpg`,
+        onerror: (event) => { event.target.replaceWith(h('div', { class: 'vreq__thumb vreq__thumb--ph', 'aria-hidden': 'true' }, '♪')); },
+      })
+      : h('div', { class: 'vreq__thumb vreq__thumb--ph', 'aria-hidden': 'true' }, '♪');
+    const title = result.url
+      ? h('a', { class: 'vreq__title', href: result.url, target: '_blank', rel: 'noopener noreferrer' }, result.title || '제목 없음')
+      : h('span', { class: 'vreq__title' }, result.title || '제목 없음');
+    const sub = [
+      result.kind === 'queued' ? (result.position ? `대기열 ${result.position}번째` : '대기열에 담음') : '이 곡을 넘겼어요',
+      vreqFmtLen(result.seconds),
+      result.note || null,
+    ].filter(Boolean).join(' · ');
+    return h('div', null,
+      h('p', { class: 'vreq__lead' }, result.kind === 'queued' ? '🎵 담았어요' : '⏭ 넘겼어요'),
+      h('div', { class: 'vreq__card' }, thumb, h('div', { class: 'vreq__cardtext' }, title, h('span', { class: 'vreq__sub' }, sub))));
+  }
+  if (result.kind === 'not_found') {
+    return h('div', null, h('p', { class: 'vreq__lead' }, '🔎 못 찾았어요'), h('p', { class: 'vreq__why' }, result.why || ''));
+  }
+  if (result.kind === 'hint') {
+    return h('div', null, h('p', { class: 'vreq__lead' }, '💡 안내했어요'), h('p', { class: 'vreq__why' }, result.why || ''));
+  }
+  if (result.kind === 'dropped') {
+    return h('div', null, h('p', { class: 'vreq__lead' }, '⏸ 그냥 넘어갔어요'), h('p', { class: 'vreq__why' }, result.why || ''));
+  }
+  if (result.kind === 'error') {
+    return h('div', null, h('p', { class: 'vreq__lead' }, '⚠ 담지 못했어요'), h('p', { class: 'vreq__why' }, result.why || ''));
+  }
+  return h('p', { class: 'vreq__why' }, '대답 기록이 없어요.');
+}
+
+function voiceNoticeLine(entry) {
+  const notice = entry.notice;
+  if (!notice) return null;
+  if (notice.cooldown) return h('p', { class: 'vreq__notice' }, '💬 같은 사람에게 방금 알려서 채팅 알림은 건너뛰었어요');
+  if (!notice.sent) return h('p', { class: 'vreq__notice is-bad' }, '⚠ 채팅 알림을 못 보냈어요(권한·채널 확인)');
+  const kind = notice.voiceChat ? '음성 채널 채팅' : '재생 안내 채널';
+  const where = notice.channelName ? `#${notice.channelName} (${kind})` : kind;
+  return h('p', { class: 'vreq__notice' }, `💬 ${where}에 알렸어요`);
+}
+
 /* ═══════════════════════════ 섹션 셸 · 저장 ═══════════════════════════ */
 
 const SECTION_RENDER = {
@@ -5178,6 +5498,7 @@ const SECTION_RENDER = {
   chat: sectionChat,
   blocked: sectionBlocked,
   audit: sectionAudit,
+  voice: sectionVoiceRequests,
   diag: sectionDiag,
   owner: sectionOwner,
 };
