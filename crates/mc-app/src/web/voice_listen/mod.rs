@@ -578,7 +578,7 @@ impl Hub {
                 let app = self.state.app.clone();
                 let guild_id = session.guild_id;
                 tokio::spawn(async move {
-                    notice(
+                    notice_here(
                         &app,
                         guild_id,
                         channel,
@@ -1128,32 +1128,67 @@ async fn refresher(hub: Arc<Hub>) {
     }
 }
 
-/// 음성 채널 자체의 채팅에 남긴다(그 방 사람이 바로 본다). 못 쓰면 마지막 명령 채널로.
+/// 음성 곡 담기 결과(🎵·🔎·⏭·🎙 안내)를 채팅에 남긴다. **재생 안내가 가는 채널(마지막 슬래시 명령 채널, DB 에 기억)**
+/// 먼저, 없거나 실패하면 음성 채널 내장 채팅. 둘 다 실패하면 로그에 남긴다.
+/// (2026-12-17: 음성 채널 채팅에만 보내서 늘 보던 「명령어용」 채널에서는 안 보였다.)
 async fn notice(app: &Arc<crate::app::App>, guild_id: u64, voice_channel: u64, text: &str) {
+    let targets = notice_targets(app.announce_channel(guild_id), voice_channel);
+    send_notice(app, guild_id, &targets, text).await;
+}
+
+/// 「이 음성 채널에서 듣고 있어요」처럼 그 음성 채널 이야기는 음성 채널 채팅 먼저.
+async fn notice_here(app: &Arc<crate::app::App>, guild_id: u64, voice_channel: u64, text: &str) {
+    let mut targets = vec![voice_channel];
+    targets.extend(app.announce_channel(guild_id).filter(|c| *c != voice_channel));
+    send_notice(app, guild_id, &targets, text).await;
+}
+
+/// 보낼 채널 순서 — 알림 채널, 그다음 음성 채널 채팅(같으면 한 번).
+fn notice_targets(announce: Option<u64>, voice_channel: u64) -> Vec<u64> {
+    let mut targets: Vec<u64> = announce.into_iter().collect();
+    if voice_channel != 0 && !targets.contains(&voice_channel) {
+        targets.push(voice_channel);
+    }
+    targets
+}
+
+async fn send_notice(app: &Arc<crate::app::App>, guild_id: u64, targets: &[u64], text: &str) {
     let Some(http) = app.http.get() else { return };
-    let message = || {
-        serenity::builder::CreateMessage::new()
+    let mut failures = Vec::new();
+    for &channel in targets {
+        let message = serenity::builder::CreateMessage::new()
             .content(text)
-            .allowed_mentions(serenity::builder::CreateAllowedMentions::new())
-    };
-    if serenity::model::id::ChannelId::new(voice_channel)
-        .send_message(http, message())
-        .await
-        .is_ok()
-    {
-        return;
+            .allowed_mentions(serenity::builder::CreateAllowedMentions::new());
+        match serenity::model::id::ChannelId::new(channel)
+            .send_message(http, message)
+            .await
+        {
+            Ok(_) => {
+                if !failures.is_empty() {
+                    app.log.warn(
+                        "VoiceListen",
+                        &format!(
+                            "Chat notice in guild {guild_id} fell back to channel {channel} ({}).",
+                            failures.join("; ")
+                        ),
+                    );
+                }
+                return;
+            }
+            Err(error) => failures.push(format!("channel {channel}: {error}")),
+        }
     }
-    let fallback = app
-        .announce_channels
-        .lock()
-        .unwrap()
-        .get(&guild_id)
-        .copied();
-    if let Some(channel) = fallback {
-        let _ = serenity::model::id::ChannelId::new(channel)
-            .send_message(http, message())
-            .await;
-    }
+    app.log.warn(
+        "VoiceListen",
+        &format!(
+            "Chat notice in guild {guild_id} not sent ({}).",
+            if failures.is_empty() {
+                "no channel".to_string()
+            } else {
+                failures.join("; ")
+            }
+        ),
+    );
 }
 
 /// 채팅 알림에 넣는 「들은 말」 — 40자까지, 줄바꿈·백틱 없이.
@@ -1289,6 +1324,14 @@ mod tests {
     }
 
     /// 담기·못 찾음 채팅 알림 문구(2026-12-17 오너 요청) — 들은 말은 40자·한 줄로.
+    #[test]
+    fn notice_goes_to_the_announce_channel_first() {
+        assert_eq!(notice_targets(Some(10), 20), vec![10, 20]);
+        assert_eq!(notice_targets(Some(20), 20), vec![20]);
+        assert_eq!(notice_targets(None, 20), vec![20]);
+        assert!(notice_targets(None, 0).is_empty());
+    }
+
     #[test]
     fn chat_notices() {
         assert_eq!(

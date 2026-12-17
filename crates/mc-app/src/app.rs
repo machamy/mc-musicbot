@@ -317,6 +317,43 @@ impl App {
     /// 적어 두는 값이라 **추가 쿼리가 0**이고, 누가 따로 알려 주지 않아도 저절로 맞는다.
     /// 화면의 `4820곡 · 정렬은 15초마다`(§18.3)와 카운트다운(§5)도 반드시 이 함수를 거쳐야
     /// 화면과 실제가 어긋나지 않는다.
+    /// 서버의 알림 채널(마지막 슬래시 명령 채널 = 재생 안내가 가는 곳). 메모리에 없으면 DB 에 남긴 값을 쓴다 —
+    /// 재시작 뒤 아무도 명령을 안 써도 안내가 늘 가던 채널로 간다(2026-12-17: 배포 뒤 음성 알림이 음성 채널 채팅에만 갔다).
+    pub fn announce_channel(&self, guild_id: u64) -> Option<u64> {
+        if let Some(channel) = self.announce_channels.lock().unwrap().get(&guild_id).copied() {
+            return Some(channel);
+        }
+        let channel = self
+            .db
+            .get_setting_json(&announce_key(guild_id))
+            .and_then(|json| json.trim().parse::<u64>().ok())
+            .filter(|channel| *channel != 0)?;
+        self.announce_channels
+            .lock()
+            .unwrap()
+            .insert(guild_id, channel);
+        Some(channel)
+    }
+
+    /// 알림 채널 기억(메모리 + DB). 바뀔 때만 DB 에 쓴다.
+    pub fn set_announce_channel(&self, guild_id: u64, channel: u64) {
+        let previous = self
+            .announce_channels
+            .lock()
+            .unwrap()
+            .insert(guild_id, channel);
+        if previous != Some(channel) {
+            self.db
+                .set_setting_json(&announce_key(guild_id), &channel.to_string());
+        }
+    }
+
+    /// 서버에서 쫓겨났을 때 — 기억한 알림 채널을 지운다.
+    pub fn forget_announce_channel(&self, guild_id: u64) {
+        self.announce_channels.lock().unwrap().remove(&guild_id);
+        self.db.set_setting_json(&announce_key(guild_id), "0");
+    }
+
     pub fn queue_sort_interval(&self, guild_id: u64) -> Duration {
         self.player.sort_interval(guild_id)
     }
@@ -477,6 +514,10 @@ static PUBLIC_BASE_URL: OnceLock<String> = OnceLock::new();
 /// **판정이 한 군데여야 한다.** 화면이 보여 주는 값과 실제로 도는 값이 갈라지면
 /// "설정은 나가기인데 안 나간다" 같은 신고가 들어오고 원인을 못 찾는다.
 /// 리모컨 화면, 운영 패널, 음성 감시 루프가 전부 이 함수를 부른다.
+fn announce_key(guild_id: u64) -> String {
+    format!("announce_channel:{guild_id}")
+}
+
 pub fn empty_voice_rule(app: &App, guild_id: u64) -> crate::remote::EmptyVoiceRule {
     let global = app.db.load_global_settings();
     if global.empty_voice_forced {

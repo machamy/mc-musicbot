@@ -1587,15 +1587,21 @@ impl VoiceHost for AppVoiceHost {
 /// 알림 채널이 기록돼 있으면 한 줄 남긴다. 멘션은 보이되 알림(핑)은 울리지 않게 한다.
 async fn announce(app: &Arc<crate::app::App>, guild_id: u64, user_id: u64, title: &str) {
     let Some(http) = app.http.get() else { return };
-    let Some(channel) = app.announce_channels.lock().unwrap().get(&guild_id).copied() else {
+    let Some(channel) = app.announce_channel(guild_id) else {
         return;
     };
     let message = serenity::builder::CreateMessage::new()
         .content(format!("🎵 <@{user_id}> 음성 요청: {title}"))
         .allowed_mentions(serenity::builder::CreateAllowedMentions::new());
-    let _ = serenity::model::id::ChannelId::new(channel)
+    if let Err(error) = serenity::model::id::ChannelId::new(channel)
         .send_message(http, message)
-        .await;
+        .await
+    {
+        app.log.warn(
+            "VoiceApi",
+            &format!("Chat notice in guild {guild_id} not sent (channel {channel}: {error})."),
+        );
+    }
 }
 
 // ───────────────────────── 리스너 ─────────────────────────

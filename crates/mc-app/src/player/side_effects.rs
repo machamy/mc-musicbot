@@ -41,12 +41,8 @@ impl Drop for InflightGuard {
 /// announce_now_playing 설정과 무관하게 항상 보낸다(오류/복구 통지이므로).
 pub async fn announce_text(app: &Arc<App>, guild_id: u64, content: &str) {
     let Some(http) = app.http.get() else { return };
-    let channel_id = {
-        let map = app.announce_channels.lock().unwrap();
-        match map.get(&guild_id) {
-            Some(c) => *c,
-            None => return,
-        }
+    let Some(channel_id) = app.announce_channel(guild_id) else {
+        return;
     };
     let builder = serenity::builder::CreateMessage::new().content(content);
     let _ = serenity::model::id::ChannelId::new(channel_id)
@@ -667,12 +663,8 @@ async fn announce_now_playing(app: Arc<App>, guild_id: u64, item: QueueItem) {
         return;
     }
     let Some(http) = app.http.get() else { return };
-    let channel_id = {
-        let map = app.announce_channels.lock().unwrap();
-        match map.get(&guild_id) {
-            Some(c) => *c,
-            None => return,
-        }
+    let Some(channel_id) = app.announce_channel(guild_id) else {
+        return;
     };
     // 서버마다 고른다 (§25). 기본은 갱신 — 곡마다 새 글을 쌓으면 채널이 금방 도배된다.
     let mode = app.remote.load_guild_settings(guild_id).now_playing_mode;

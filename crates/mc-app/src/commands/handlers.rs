@@ -899,10 +899,7 @@ pub async fn handle_command(app: Arc<App>, ctx: Context, cmd: CommandInteraction
     );
 
     // 알림 대상 채널 기억.
-    {
-        let mut map = app.announce_channels.lock().unwrap();
-        map.insert(guild_id, cmd.channel_id.get());
-    }
+    app.set_announce_channel(guild_id, cmd.channel_id.get());
 
     // 3초 내 defer (다운로드 등 긴 작업 대비).
     // `/리모컨` 은 응답 전체가 "나만 보임"이어야 하므로 대기 표시부터 ephemeral 로 연다.
