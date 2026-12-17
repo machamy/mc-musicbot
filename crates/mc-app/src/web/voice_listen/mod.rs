@@ -57,6 +57,8 @@ const PER_GUILD_PENDING: usize = 2;
 const PER_USER_PER_MINUTE: usize = 12;
 const NOTICE_COOLDOWN: Duration = Duration::from_secs(30);
 const QUEUE_CAPACITY: usize = 16;
+/// 음성 넘기기 사이 최소 간격 — 여러 사람이 동시에 「넘겨」라고 해도 한 곡만.
+const SKIP_COOLDOWN: Duration = Duration::from_secs(4);
 
 // ───────────────────────── 음성 비서 기억 ─────────────────────────
 
@@ -200,6 +202,8 @@ struct Inner {
     wake_words: Vec<String>,
     user_hits: HashMap<u64, VecDeque<Instant>>,
     notices: HashMap<u64, Instant>,
+    /// 마지막 음성 넘기기 — 같은 말을 두 사람이 해도 한 곡만 넘긴다.
+    last_skip: Option<Instant>,
     counters: Counters,
 }
 
@@ -247,6 +251,7 @@ impl Session {
                 wake_words: Vec::new(),
                 user_hits: HashMap::new(),
                 notices: HashMap::new(),
+                last_skip: None,
                 counters: Counters::default(),
             }),
         }
@@ -751,6 +756,7 @@ impl Hub {
                     intent::Intent::Play(_) => "play",
                     intent::Intent::AskTitle => "ask_title",
                     intent::Intent::Stop => "stop",
+                    intent::Intent::Skip => "skip",
                     intent::Intent::NotCommand => "not_command",
                 }
             ),
@@ -785,12 +791,62 @@ impl Hub {
                     &session,
                     job.user_id,
                     job.channel_id,
-                    "멈추기·넘기기는 아직 음성으로 못 해요. 리모컨이나 디스코드 명령을 써 주세요.",
+                    "멈추기는 아직 음성으로 못 해요. 리모컨이나 디스코드 명령을 써 주세요. (넘기기는 「헤이 음악봇 넘겨줘」)",
                 )
                 .await;
             }
+            intent::Intent::Skip => self.skip(&session, &meta).await,
             intent::Intent::NotCommand => {}
         }
+    }
+
+    /// 「헤이 음악봇 넘겨줘」 — 디스코드 `/스킵`과 같은 길(`player.skip` → `settle_manual_skip`).
+    /// 말한 사람은 이미 봇과 같은 채널에 있고 음성 곡 담기 권한이 있다(틱에서 거름) — `/스킵`이 보는 것과 같다.
+    /// 두 사람이 동시에 말해 두 곡이 넘어가지 않게, 서버마다 [`SKIP_COOLDOWN`] 안의 두 번째 넘기기는 버린다.
+    async fn skip(self: &Arc<Self>, session: &Arc<Session>, job: &JobMeta) {
+        if !self.still_valid(session, job) {
+            session.inner.lock().unwrap().counters.dropped_cancelled += 1;
+            return;
+        }
+        {
+            let mut inner = session.inner.lock().unwrap();
+            if inner
+                .last_skip
+                .is_some_and(|at| at.elapsed() < SKIP_COOLDOWN)
+            {
+                return;
+            }
+            inner.last_skip = Some(Instant::now());
+        }
+        let app = &self.state.app;
+        let before = app.player.get_state(job.guild_id).await;
+        let Some(current) = before.current_item else {
+            self.notice_user(
+                session,
+                job.user_id,
+                job.channel_id,
+                "지금 넘길 곡이 없어요.",
+            )
+            .await;
+            return;
+        };
+        app.player.skip(job.guild_id).await;
+        crate::commands::handlers::settle_manual_skip(app, job.guild_id).await;
+        app.log.info(
+            "VoiceListen",
+            &format!("Direct voice skip in guild {}.", job.guild_id),
+        );
+        notice(
+            app,
+            job.guild_id,
+            job.channel_id,
+            &format!(
+                "⏭ <@{}> 음성으로 넘겼어요: {}",
+                job.user_id,
+                current.track.display_title()
+            ),
+        )
+        .await;
     }
 
     /// `heard` 는 받아쓴 말 중 **호출어 뒤** 요청 부분 — AI 곡 추론 입력으로만 쓰고 로그에는 남기지 않는다(`direct`).

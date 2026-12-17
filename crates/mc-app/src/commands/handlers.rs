@@ -728,7 +728,7 @@ async fn respond_queue_summary(
     let _ = cmd.create_followup(&ctx.http, followup).await;
 }
 
-async fn settle_manual_skip(app: &Arc<App>, guild_id: u64) {
+pub(crate) async fn settle_manual_skip(app: &Arc<App>, guild_id: u64) {
     // 스킵된 곡의 오디오를 즉시 중단.
     app.coordinator.cancel_current(guild_id).await;
     let state = app.player.get_state(guild_id).await;

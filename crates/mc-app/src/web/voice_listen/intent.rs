@@ -401,6 +401,7 @@ pub fn decide(text: &str, words: &[String]) -> Decision {
             Intent::Play(q) => format!("곡 담기 '{}'", q.chars().take(30).collect::<String>()),
             Intent::AskTitle => "곡명 없음(되묻기)".into(),
             Intent::Stop => "멈춤 말(안내)".into(),
+            Intent::Skip => "넘기기".into(),
             Intent::NotCommand => format!("명령 아님({why})"),
         };
         let note = if !take && play_only {
@@ -481,6 +482,8 @@ pub enum Intent {
     AskTitle,
     /// "그만 틀어"·"꺼 줘" — 멈추기는 여기서 못 한다(음악봇 명령으로)
     Stop,
+    /// "넘겨 줘"·"스킵"·"다음 곡" — 지금 곡을 건너뛴다(음악봇 직접 듣기만 처리, 디스코드 `/스킵`과 같은 길)
+    Skip,
     /// 명령이 아닌 말("헤이 음악봇 좋더라") — 무시하고 원래 흐름(캐릭터 호출어)으로
     NotCommand,
 }
@@ -547,6 +550,50 @@ const GENERIC: [&str; 40] = [
 const STOP_WORDS: [&str; 10] = [
     "그만", "멈춰", "멈추", "정지", "중지", "스톱", "꺼", "끄고", "끄기", "끄자",
 ];
+/// 넘기기로 보는 말 — 낱말이 이것으로 시작하면("넘겨 줘", "넘기자", "넘어가") 지금 곡을 건너뛴다
+const SKIP_WORDS: [&str; 3] = ["넘겨", "넘기", "넘어가"];
+/// 띄어쓰기를 뺀 말 어디에 있어도 넘기기("건너 뛰어줘", "스킵해 줘", "skip")
+const SKIP_ANYWHERE: [&str; 4] = ["건너뛰", "건너띄", "스킵", "skip"];
+/// "다음 곡"처럼 이것만(+ 틀어줘) 말하면 넘기기. "다음 곡 밤편지 틀어줘"는 곡 담기
+const SKIP_NEXT: [&str; 12] = [
+    "다음",
+    "다음곡",
+    "다음노래",
+    "다음음악",
+    "다음거",
+    "다음꺼",
+    "다음으로",
+    "다음곡으로",
+    "다음노래로",
+    "다음곡으로가",
+    "다음곡으로가줘",
+    "다음으로가줘",
+];
+
+/// 넘기기 말인가 — 정지·부정·물음을 거른 뒤에 본다(`words` 는 문장부호를 뺀 낱말).
+fn is_skip(rest: &str, words: &[String]) -> bool {
+    let joined = words.concat().to_lowercase();
+    if words
+        .iter()
+        .any(|w| SKIP_WORDS.iter().any(|s| w.starts_with(s)))
+        || SKIP_ANYWHERE.iter().any(|s| joined.contains(s))
+        || SKIP_NEXT.contains(&joined.as_str())
+    {
+        return true;
+    }
+    // "다음 곡 틀어줘" — 동사 앞이 "다음 곡"뿐일 때만
+    verb_regex().captures(rest).is_some_and(|c| {
+        let q: String = c
+            .name("q")
+            .map(|m| m.as_str())
+            .unwrap_or("")
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect();
+        SKIP_NEXT.contains(&q.as_str())
+    })
+}
+
 /// 부정 — 낱말 그대로("안", "말고", "마", "못")면 곡 요청이 아니다("밤편지 말고 …", "안 틀어도 돼")
 const NEGATIONS: [&str; 6] = ["안", "말고", "마", "말아", "못", "하지마"];
 
@@ -578,7 +625,10 @@ fn parse_play_why(rest: &str) -> (Intent, &'static str) {
     {
         return (Intent::Stop, "정지 말");
     }
-    if words.iter().any(|w| NEGATIONS.contains(&w.as_str())) {
+    if words
+        .iter()
+        .any(|w| NEGATIONS.contains(&w.as_str()) || w.ends_with("지마") || w.ends_with("지말아"))
+    {
         return (Intent::NotCommand, "부정 말");
     }
     // 물음은 명령이 아니다("내 목소리 들려?", "밤편지 틀어 줄래?")
@@ -587,6 +637,9 @@ fn parse_play_why(rest: &str) -> (Intent, &'static str) {
         .ends_with(['?', '？'])
     {
         return (Intent::NotCommand, "물음");
+    }
+    if is_skip(rest, &words) {
+        return (Intent::Skip, "넘기기 말");
     }
     let Some(c) = verb_regex().captures(rest) else {
         return (Intent::NotCommand, "끝에 명령 동사 없음");
@@ -711,7 +764,6 @@ mod tests {
             "그 노래 틀어 줘",
             "아무거나 틀어",
             "내 목소리 들려줘",
-            "다음 곡 틀어줘",
         ] {
             assert_eq!(parse_play(rest), Intent::AskTitle, "{rest}");
         }
@@ -753,6 +805,54 @@ mod tests {
         // 200자 한도
         let long = format!("{} 틀어줘", "가".repeat(300));
         assert!(matches!(parse_play(&long), Intent::Play(q) if q.chars().count() == 200));
+    }
+
+    /// 「헤이 음악봇 노래 넘겨줘」 — 넘기기. 정지·부정·물음이 먼저, "다음 곡 ○○ 틀어줘"는 곡 담기(2026-12-17 오너 요청)
+    #[test]
+    fn skip_phrases() {
+        for rest in [
+            "노래 넘겨줘",
+            "넘겨",
+            "넘겨 줘",
+            "이 곡 넘겨주세요",
+            "넘기자",
+            "다음 곡으로 넘어가",
+            "스킵",
+            "스킵해 줘",
+            "Skip",
+            "건너 뛰어줘",
+            "다음 곡",
+            "다음 곡 틀어줘",
+            "다음 노래 틀어 줘.",
+            "다음으로",
+            "다음 곡으로 가줘",
+        ] {
+            assert_eq!(parse_play(rest), Intent::Skip, "{rest}");
+        }
+        for (rest, want) in [
+            ("넘기지 마", Intent::NotCommand),
+            ("넘기지마", Intent::NotCommand),
+            ("이거 넘길까?", Intent::NotCommand),
+            ("다음 곡 뭐야?", Intent::NotCommand),
+            ("그만 넘겨", Intent::Stop),
+            (
+                "다음 곡 밤편지 틀어줘",
+                Intent::Play("다음 곡 밤편지".into()),
+            ),
+            ("밤편지 틀어줘", Intent::Play("밤편지".into())),
+        ] {
+            assert_eq!(parse_play(rest), want, "{rest}");
+        }
+        assert_eq!(
+            decide("헤이 음악봇 노래 넘겨줘", &d()).intent,
+            Some(Intent::Skip)
+        );
+        assert_eq!(
+            decide("헤이 음악봇, 스킵.", &d()).intent,
+            Some(Intent::Skip)
+        );
+        // 헤이 빠진 약한 꼴은 곡 담기만 — 넘기기도 받지 않는다(옆 사람 말로 곡이 넘어가지 않게)
+        assert_eq!(decide("음악봇 넘겨", &d()).intent, None);
     }
 
     /// 음악봇 호출이 캐릭터 쪽 "그만"(is_stop) 판정보다 먼저 — "헤이 음악봇 그만"은 음악봇 의도(멈춤 안내)로 끝나고,
