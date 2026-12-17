@@ -427,6 +427,19 @@ async fn plain_pick_pair(ask: &SongAsk, search: &dyn SongSearch) -> (PlainPick, 
     (any, song)
 }
 
+/// AI 가 곡을 확정하지 못했을 때(unclear·시간 초과)의 원래 검색 — 노래 영상만 남긴 결과로 가고, 없으면 못 찾음.
+fn songs_only(reason: String, song: PlainPick) -> Outcome {
+    match song {
+        PlainPick::NotFound => Outcome::NoMatch {
+            reason: format!("{reason} — 노래 영상 없음"),
+        },
+        song => Outcome::Fallback {
+            reason: format!("{reason} — 노래 영상만"),
+            baseline: song,
+        },
+    }
+}
+
 /// AI 가 가리키는 말이 아닌데 「모르겠다(unclear)」고 답했다는 표시 — 이때는 노래 영상만 남긴 원래 검색으로 가고,
 /// 노래가 없으면 못 찾음으로 끝낸다(오너 결정 2026-12-17).
 const UNCLEAR_REASON: &str = "가리키는 말이 아닌데 되묻기로 답함";
@@ -571,11 +584,10 @@ impl SongInfer {
                 elapsed: started.elapsed(),
             }
         };
-        // 시간이 넘었다 — AI 가 어디까지 왔든 **원래 검색**으로 간다. 고르기 전의 AI 1순위는
-        // 모델이 확인하지 않은 후보라 담지 않는다.
-        let late = |reason: String, baseline: PlainPick| -> Outcome {
-            Outcome::Fallback { reason, baseline }
-        };
+        // 시간이 넘었다 — AI 가 어디까지 왔든 원래 검색으로 간다. 고르기 전의 AI 1순위는
+        // 모델이 확인하지 않은 후보라 담지 않는다. AI 가 곡을 확정하지 못한 것이라 unclear 와 같은 규칙:
+        // **노래 영상만** 남기고, 없으면 못 찾음(오너 규칙 2026-12-17).
+        let late = |reason: String, song: PlainPick| -> Outcome { songs_only(reason, song) };
         let outcome = loop {
             tokio::select! {
                 found = &mut baseline_fut, if baseline.is_none() => {
@@ -599,15 +611,7 @@ impl SongInfer {
                             if reason == UNCLEAR_REASON {
                                 // 모델이 무슨 곡인지 모르겠다고 했다 — 받아쓴 말 그대로 찾되 노래 영상만.
                                 // 노래가 없으면 엉뚱한 영상(뉴스 등)을 담지 않고 못 찾음으로 끝낸다.
-                                match song {
-                                    PlainPick::NotFound => Outcome::NoMatch {
-                                        reason: format!("{reason} — 노래 영상 없음"),
-                                    },
-                                    song => Outcome::Fallback {
-                                        reason: format!("{reason} — 노래 영상만"),
-                                        baseline: song,
-                                    },
-                                }
+                                songs_only(reason, song)
                             } else {
                                 Outcome::Fallback { reason, baseline: any }
                             }
@@ -616,15 +620,15 @@ impl SongInfer {
                 }
                 _ = async { grace.as_mut().expect("grace").await }, if grace.is_some() => {
                     let reason = format!("원래 검색보다 {}초 넘게 걸림", self.extra.as_secs_f64());
-                    break late(reason, baseline.take().map_or(PlainPick::NotFound, |(any, _)| any));
+                    break late(reason, baseline.take().map_or(PlainPick::NotFound, |(_, song)| song));
                 }
                 _ = &mut hard => {
                     let reason = format!("{}초 안에 끝나지 않음", self.hard_cap.as_secs_f64());
                     let found = match baseline.take() {
-                        Some((any, _)) => any,
+                        Some((_, song)) => song,
                         None => tokio::time::timeout(BASELINE_TAIL, &mut baseline_fut)
                             .await
-                            .map_or(PlainPick::NotFound, |(any, _)| any),
+                            .map_or(PlainPick::NotFound, |(_, song)| song),
                     };
                     break late(reason, found);
                 }

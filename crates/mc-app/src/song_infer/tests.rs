@@ -800,6 +800,39 @@ async fn slow_brain_gives_up_after_the_extra_budget() {
     ));
 }
 
+/// AI 시간 초과로 원래 검색에 떨어질 때도 노래 영상만 — 없으면 못 찾음(오너 규칙 2026-12-17).
+#[tokio::test]
+async fn slow_brain_fallback_keeps_songs_only() {
+    let news = hit("nw1", "\"또 비와도 복구 작업은 계속해요\" / YTN", "YTN", 150.0, 50_000, true);
+    let song = hit(
+        "sg1",
+        "Mrs. GREEN APPLE - 僕のこと (Official Music Video)",
+        "Mrs. GREEN APPLE",
+        385.0,
+        90_000_000,
+        true,
+    );
+    let slow = || {
+        let mut brain = FakeBrain::new(song_plan("僕のこと", "", &["僕のこと"], Confidence::High));
+        brain.plan_delay = Duration::from_secs(5);
+        Arc::new(brain)
+    };
+    // 원래 검색 뒤 기다림(extra)을 넘김 — 뉴스는 빼고 노래.
+    let infer = SongInfer::with_brain(slow(), Duration::from_millis(100), Duration::from_secs(8));
+    let search = FakeSearch::with(&[("복구노코토", vec![news.clone(), song])]);
+    let report = infer.infer(&ask("복구노코토", ""), &search).await;
+    assert!(
+        matches!(&report.outcome, Outcome::Fallback { baseline: PlainPick::Track(t), .. } if t.content_id == "sg1"),
+        "{:?}",
+        report.outcome
+    );
+    // 전체 상한(hard cap)에 걸려도 같다 — 노래가 없으면 못 찾음.
+    let infer = SongInfer::with_brain(slow(), Duration::from_secs(8), Duration::from_millis(200));
+    let search = FakeSearch::with(&[("복구노코토", vec![news])]);
+    let report = infer.infer(&ask("복구노코토", ""), &search).await;
+    assert!(matches!(&report.outcome, Outcome::NoMatch { .. }), "{:?}", report.outcome);
+}
+
 #[tokio::test]
 async fn disabled_infer_is_off() {
     let search = FakeSearch::default();
@@ -1200,13 +1233,12 @@ async fn total_time_is_capped_even_when_search_hangs() {
         "{:?}",
         started.elapsed()
     );
-    assert!(matches!(
-        &report.outcome,
-        Outcome::Fallback {
-            baseline: PlainPick::NotFound,
-            ..
-        }
-    ));
+    // 시간 초과 + 원래 검색도 없음 → 노래 영상 없음 → 못 찾음(v4.92: 시간 초과도 노래만 규칙).
+    assert!(
+        matches!(&report.outcome, Outcome::NoMatch { .. }),
+        "{:?}",
+        report.outcome
+    );
 }
 
 #[test]
