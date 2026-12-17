@@ -139,7 +139,9 @@ pub async fn transcribe(
 ) -> Result<SttResult, String> {
     let response = http
         .post(format!("{base}/stt"))
-        .query(&[("chain", CHAIN)])
+        // keep_kana: 한국어 받아쓰기에 가나가 섞여도(일본어 곡명 「僕のこと」) 환각으로 버리지 않는다.
+        // 호출어가 없으면 어차피 버리니 음악봇 쪽에서는 안전하다. 모르는 사이드카는 이 값을 무시한다.
+        .query(&[("chain", CHAIN), ("keep_kana", "1")])
         .header("content-type", "application/octet-stream")
         .body(pcm_bytes(pcm))
         .timeout(STT_TIMEOUT)
@@ -161,6 +163,67 @@ pub async fn transcribe(
         .json::<SttResult>()
         .await
         .map_err(|_| "응답 형식이 달라요".to_string())
+}
+
+/// 곡명 다시 받아쓰기 한 번(언어 자동 감지) — 사이드카 `/stt-title` 의 `auto`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct TitlePass {
+    #[serde(default)]
+    pub text: String,
+    pub language: Option<String>,
+    #[serde(default)]
+    pub prob: f64,
+    #[serde(default)]
+    pub logprob: f64,
+    #[serde(default)]
+    pub no_speech: f64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct TitleReply {
+    auto: Option<TitlePass>,
+    #[serde(default)]
+    ms: u64,
+}
+
+/// 곡 담기로 판정된 발화의 같은 소리에서 곡명 자리(앞 `skip_head`·뒤 `skip_tail` 글자를 뺀 곳)만 언어 자동 감지로
+/// 다시 받아쓴다 — 음성 비서의 곡명 다시 받아쓰기와 같은 사이드카 `/stt-title`(GPU 2회, 곡 담기 때만).
+/// 돌려주는 건 (결과, 걸린 ms). 오류 문구에 받아쓴 내용은 들어가지 않는다.
+pub async fn transcribe_title(
+    http: &reqwest::Client,
+    base: &str,
+    pcm: &[i16],
+    skip_head: usize,
+    skip_tail: usize,
+    timeout: Duration,
+) -> Result<(Option<TitlePass>, u64), String> {
+    let response = http
+        .post(format!("{base}/stt-title"))
+        .query(&[
+            ("skip_head", skip_head.to_string()),
+            ("skip_tail", skip_tail.to_string()),
+            ("model", CHAIN.to_string()),
+        ])
+        .header("content-type", "application/octet-stream")
+        .body(pcm_bytes(pcm))
+        .timeout(timeout)
+        .send()
+        .await
+        .map_err(|error| {
+            if error.is_timeout() {
+                "시간 초과".to_string()
+            } else {
+                "요청 실패".to_string()
+            }
+        })?;
+    if !response.status().is_success() {
+        return Err(format!("HTTP {}", response.status().as_u16()));
+    }
+    let reply = response
+        .json::<TitleReply>()
+        .await
+        .map_err(|_| "응답 형식이 달라요".to_string())?;
+    Ok((reply.auto, reply.ms))
 }
 
 #[cfg(test)]
@@ -187,6 +250,21 @@ mod tests {
             parse_health(&json!({"ok": true})),
             Health::Down(_)
         ));
+    }
+
+    /// 2026-12-17 보조 PC 8695 `/stt-title` 실제 응답 모양(합성 음성 「헤이 음악봇 보쿠노코토 틀어줘」).
+    #[test]
+    fn title_reply_shape() {
+        let reply: TitleReply = serde_json::from_str(
+            r#"{"ko":"복구노코토","clip":[1.05,2.25],"auto":{"text":"ご視聴ありがとうございました","language":"ja","prob":0.522,"logprob":-0.267,"no_speech":0.0},"ms":2332}"#,
+        )
+        .unwrap();
+        let auto = reply.auto.unwrap();
+        assert_eq!(auto.language.as_deref(), Some("ja"));
+        assert_eq!(reply.ms, 2332);
+        let none: TitleReply =
+            serde_json::from_str(r#"{"ko":"","auto":null,"clip":null}"#).unwrap();
+        assert!(none.auto.is_none());
     }
 
     /// 2026-12-16 보조 PC 8695 `/health` 실제 응답(읽기만 함) — gpu·tts 칸이 더 있어도 읽힌다.

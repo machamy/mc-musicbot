@@ -935,6 +935,9 @@ async fn live_song_infer_table() {
             Some("僕のこと"),
         ),
         ("보쿠노코토", "헤이 음악봇 보쿠노코토 틀어줘", None),
+        // 2026-12-17 보조 PC 실측: 「보쿠노코토」·「요루니카케루」를 whisper 가 이렇게 적는다
+        ("복구노코토", "복구노코토 틀어져", None),
+        ("요르니카게로", "요르니카게로 틀어져.", None),
         ("야라라라", "헤이 음악보웃 야라라라 틀어줘", None),
         ("아이도루", "헤이 음악봇 아이도루 틀어줘", None),
         ("요루니카케루", "헤이 음악봇 요루니카케루 틀어줘", None),
@@ -1216,20 +1219,101 @@ fn pointers_are_only_this_and_that() {
     }
 }
 
-/// 「신나는 노래」에 모델이 unclear 로 답해도 되묻지 않는다(가리키는 말이 아니다) — 원래 검색으로.
+/// 「신나는 노래」에 모델이 unclear 로 답해도 되묻지 않는다(가리키는 말이 아니다) — 받아쓴 말 그대로 찾되
+/// **노래 영상만** 남긴다(원곡 우선·커버 빼기 규칙은 그대로). 오너 결정 2026-12-17.
 #[tokio::test]
-async fn unclear_for_a_non_pointer_goes_to_plain_search() {
-    let mut plan = song_plan("", "", &[], Confidence::Low);
-    plan.kind = PlanKind::Unclear;
-    plan.question = "어떤 곡?".into();
-    let (infer, _) = infer_with(FakeBrain::new(plan));
+async fn unclear_for_a_non_pointer_searches_songs_only() {
+    let unclear = || {
+        let mut plan = song_plan("", "", &[], Confidence::Low);
+        plan.kind = PlanKind::Unclear;
+        plan.question = "어떤 곡?".into();
+        plan
+    };
+    let (infer, _) = infer_with(FakeBrain::new(unclear()));
     let search = FakeSearch::with(&[("밤편지", bampyeonji_hits())]);
     let report = infer.infer(&ask("밤편지", ""), &search).await;
+    match &report.outcome {
+        Outcome::Fallback {
+            baseline: PlainPick::Track(track),
+            ..
+        } => assert_ne!(track.content_id, "bp2", "말하지 않은 커버는 여전히 뺀다"),
+        other => panic!("{other:?}"),
+    }
+
+    // 2026-12-17 운영: 「복구노코토」(보쿠노코토) → 뉴스가 1순위. 뉴스는 빼고 노래를 담는다.
+    let news = hit(
+        "nw1",
+        "\"또 비와도 복구 작업은 계속해요\"...아직도 막막한 수해 복구 / YTN",
+        "YTN",
+        150.0,
+        50_000,
+        true,
+    );
+    let song = hit(
+        "sg1",
+        "Mrs. GREEN APPLE - 僕のこと (Official Music Video)",
+        "Mrs. GREEN APPLE",
+        385.0,
+        90_000_000,
+        true,
+    );
+    let (infer, _) = infer_with(FakeBrain::new(unclear()));
+    let search = FakeSearch::with(&[("복구노코토", vec![news.clone(), song])]);
+    let report = infer.infer(&ask("복구노코토", ""), &search).await;
     assert!(
-        matches!(&report.outcome, Outcome::Fallback { baseline: PlainPick::Track(_), .. }),
+        matches!(&report.outcome, Outcome::Fallback { baseline: PlainPick::Track(t), .. } if t.content_id == "sg1"),
         "{:?}",
         report.outcome
     );
+
+    // 노래가 하나도 없으면 아무것도 안 담고 「못 찾았어요」.
+    let lecture = hit("lc1", "복구 노하우 강의 1편", "공부채널", 900.0, 1_000, false);
+    let short = hit("st1", "복구노코토 ㅋㅋ", "아무개", 30.0, 10, false);
+    let (infer, _) = infer_with(FakeBrain::new(unclear()));
+    let search = FakeSearch::with(&[("복구노코토", vec![news, lecture, short])]);
+    let report = infer.infer(&ask("복구노코토", ""), &search).await;
+    assert!(
+        matches!(&report.outcome, Outcome::NoMatch { .. }),
+        "{:?}",
+        report.outcome
+    );
+}
+
+/// AI 가 실패·시간 초과일 때의 원래 검색은 예전 그대로(노래 거르기 없음) — unclear 일 때만 거른다.
+#[tokio::test]
+async fn brain_failure_still_uses_plain_search_unfiltered() {
+    let news = hit("nw1", "밤편지 관련 뉴스 / YTN", "YTN", 150.0, 50_000, true);
+    let (infer, _) = infer_with(FakeBrain::failing());
+    let search = FakeSearch::with(&[("밤편지", vec![news])]);
+    let report = infer.infer(&ask("밤편지", ""), &search).await;
+    assert!(
+        matches!(&report.outcome, Outcome::Fallback { baseline: PlainPick::Track(t), .. } if t.content_id == "nw1"),
+        "{:?}",
+        report.outcome
+    );
+}
+
+#[test]
+fn song_videos_only() {
+    let yes = [
+        hit("a", "[MV] IU(아이유) _ Through the Night(밤편지)", "1theK (원더케이)", 287.0, 1, true),
+        hit("b", "밤편지", "IU - Topic", 254.0, 1, false),
+        hit("c", "YOASOBI「アイドル」 Official Music Video", "Ayase / YOASOBI", 213.0, 1, true),
+        hit("d", "아이유 - 밤편지 가사", "가사채널", 254.0, 1, false),
+    ];
+    for h in &yes {
+        assert!(super::rank::is_song_video(h), "{}", h.track.display_title());
+    }
+    let no = [
+        hit("e", "\"또 비와도 복구 작업은 계속해요\"...수해 복구 / YTN", "YTN", 150.0, 1, true),
+        hit("f", "파이썬 강의 1강", "코딩채널", 900.0, 1, false),
+        hit("g", "밤편지 #shorts", "누군가", 40.0, 1, false),
+        hit("h", "밤편지 듣고 우는 외국인 리액션", "리액션채널", 400.0, 1, false),
+        hit("i", "오늘 있었던 일", "일상채널", 300.0, 1, false),
+    ];
+    for h in &no {
+        assert!(!super::rank::is_song_video(h), "{}", h.track.display_title());
+    }
 }
 
 #[test]

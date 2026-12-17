@@ -209,6 +209,113 @@ const OFFICIAL: &[&str] = &[
     "full audio",
 ];
 
+/// 노래가 아닌 영상 — 뉴스·강의·리뷰·브이로그 등(제목·채널). AI 가 「무슨 곡인지 모르겠다」고 한 뒤의
+/// 받아쓴 말 그대로 검색에서만 쓴다(2026-12-17: 「복구노코토」→ YTN 「수해 복구」 뉴스가 담김).
+const NOT_SONG: &[&str] = &[
+    "뉴스",
+    "news",
+    "ytn",
+    "kbs",
+    "mbc",
+    "sbs",
+    "jtbc",
+    "mbn",
+    "tv조선",
+    "채널a",
+    "연합뉴스",
+    "속보",
+    "기자",
+    "앵커",
+    "보도",
+    "강의",
+    "강좌",
+    "lecture",
+    "tutorial",
+    "튜토리얼",
+    "리뷰",
+    "review",
+    "리액션",
+    "reaction",
+    "해설",
+    "브이로그",
+    "vlog",
+    "#shorts",
+    "shorts",
+    "asmr",
+    "다큐",
+    "인터뷰",
+    "interview",
+    "podcast",
+    "팟캐스트",
+    "먹방",
+    "설교",
+    "강연",
+    "예능",
+    "게임 플레이",
+    "gameplay",
+    "공략",
+];
+/// 노래라는 신호 — 제목이나 채널 이름에 하나는 있어야 노래 영상으로 본다.
+const SONG_SIGNS: &[&str] = &[
+    "mv",
+    "m/v",
+    "music",
+    "official",
+    "audio",
+    "lyric",
+    "가사",
+    "歌詞",
+    "feat",
+    "ft.",
+    "노래",
+    "song",
+    "歌",
+    "曲",
+    "ost",
+    "뮤직",
+    "音楽",
+    "「",
+    "『",
+    "【",
+    "vocaloid",
+    "보컬로이드",
+    "ボカロ",
+    "初音ミク",
+    "hatsune",
+    "cover",
+    "커버",
+    "remix",
+    "vevo",
+    "records",
+    "entertainment",
+    "엔터테인먼트",
+    " - ",
+    " – ",
+];
+/// 이보다 짧으면 쇼츠·짧은 클립으로 본다(초).
+const MIN_SONG_SECS: f64 = 60.0;
+
+/// 노래 영상인가 — 뉴스·강의·쇼츠 같은 것을 뺀다. 공식·Topic·인증 채널이 아니면 제목·채널에 노래라는 신호가
+/// 하나는 있어야 한다. 원곡 우선·커버·긴 모음 규칙은 [`rank`] 가 그대로 본다.
+pub fn is_song_video(hit: &SearchHit) -> bool {
+    let title = hit.track.display_title().to_lowercase();
+    let channel = hit.track.artist.as_deref().unwrap_or("").to_lowercase();
+    let both = format!("{title} | {channel}");
+    if NOT_SONG.iter().any(|word| both.contains(word)) {
+        return false;
+    }
+    if hit
+        .track
+        .duration
+        .as_ref()
+        .is_some_and(|duration| duration.as_secs_f64() < MIN_SONG_SECS)
+        || hit.track.source_url.contains("/shorts/")
+    {
+        return false;
+    }
+    channel.ends_with(" - topic") || SONG_SIGNS.iter().any(|word| both.contains(word))
+}
+
 pub fn traits_of(hit: &SearchHit, max_secs: f64) -> Traits {
     let title = hit.track.display_title().to_lowercase();
     let channel = hit.track.artist.as_deref().unwrap_or("").to_lowercase();

@@ -672,6 +672,43 @@ fn parse_play_why(rest: &str) -> (Intent, &'static str) {
     (Intent::Play(q), "곡 담기")
 }
 
+/// 곡명 다시 받아쓰기 결과를 쓸지 — 음성 비서(`music::pick_title`)와 같은 규칙. 언어 자동 감지가 일본어·영어로
+/// 확신하고(확률 0.8 이상, 평균 로그확률 -0.8 초과, 말소리 있음) 상투 환각 문구가 아닐 때만.
+/// 한국어로 읽은 외국 곡명(「보쿠노코토」→「복구노코토」)은 자동 감지가 한국어거나 확신이 낮아 처음 것을 그대로 쓴다
+/// (그건 AI 곡 추론이 소리로 맞춘다).
+pub fn pick_title(
+    text: &str,
+    language: Option<&str>,
+    prob: f64,
+    logprob: f64,
+    no_speech: f64,
+) -> Option<String> {
+    const JUNK: [&str; 8] = [
+        "ご視聴ありがとうございました",
+        "ありがとうございました",
+        "チャンネル登録",
+        "字幕",
+        "thank you",
+        "thanks for watching",
+        "subscribe",
+        "다음 영상에서",
+    ];
+    let t = text
+        .trim()
+        .trim_matches(|c: char| !c.is_alphanumeric() && c != ')' && c != '!')
+        .trim();
+    let n = t.chars().filter(|c| c.is_alphanumeric()).count();
+    let lang_ok = matches!(language, Some("ja" | "en"));
+    let lower = t.to_lowercase();
+    (lang_ok
+        && prob >= 0.8
+        && logprob > -0.8
+        && no_speech < 0.5
+        && (2..=MAX_QUERY_CHARS).contains(&n)
+        && !JUNK.iter().any(|j| lower.contains(j)))
+    .then(|| t.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -805,6 +842,27 @@ mod tests {
         // 200자 한도
         let long = format!("{} 틀어줘", "가".repeat(300));
         assert!(matches!(parse_play(&long), Intent::Play(q) if q.chars().count() == 200));
+    }
+
+    /// 음성 비서와 같은 곡명 다시 받아쓰기 판정 + 2026-12-17 보조 PC 실측(합성 음성 「보쿠노코토」).
+    #[test]
+    fn title_pick() {
+        assert_eq!(
+            pick_title("アイドル", Some("ja"), 0.915, -0.029, 0.0).as_deref(),
+            Some("アイドル")
+        );
+        assert_eq!(
+            pick_title("Bad Apple", Some("en"), 0.884, -0.745, 0.0).as_deref(),
+            Some("Bad Apple")
+        );
+        assert_eq!(pick_title("보크노코토트", Some("ko"), 0.518, -1.118, 0.0), None);
+        assert_eq!(
+            pick_title("ご視聴ありがとうございました", Some("ja"), 0.522, -0.267, 0.0),
+            None
+        );
+        assert_eq!(pick_title("보디오로니카페루트", Some("ko"), 0.353, -0.613, 0.0), None);
+        assert_eq!(pick_title("アイドル", Some("ja"), 0.6, -0.1, 0.0), None);
+        assert_eq!(pick_title("ア", Some("ja"), 0.95, -0.1, 0.0), None);
     }
 
     /// 「헤이 음악봇 노래 넘겨줘」 — 넘기기. 정지·부정·물음이 먼저, "다음 곡 ○○ 틀어줘"는 곡 담기(2026-12-17 오너 요청)

@@ -14,7 +14,7 @@
 //!    계획 단계에서 확신이 높고 맨 위 후보가 그 곡이 분명하면 이 호출은 건너뛴다.
 //!
 //! **원래 검색은 처음부터 같이 돈다**(같은 [`rank`] 규칙). AI 가 실패하거나(키 없음·HTTP 오류·
-//! 형식 오류) 원래 검색이 끝난 뒤 [`DEFAULT_EXTRA`](3초)를 넘기면 원래 검색 결과를 쓴다 —
+//! 형식 오류) 원래 검색이 끝난 뒤 [`DEFAULT_EXTRA`](5초)를 넘기면 원래 검색 결과를 쓴다 —
 //! 추가로 기다리는 시간이 없다.
 //!
 //! 음성 비서 내부 API(`web::voice_api`)와 음악봇이 직접 듣는 길이 **둘 다 이 모듈을 쓴다.**
@@ -44,9 +44,11 @@ pub const PRICE_INPUT_PER_MTOK: f64 = 0.10;
 pub const PRICE_OUTPUT_PER_MTOK: f64 = 0.50;
 
 /// 원래 검색이 끝난 뒤 AI 를 더 기다려 주는 시간. 넘으면 원래 검색 결과로 간다.
-pub const DEFAULT_EXTRA: Duration = Duration::from_secs(3);
+/// 2026-12-17 보조 PC 실측: 계획 ≈1.5초 + 유튜브 검색 ≈3초 + 고르기 ≈1초 — 3초·6초로는 「복구노코토」(僕のこと)처럼
+/// 계획이 맞아도 검색 중에 끊겨 받아쓴 말 그대로 검색(엉뚱한 영상)으로 갔다. 그래서 5초·9초.
+pub const DEFAULT_EXTRA: Duration = Duration::from_secs(5);
 /// 추론 전체 시간 상한(원래 검색과 같이 시작). 넘으면 AI 결과는 버린다.
-pub const HARD_CAP: Duration = Duration::from_secs(6);
+pub const HARD_CAP: Duration = Duration::from_secs(9);
 /// 상한에 닿았는데 원래 검색도 아직이면 그것만 이만큼 더 기다린다. 그래도 안 끝나면 「못 찾음」.
 /// (AI 를 끈 서버의 검색 시간과 같은 몫이다 — AI 때문에 늘어나는 시간은 [`HARD_CAP`] 까지다.)
 pub const BASELINE_TAIL: Duration = Duration::from_secs(4);
@@ -379,6 +381,56 @@ pub async fn plain_pick(ask: &SongAsk, search: &dyn SongSearch) -> PlainPick {
     }
 }
 
+/// AI 와 같이 돌리는 원래 검색 — 같은 검색 결과로 (그냥 고른 것, **노래 영상만** 남겨 고른 것)을 함께 만든다.
+/// 노래 쪽은 AI 가 「무슨 곡인지 모르겠다」고 했을 때 쓴다(뉴스·강의·쇼츠를 담지 않게). 둘 중 하나라도 비면
+/// 넓게 한 번 더 찾는다(검색은 많아야 두 번 — 원래 검색과 같다).
+async fn plain_pick_pair(ask: &SongAsk, search: &dyn SongSearch) -> (PlainPick, PlainPick) {
+    let wants = ask.wants();
+    let songs = |list: &[SearchHit]| -> Vec<SearchHit> {
+        list.iter()
+            .filter(|hit| rank::is_song_video(hit))
+            .cloned()
+            .collect()
+    };
+    let pick = |lists: &[Vec<SearchHit>]| -> PlainPick {
+        let ranking = rank::rank(lists, wants, ask.max_minutes);
+        match (ranking.kept.first(), ranking.long_only.first()) {
+            (Some(best), _) => PlainPick::Track(best.track().clone()),
+            (None, Some(long)) => PlainPick::LongOnly(long.track().clone()),
+            (None, None) => PlainPick::NotFound,
+        }
+    };
+    let first = search.search(&ask.query, SEARCH_COUNT).await;
+    let kept = |lists: &[Vec<SearchHit>]| {
+        !rank::rank(lists, wants, ask.max_minutes).kept.is_empty()
+    };
+    let first_songs = songs(&first);
+    let any_ok = kept(std::slice::from_ref(&first));
+    let song_ok = kept(std::slice::from_ref(&first_songs));
+    if (any_ok && song_ok) || first.is_empty() {
+        return (
+            pick(std::slice::from_ref(&first)),
+            pick(std::slice::from_ref(&first_songs)),
+        );
+    }
+    let wide = search.search(&ask.query, WIDE_SEARCH_COUNT).await;
+    let any = if any_ok {
+        pick(std::slice::from_ref(&first))
+    } else {
+        pick(&[first.clone(), wide.clone()])
+    };
+    let song = if song_ok {
+        pick(std::slice::from_ref(&first_songs))
+    } else {
+        pick(&[first_songs, songs(&wide)])
+    };
+    (any, song)
+}
+
+/// AI 가 가리키는 말이 아닌데 「모르겠다(unclear)」고 답했다는 표시 — 이때는 노래 영상만 남긴 원래 검색으로 가고,
+/// 노래가 없으면 못 찾음으로 끝낸다(오너 결정 2026-12-17).
+const UNCLEAR_REASON: &str = "가리키는 말이 아닌데 되묻기로 답함";
+
 // ───────────────────────── 본체 ─────────────────────────
 
 /// 서버 하나가 하루(UTC)에 쓸 수 있는 추론 횟수(1회 = Claude 최대 2번).
@@ -499,12 +551,14 @@ impl SongInfer {
         };
         // 원래 검색과 AI 를 같이 돌린다.
         let progress = std::sync::Mutex::new(Progress::default());
-        let mut baseline_fut: BoxFuture<'_, PlainPick> = Box::pin(plain_pick(ask, search));
+        // (그냥 고른 것, 노래 영상만 남겨 고른 것) — 노래 쪽은 AI 가 unclear 일 때만 쓴다.
+        let mut baseline_fut: BoxFuture<'_, (PlainPick, PlainPick)> =
+            Box::pin(plain_pick_pair(ask, search));
         let mut smart_fut: BoxFuture<'_, Result<Outcome, String>> =
             Box::pin(smart(brain.as_ref(), ask, search, &progress));
         let hard = tokio::time::sleep(self.hard_cap);
         tokio::pin!(hard);
-        let mut baseline: Option<PlainPick> = None;
+        let mut baseline: Option<(PlainPick, PlainPick)> = None;
         let mut grace: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
         let report = |outcome: Outcome| {
             let progress = std::mem::take(&mut *progress.lock().unwrap());
@@ -536,27 +590,41 @@ impl SongInfer {
                             // 남은 시간(상한 + 꼬리) 안에서만.
                             let left = (self.hard_cap + BASELINE_TAIL)
                                 .saturating_sub(started.elapsed());
-                            let found = match baseline.take() {
+                            let (any, song) = match baseline.take() {
                                 Some(found) => found,
                                 None => tokio::time::timeout(left, &mut baseline_fut)
                                     .await
-                                    .unwrap_or(PlainPick::NotFound),
+                                    .unwrap_or((PlainPick::NotFound, PlainPick::NotFound)),
                             };
-                            Outcome::Fallback { reason, baseline: found }
+                            if reason == UNCLEAR_REASON {
+                                // 모델이 무슨 곡인지 모르겠다고 했다 — 받아쓴 말 그대로 찾되 노래 영상만.
+                                // 노래가 없으면 엉뚱한 영상(뉴스 등)을 담지 않고 못 찾음으로 끝낸다.
+                                match song {
+                                    PlainPick::NotFound => Outcome::NoMatch {
+                                        reason: format!("{reason} — 노래 영상 없음"),
+                                    },
+                                    song => Outcome::Fallback {
+                                        reason: format!("{reason} — 노래 영상만"),
+                                        baseline: song,
+                                    },
+                                }
+                            } else {
+                                Outcome::Fallback { reason, baseline: any }
+                            }
                         }
                     };
                 }
                 _ = async { grace.as_mut().expect("grace").await }, if grace.is_some() => {
                     let reason = format!("원래 검색보다 {}초 넘게 걸림", self.extra.as_secs_f64());
-                    break late(reason, baseline.take().unwrap_or(PlainPick::NotFound));
+                    break late(reason, baseline.take().map_or(PlainPick::NotFound, |(any, _)| any));
                 }
                 _ = &mut hard => {
                     let reason = format!("{}초 안에 끝나지 않음", self.hard_cap.as_secs_f64());
                     let found = match baseline.take() {
-                        Some(found) => found,
+                        Some((any, _)) => any,
                         None => tokio::time::timeout(BASELINE_TAIL, &mut baseline_fut)
                             .await
-                            .unwrap_or(PlainPick::NotFound),
+                            .map_or(PlainPick::NotFound, |(any, _)| any),
                     };
                     break late(reason, found);
                 }
@@ -598,7 +666,7 @@ async fn smart(
     if plan.kind == PlanKind::Unclear && !is_pointer(&ask.query) {
         // 「이거」·「아까 그거」처럼 가리키는 말이 아니면 되묻지 않는다(오너 규칙: 막연한 말은 추천,
         // 대상을 모를 때만 되묻기). 모델이 그래도 모르겠다면 원래 검색으로 간다.
-        return Err("가리키는 말이 아닌데 되묻기로 답함".into());
+        return Err(UNCLEAR_REASON.into());
     }
     if plan.kind == PlanKind::Unclear {
         let question = if plan.question.trim().is_empty() {

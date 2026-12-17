@@ -57,6 +57,8 @@ const PER_GUILD_PENDING: usize = 2;
 const PER_USER_PER_MINUTE: usize = 12;
 const NOTICE_COOLDOWN: Duration = Duration::from_secs(30);
 const QUEUE_CAPACITY: usize = 16;
+/// 곡명 다시 받아쓰기를 기다리는 시간 — 음성 비서 `[music] retitle_timeout_ms` 기본과 같다.
+const RETITLE_TIMEOUT: Duration = Duration::from_secs(6);
 /// 음성 넘기기 사이 최소 간격 — 여러 사람이 동시에 「넘겨」라고 해도 한 곡만.
 const SKIP_COOLDOWN: Duration = Duration::from_secs(4);
 
@@ -713,7 +715,8 @@ impl Hub {
         let audio_ms = job.pcm.len() as u64 / segmenter::SAMPLES_PER_MS;
         let started = Instant::now();
         let result = stt::transcribe(&self.http, &self.stt_base, &job.pcm).await;
-        drop(job.pcm);
+        // 소리는 곡명 다시 받아쓰기(곡 담기 판정 때만)까지 들고 있다가 이 함수가 끝나면 버린다.
+        let pcm = job.pcm;
         let result = match result {
             Ok(result) => result,
             Err(reason) => {
@@ -765,7 +768,14 @@ impl Hub {
             // AI 곡 추론에는 호출어 뒤 요청 부분만 넘긴다 — 호출어 앞 대화는 밖으로 안 나간다
             intent::Intent::Play(query) => {
                 let heard = decision.rest.unwrap_or_default();
-                self.play(&session, &meta, query, &heard).await
+                let alt = match decision.span {
+                    Some((head, tail)) => self.retitle(job.guild_id, &pcm, head, tail).await,
+                    None => None,
+                };
+                drop(pcm);
+                // 일본어·영어로 확신한 다시 받아쓰기는 검색어로도 쓴다(음성 비서와 같다). AI 에는 둘 다 간다.
+                let query = alt.clone().unwrap_or(query);
+                self.play(&session, &meta, query, &heard, alt).await
             }
             intent::Intent::AskTitle => {
                 let wake = session
@@ -850,12 +860,54 @@ impl Hub {
     }
 
     /// `heard` 는 받아쓴 말 중 **호출어 뒤** 요청 부분 — AI 곡 추론 입력으로만 쓰고 로그에는 남기지 않는다(`direct`).
+    /// 곡명 다시 받아쓰기 — 음성 비서와 같은 사이드카 `/stt-title`(언어 자동 감지). 일본어·영어로 확신할 때만
+    /// 그 곡명을 쓴다([`intent::pick_title`]). 실패·시간 초과면 `None`(처음 받아쓴 곡명으로).
+    /// 로그에는 걸린 시간·언어·씀/안 씀만 — 받아쓴 글은 남기지 않는다.
+    async fn retitle(&self, guild_id: u64, pcm: &[i16], head: usize, tail: usize) -> Option<String> {
+        let result =
+            stt::transcribe_title(&self.http, &self.stt_base, pcm, head, tail, RETITLE_TIMEOUT)
+                .await;
+        let log = |line: String| self.state.app.log.info("VoiceListen", &line);
+        match result {
+            Ok((Some(pass), ms)) => {
+                let pick = intent::pick_title(
+                    &pass.text,
+                    pass.language.as_deref(),
+                    pass.prob,
+                    pass.logprob,
+                    pass.no_speech,
+                );
+                log(format!(
+                    "Title re-transcription in guild {guild_id}: {ms} ms, lang {} p={:.2} logprob={:.2} → {}",
+                    pass.language.as_deref().unwrap_or("?"),
+                    pass.prob,
+                    pass.logprob,
+                    if pick.is_some() { "used" } else { "kept first" }
+                ));
+                pick
+            }
+            Ok((None, ms)) => {
+                log(format!(
+                    "Title re-transcription in guild {guild_id}: {ms} ms, no title span → kept first"
+                ));
+                None
+            }
+            Err(reason) => {
+                log(format!(
+                    "Title re-transcription failed in guild {guild_id} ({reason}) → kept first"
+                ));
+                None
+            }
+        }
+    }
+
     async fn play(
         self: &Arc<Self>,
         session: &Arc<Session>,
         job: &JobMeta,
         query: String,
         heard: &str,
+        title_alt: Option<String>,
     ) {
         // 받아쓰는 사이 끄기·권한 철회·퇴장·채널 이동이 있었으면 담지 않는다.
         // (검색·합류하는 사이 바뀐 것은 `handle_request_live` 가 담기 직전 잠금 안에서 이 세션의
@@ -872,6 +924,8 @@ impl Hub {
         let host = AppVoiceHost {
             state: state.clone(),
         };
+        // 채팅 알림에 보여 줄 「들은 말」(곡명 자리). 로그에는 남기지 않는다.
+        let said = clip_said(&query);
         let request = PlayRequest {
             guild_id: job.guild_id,
             user_id: job.user_id,
@@ -881,7 +935,7 @@ impl Hub {
             ts: chrono::Utc::now().timestamp(),
             transcript: Some(heard.trim().chars().take(500).collect::<String>())
                 .filter(|t| !t.is_empty()),
-            title_alt: None,
+            title_alt,
             // 직접 듣기는 되물어 줄 목소리가 없다 — 확신이 낮아도 고른 곡을 담는다(「맞는 후보 없음」이면 못 찾음).
             can_ask: false,
             exact: false,
@@ -910,9 +964,35 @@ impl Hub {
                     "VoiceListen",
                     &format!("Direct voice request queued '{}'.", queued.title),
                 );
+                // 무엇을 담았는지 **늘** 채팅에 남긴다(넘기기 ⏭ 처럼, 30초 제한 없이). 2026-12-17 오너 요청.
+                notice(
+                    &state.app,
+                    job.guild_id,
+                    job.channel_id,
+                    &queued_notice(job.user_id, &queued.title, &said, queued.note.as_deref()),
+                )
+                .await;
             }
             // 음성 비서가 같은 말을 방금 담았거나, 기다리는 사이 끄기·퇴장 — 조용히 끝낸다.
             Err(VoiceError::RecentDuplicate | VoiceError::Cancelled) => {}
+            // 못 찾음도 늘 남긴다(30초 제한 없이) — 무반응처럼 보이지 않게.
+            Err(
+                error @ (VoiceError::NotFound(_)
+                | VoiceError::Clarify(_)
+                | VoiceError::Confirm { .. }),
+            ) => {
+                state.app.log.info(
+                    "VoiceListen",
+                    &format!("Direct voice request rejected: {}.", error.code()),
+                );
+                notice(
+                    &state.app,
+                    job.guild_id,
+                    job.channel_id,
+                    &not_found_notice(job.user_id, &said, &error.message()),
+                )
+                .await;
+            }
             Err(error) => {
                 state.app.log.info(
                     "VoiceListen",
@@ -1011,6 +1091,33 @@ async fn notice(app: &Arc<crate::app::App>, guild_id: u64, voice_channel: u64, t
             .send_message(http, message())
             .await;
     }
+}
+
+/// 채팅 알림에 넣는 「들은 말」 — 40자까지, 줄바꿈·백틱 없이.
+fn clip_said(query: &str) -> String {
+    let flat: String = query
+        .chars()
+        .map(|c| if c.is_control() || c == '`' { ' ' } else { c })
+        .collect();
+    let flat = flat.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() > 40 {
+        format!("{}…", flat.chars().take(40).collect::<String>())
+    } else {
+        flat
+    }
+}
+
+/// 「🎵 @사람 음성으로 담았어요: 곡명 (들은 말 「…」)」 — 들은 말과 고른 곡을 나란히 본다.
+fn queued_notice(user_id: u64, title: &str, said: &str, note: Option<&str>) -> String {
+    let note = note
+        .map(|n| format!(" · {}", clip_said(n)))
+        .unwrap_or_default();
+    format!("🎵 <@{user_id}> 음성으로 담았어요: **{title}** (들은 말 「{said}」{note})")
+}
+
+/// 「🔎 @사람 못 찾았어요: 「들은 말」 — 까닭」
+fn not_found_notice(user_id: u64, said: &str, why: &str) -> String {
+    format!("🔎 <@{user_id}> 못 찾았어요: 「{said}」 — {why}")
 }
 
 /// 봇 계정(자기 자신 포함)인가 — 다른 봇의 TTS·음악을 받아쓰지 않는다.
@@ -1116,6 +1223,24 @@ mod tests {
             assistant_in_channel: false,
             stt_usable: true,
         }
+    }
+
+    /// 담기·못 찾음 채팅 알림 문구(2026-12-17 오너 요청) — 들은 말은 40자·한 줄로.
+    #[test]
+    fn chat_notices() {
+        assert_eq!(
+            queued_notice(7, "僕のこと", "복구노코토", None),
+            "🎵 <@7> 음성으로 담았어요: **僕のこと** (들은 말 「복구노코토」)"
+        );
+        assert!(queued_notice(7, "アイドル", "신나는 노래", Some("신나는 노래로 골랐어"))
+            .ends_with("(들은 말 「신나는 노래」 · 신나는 노래로 골랐어)"));
+        assert_eq!(
+            not_found_notice(7, "복구노코토", "그 곡을 못 찾았어요."),
+            "🔎 <@7> 못 찾았어요: 「복구노코토」 — 그 곡을 못 찾았어요."
+        );
+        assert_eq!(clip_said("a`b
+c"), "a b c");
+        assert_eq!(clip_said(&"가".repeat(50)).chars().count(), 41);
     }
 
     /// 듣는 채널을 알려 주는 비서는 그 채널에서만 양보받는다 — 앉아만 있으면(주인 부재) 양보하지 않는다.
