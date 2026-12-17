@@ -2667,7 +2667,7 @@ function repaintVoice() {
     // 라디오는 방금 고른 칸으로, 사라졌거나 꺼진 버튼이면 가까운 자리로 돌려준다(BODY 로 날아가지 않게).
     const group = focusKey.split(':')[0];
     const candidates = [
-      ['default', 'kind', 'listen', 'direct'].includes(group) ? `[data-vkey^="${group}:"][aria-checked="true"]` : null,
+      ['default', 'kind', 'listen', 'direct', 'debug'].includes(group) ? `[data-vkey^="${group}:"][aria-checked="true"]` : null,
       `[data-vkey="${CSS.escape(focusKey)}"]`,
       '[data-vkey="filter"]',
       '[data-vkey^="kind:"][aria-checked="true"]',
@@ -2948,6 +2948,7 @@ function voiceListenDraft() {
     enabled: raw.enabled === true,
     direct: raw.direct !== false,
     wakeWords: Array.isArray(raw.wakeWords) ? raw.wakeWords.map(String) : [],
+    debugTranscripts: raw.debugTranscripts === true,
   };
 }
 
@@ -3007,6 +3008,20 @@ function voiceListenBlock(busy) {
     h('p', { class: 'fld__desc vacl__desc' },
       '음악봇이 들어가 있는 음성 채널에서 음성 비서 없이도 들어요. 같은 채널에 음성 비서가 있으면 그쪽에 맡겨요 ' +
       '(같은 말을 두 번 받아쓰거나 같은 곡을 두 번 담지 않게).'),
+  );
+
+  // 받아쓰기 디버그 기록 — 기본 꺼짐. 켜면 이 서버의 받아쓴 말을 최근 50건·24시간만 봇 PC 에 남긴다.
+  const debug = h('div', { class: 'vacl__default' },
+    h('p', { class: 'vacl__label' }, '받아쓰기 디버그 기록'),
+    voiceRadios('debug', '받아쓰기 디버그 기록', [
+      { value: 'off', label: '끄기', tip: '받아쓴 말을 남기지 않아요(기본값)' },
+      { value: 'on', label: '켜기', tip: '음성 곡 요청 디버깅용 — 최근 50건·24시간만 봇 PC 에 남겨요' },
+    ], draft.debugTranscripts ? 'on' : 'off',
+    (value) => { const next = voiceListenDraft(); next.debugTranscripts = value === 'on'; setVoiceListen(next); },
+    off || !draft.enabled),
+    h('p', { class: 'fld__desc vacl__desc' }, draft.debugTranscripts
+      ? '켜져 있어요. 음악봇이 직접 들은 말(받아쓴 글·판정)을 최근 50건·24시간만 봇 PC 에 남겨요. 끄면 바로 지워요.'
+      : '꺼져 있어요(기본값). 받아쓴 말은 어디에도 남지 않아요.'),
   );
 
   // 호출어 — 칩 + 입력. 비우면 기본 호출어.
@@ -3081,7 +3096,7 @@ function voiceListenBlock(busy) {
   }
 
   box.append(fieldShell('voiceListen', '「헤이 음악봇」 켜기·호출어', null,
-    h('div', null, onOff, direct, wake)), status);
+    h('div', null, onOff, direct, wake, debug)), status);
   return box;
 }
 

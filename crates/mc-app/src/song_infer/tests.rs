@@ -1325,6 +1325,31 @@ async fn brain_failure_still_uses_plain_search_unfiltered() {
     );
 }
 
+/// 2026-12-17 운영: 잘못 받아쓴 말(「えーうまっこーって僕のことと」)에 AI 가 검색어 0개를 줬고, 거르지 않은 원래 검색이
+/// 엉뚱한 곡을 담았다. 빈 계획도 unclear 처럼 노래 영상만, 없으면 못 찾음.
+#[tokio::test]
+async fn empty_plan_searches_songs_only() {
+    let news = hit("nw1", "밤편지 관련 뉴스 / YTN", "YTN", 150.0, 50_000, true);
+    let empty = || song_plan("", "", &[], Confidence::Low);
+    let (infer, _) = infer_with(FakeBrain::new(empty()));
+    let search = FakeSearch::with(&[("밤편지", vec![news.clone()])]);
+    let report = infer.infer(&ask("밤편지", ""), &search).await;
+    assert!(
+        matches!(&report.outcome, Outcome::NoMatch { .. }),
+        "{:?}",
+        report.outcome
+    );
+    let song = hit("sg1", "밤편지", "IU - Topic", 254.0, 1_000, false);
+    let (infer, _) = infer_with(FakeBrain::new(empty()));
+    let search = FakeSearch::with(&[("밤편지", vec![news, song])]);
+    let report = infer.infer(&ask("밤편지", ""), &search).await;
+    assert!(
+        matches!(&report.outcome, Outcome::Fallback { baseline: PlainPick::Track(t), .. } if t.content_id == "sg1"),
+        "{:?}",
+        report.outcome
+    );
+}
+
 #[test]
 fn song_videos_only() {
     let yes = [

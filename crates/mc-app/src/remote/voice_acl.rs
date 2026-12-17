@@ -246,6 +246,9 @@ pub struct VoiceListenSettings {
     pub direct: bool,
     /// 호출어(「헤이」 뒤에 오는 이름). 비우면 기본 「음악봇」.
     pub wake_words: Vec<String>,
+    /// 받아쓰기 디버그 기록 — **기본 꺼짐.** 켜면 직접 들은 말(받아쓴 글·판정)을 최근 50건·24시간만
+    /// 봇 PC 에 남긴다(`voice_listen::debug_log`). 끄면 지운다. 음성 곡 요청 디버깅용(오너 승인 2026-12-17).
+    pub debug_transcripts: bool,
 }
 
 impl Default for VoiceListenSettings {
@@ -254,6 +257,7 @@ impl Default for VoiceListenSettings {
             enabled: false,
             direct: true,
             wake_words: Vec::new(),
+            debug_transcripts: false,
         }
     }
 }
@@ -265,6 +269,7 @@ pub fn legacy_listen() -> VoiceListenSettings {
         enabled: true,
         direct: false,
         wake_words: Vec::new(),
+        debug_transcripts: false,
     }
 }
 
@@ -284,6 +289,7 @@ pub fn listen_to_json(listen: &VoiceListenSettings) -> Value {
         "enabled": listen.enabled,
         "direct": listen.direct,
         "wakeWords": listen.wake_words,
+        "debugTranscripts": listen.debug_transcripts,
     })
 }
 
@@ -331,6 +337,7 @@ pub fn parse_listen(value: &Value) -> Result<VoiceListenSettings, String> {
         enabled: flag("enabled", false)?,
         direct: flag("direct", true)?,
         wake_words: crate::web::voice_listen::intent::check_wake(&words)?,
+        debug_transcripts: flag("debugTranscripts", false)?,
     })
 }
 

@@ -369,7 +369,7 @@ async function ").next().unwrap_or(chunk);
 
     #[test]
     fn version_hash_is_pinned() {
-        assert_eq!(version(), "494916fa3c3d6b23");
+        assert_eq!(version(), "96b6dd35e6ea0615");
     }
 
     /// 이름과 바이트가 서로 **뒤바뀌어도** 버전 해시는 그대로다(같은 것을 다 더하므로).
@@ -403,7 +403,7 @@ async function ").next().unwrap_or(chunk);
             ),
             (
                 "console.js",
-                "15cb9570d7452f49182bdabff4415006acdd78d5befd04974f7a5f4a822b0a7e",
+                "5fff2cca395930922a745a30ae005775ec2e1d2fef9f7e3cc04c4871404c5a5d",
             ),
             (
                 "manifest.webmanifest",

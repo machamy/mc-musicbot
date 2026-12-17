@@ -444,6 +444,10 @@ fn songs_only(reason: String, song: PlainPick) -> Outcome {
 /// 노래가 없으면 못 찾음으로 끝낸다(오너 결정 2026-12-17).
 const UNCLEAR_REASON: &str = "가리키는 말이 아닌데 되묻기로 답함";
 
+/// AI 가 검색어도 제목도 주지 않았다 — 무슨 곡인지 못 정한 것과 같으니 unclear 처럼 노래 영상만 남긴다.
+/// (2026-12-17: 잘못 받아쓴 말로 빈 계획 → 거르지 않은 원래 검색이 엉뚱한 곡을 담았다.)
+const EMPTY_PLAN_REASON: &str = "검색어가 비어 있음";
+
 // ───────────────────────── 본체 ─────────────────────────
 
 /// 서버 하나가 하루(UTC)에 쓸 수 있는 추론 횟수(1회 = Claude 최대 2번).
@@ -608,7 +612,7 @@ impl SongInfer {
                                     .await
                                     .unwrap_or((PlainPick::NotFound, PlainPick::NotFound)),
                             };
-                            if reason == UNCLEAR_REASON {
+                            if reason == UNCLEAR_REASON || reason == EMPTY_PLAN_REASON {
                                 // 모델이 무슨 곡인지 모르겠다고 했다 — 받아쓴 말 그대로 찾되 노래 영상만.
                                 // 노래가 없으면 엉뚱한 영상(뉴스 등)을 담지 않고 못 찾음으로 끝낸다.
                                 songs_only(reason, song)
@@ -693,7 +697,7 @@ async fn smart(
         queries = clean_queries(&[format!("{} {}", plan.title, plan.artist)]);
     }
     if queries.is_empty() {
-        return Err("검색어가 비어 있음".into());
+        return Err(EMPTY_PLAN_REASON.into());
     }
     progress.lock().unwrap().queries = queries.clone();
     let step = Instant::now();
@@ -905,7 +909,8 @@ are usually written as their Korean pronunciation, often misheard \
 (보쿠노코토 = 僕のこと, 야라라라 = ヤラララ YARARARA, 요루니카케루 = 夜に駆ける, 배드 애플 = Bad Apple, 아이도루 = アイドル). \
 Work out which real song the speaker most likely meant. The server's recently played tracks and queue show what \
 people here actually listen to; prefer a song from there when the sounds fit, but do not force a match. \
-If title_alt is given, it is the same speech re-recognized as Japanese or English and is often closer to the real title. \
+If title_alt is given, it is the same speech re-recognized as Japanese or English and is often closer to the real title; \
+it may also contain the misheard wake word or verb as Japanese sounds (えーうまっこー = 헤이 음악봇) - ignore those parts. \
 Return 1-3 YouTube search queries for that song, most likely first, written in the song's original script \
 (e.g. \"僕のこと Mrs. GREEN APPLE\"). Search for the original recording unless the speaker asked for a cover, \
 remix, live, karaoke or compilation; if they did, put that word in every query (e.g. \"밤편지 cover\"). Put the real title and artist in title and artist (artist may be empty). \

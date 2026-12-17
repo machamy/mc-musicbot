@@ -21,6 +21,7 @@
 //! 길이·음량 VAD(`segmenter`) → 사람당 분당 12회·서버당 대기 2개·4초 지난 발화 버리기 →
 //! 받아쓰기는 한 번에 하나. 받아쓴 글·녹음은 저장하지 않는다(로그에는 길이·시간·결과 종류만).
 
+mod debug_log;
 pub mod intent;
 pub mod segmenter;
 pub mod stt;
@@ -206,6 +207,8 @@ struct Inner {
     notices: HashMap<u64, Instant>,
     /// 마지막 음성 넘기기 — 같은 말을 두 사람이 해도 한 곡만 넘긴다.
     last_skip: Option<Instant>,
+    /// 받아쓰기 디버그 기록(서버 설정, 기본 꺼짐) — [`debug_log`].
+    debug: bool,
     counters: Counters,
 }
 
@@ -254,6 +257,7 @@ impl Session {
                 user_hits: HashMap::new(),
                 notices: HashMap::new(),
                 last_skip: None,
+                debug: false,
                 counters: Counters::default(),
             }),
         }
@@ -396,6 +400,16 @@ impl Hub {
         self.sessions.lock().unwrap().get(&guild_id).cloned()
     }
 
+    /// 받아쓰기 디버그 기록을 켠 서버면 한 줄 남긴다(최근 50건·24시간, 기본 꺼짐).
+    fn debug_record(&self, guild_id: u64, entry: serde_json::Value) {
+        let on = self
+            .session(guild_id)
+            .is_some_and(|session| session.inner.lock().unwrap().debug);
+        if on {
+            debug_log::append(&self.state.app.config.data_root, guild_id, entry);
+        }
+    }
+
     async fn prepare(self: &Arc<Self>, guild_id: u64) {
         use songbird::driver::{Channels, DecodeConfig, DecodeMode, SampleRate};
         let app = &self.state.app;
@@ -526,10 +540,20 @@ impl Hub {
                     .map(|listen| listen.wake_words.clone())
                     .unwrap_or_default(),
             );
+            let debug = settings
+                .voice_listen
+                .as_ref()
+                .is_some_and(|listen| listen.debug_transcripts);
             {
                 let mut inner = session.inner.lock().unwrap();
                 if inner.wake_words != words {
                     inner.wake_words = words.clone();
+                }
+                if inner.debug != debug {
+                    inner.debug = debug;
+                    if !debug {
+                        debug_log::clear(&self.state.app.config.data_root, session.guild_id);
+                    }
                 }
                 inner.allowed.retain(|_, (_, at)| at.elapsed() < ALLOW_TTL);
             }
@@ -730,12 +754,26 @@ impl Hub {
             }
         };
         session.inner.lock().unwrap().counters.transcribed += 1;
-        if result.filtered || result.text.trim().is_empty() {
-            return;
-        }
         let words = session.inner.lock().unwrap().wake_words.clone();
         // 음성 비서와 같은 판정(헤이 + 호출어 → 비슷한 호출어 → 헤이 빠진 맨 앞 호출어는 곡 담기만).
         let decision = intent::decide(&result.text, &words);
+        self.debug_record(
+            job.guild_id,
+            serde_json::json!({
+                "kind": "stt",
+                "user": job.user_id.to_string(),
+                "audioMs": audio_ms,
+                "sttMs": result.ms,
+                "text": result.text,
+                "filtered": result.filtered,
+                "note": decision.note,
+                "intent": decision.intent.as_ref().map(|kind| format!("{kind:?}")),
+                "span": decision.span,
+            }),
+        );
+        if result.filtered || result.text.trim().is_empty() {
+            return;
+        }
         let Some(kind) = decision.intent else {
             if decision.note.is_some() {
                 // 음악봇 근처 말인데 안 걸렸다 — 몇 번인지만 센다(글은 남기지 않는다).
@@ -773,8 +811,9 @@ impl Hub {
                     None => None,
                 };
                 drop(pcm);
-                // 일본어·영어로 확신한 다시 받아쓰기는 검색어로도 쓴다(음성 비서와 같다). AI 에는 둘 다 간다.
-                let query = alt.clone().unwrap_or(query);
+                // 다시 받아쓰기는 AI 에 힌트(title_alt)로만 준다 — 검색어는 첫 받아쓰기 그대로.
+                // 곡명 자리를 잘못 잘라 호출어까지 일본어로 읽으면(「えーうまっこーって僕のことと」, 2026-12-17)
+                // 그 글이 검색어가 되어 엉뚱한 곡을 담았다.
                 self.play(&session, &meta, query, &heard, alt).await
             }
             intent::Intent::AskTitle => {
@@ -877,6 +916,19 @@ impl Hub {
                     pass.logprob,
                     pass.no_speech,
                 );
+                self.debug_record(
+                    guild_id,
+                    serde_json::json!({
+                        "kind": "title",
+                        "skip": [head, tail],
+                        "text": pass.text,
+                        "language": pass.language,
+                        "prob": pass.prob,
+                        "logprob": pass.logprob,
+                        "noSpeech": pass.no_speech,
+                        "used": pick.is_some(),
+                    }),
+                );
                 log(format!(
                     "Title re-transcription in guild {guild_id}: {ms} ms, lang {} p={:.2} logprob={:.2} → {}",
                     pass.language.as_deref().unwrap_or("?"),
@@ -925,7 +977,10 @@ impl Hub {
             state: state.clone(),
         };
         // 채팅 알림에 보여 줄 「들은 말」(곡명 자리). 로그에는 남기지 않는다.
-        let said = clip_said(&query);
+        let said = match title_alt.as_deref() {
+            Some(alt) => format!("{} / {}", clip_said(&query), clip_said(alt)),
+            None => clip_said(&query),
+        };
         let request = PlayRequest {
             guild_id: job.guild_id,
             user_id: job.user_id,
@@ -960,6 +1015,10 @@ impl Hub {
         match result {
             Ok(queued) => {
                 session.inner.lock().unwrap().counters.queued += 1;
+                self.debug_record(
+                    job.guild_id,
+                    serde_json::json!({ "kind": "queued", "said": said, "title": queued.title, "note": queued.note }),
+                );
                 state.app.log.info(
                     "VoiceListen",
                     &format!("Direct voice request queued '{}'.", queued.title),
@@ -984,6 +1043,10 @@ impl Hub {
                 state.app.log.info(
                     "VoiceListen",
                     &format!("Direct voice request rejected: {}.", error.code()),
+                );
+                self.debug_record(
+                    job.guild_id,
+                    serde_json::json!({ "kind": "not_found", "said": said, "why": error.message() }),
                 );
                 notice(
                     &state.app,
