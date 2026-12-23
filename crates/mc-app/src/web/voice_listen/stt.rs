@@ -49,7 +49,9 @@ pub fn parse_chain(raw: Option<&str>) -> Vec<String> {
     let ok = |provider: &String| {
         let mut parts = provider.splitn(3, ':');
         let kind = match (parts.next(), parts.next(), parts.next()) {
-            (Some("local-whisper"), Some("cuda" | "cpu"), Some(model)) => !model.is_empty(),
+            (Some("local-whisper"), Some("cuda" | "cpu"), Some(model)) => {
+                !model.is_empty() && !model.contains(':')
+            }
             (Some("local-whisper"), ..) => false,
             (Some(name), Some(model), None) => name.starts_with("local-") && !model.is_empty(),
             _ => false,
@@ -382,6 +384,7 @@ mod tests {
             "local-a&b=c",
             "local-whisper",
             "local-whisper:cuda:",
+            "local-whisper:cuda::small",
             "local-cohere:",
         ] {
             assert_eq!(parse_chain(Some(bad)), [COHERE, WHISPER], "{bad}");
