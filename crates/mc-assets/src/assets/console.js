@@ -3086,7 +3086,7 @@ function voiceListenBlock(busy) {
       h('span', { class: 'vlis__key' }, '받아쓰기 서버'),
       h('span', { class: 'chip ' + (sttOk ? 'chip--ok' : stt.state === 'down' ? 'chip--danger' : '') },
         VOICE_STT_TEXT[stt.state] || VOICE_STT_TEXT.unknown),
-      h('span', { class: 'hint' }, [stt.url ? `자동으로 찾은 주소 ${stt.url}` : null, stt.detail].filter(Boolean).join(' · '))),
+      h('span', { class: 'hint' }, [stt.url ? `자동으로 찾은 주소 ${stt.url}` : null, stt.engine ? `엔진 ${stt.engine}` : null, stt.detail].filter(Boolean).join(' · '))),
     h('div', { class: 'vlis__row' },
       h('span', { class: 'vlis__key' }, '음성 비서'),
       h('span', { class: 'chip' }, info.assistantConnected ? '연결됨' : '연결 안 됨'),
@@ -5361,7 +5361,7 @@ function voiceThinking(entry) {
   const wake = entry.wake || {};
   steps.push(vreqStep(wake.caught ? '✅' : '👂', '호출어',
     wake.caught ? '잡힘' : '안 잡힘',
-    wake.note || null));
+    [wake.note, entry.engine ? `받아쓰기 ${entry.engine}` : null].filter(Boolean).join(' · ') || null));
   if (entry.kind === 'near') {
     return vreqThink(entry, steps, `음악봇을 부른 것 같지만 안 잡혔어요 · 받아쓰기 ${vreqSecs(entry.sttMs) || '-'}`);
   }

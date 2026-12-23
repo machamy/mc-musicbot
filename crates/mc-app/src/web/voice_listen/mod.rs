@@ -370,7 +370,15 @@ pub async fn status_json(
         Health::Cooling { seconds } => {
             Some(format!("GPU 받아쓰기가 오류 뒤 {seconds}초 쉬는 중이에요."))
         }
-        Health::Ready { warm: false } => {
+        Health::Ready {
+            standby: true,
+            engine,
+            ..
+        } => Some(format!(
+            "주 받아쓰기 엔진이 쉬는 중이라 예비({})로 받아써요. 저절로 돌아와요.",
+            stt::engine_label(engine)
+        )),
+        Health::Ready { warm: false, .. } => {
             Some("모델을 아직 올리지 않았어요(첫 요청이 몇 초 늦어요).".into())
         }
         _ => None,
@@ -388,6 +396,10 @@ pub async fn status_json(
             "state": health.code(),
             "url": HUB.get().map(|hub| hub.stt_base.clone()).unwrap_or_else(stt::base_url),
             "detail": detail,
+            "engine": match &health {
+                Health::Ready { engine, .. } => Some(stt::engine_label(engine)),
+                _ => None,
+            },
         },
         "live": live.code(),
         "channelId": channel.map(|id| id.to_string()),
@@ -766,6 +778,7 @@ impl Hub {
                 "user": job.user_id.to_string(),
                 "audioMs": audio_ms,
                 "sttMs": result.ms,
+                "engine": result.engine(),
                 "text": result.text,
                 "filtered": result.filtered,
                 "note": decision.note,
@@ -791,6 +804,7 @@ impl Hub {
                         "user": job.user_id.to_string(),
                         "audioMs": audio_ms,
                         "sttMs": result.ms,
+                        "engine": result.engine(),
                         "wake": { "caught": false, "note": decision.note.as_deref().map(history::safe_note) },
                     }),
                 );
@@ -812,6 +826,7 @@ impl Hub {
             rec.insert("user".into(), serde_json::json!(job.user_id.to_string()));
             rec.insert("audioMs".into(), serde_json::json!(audio_ms));
             rec.insert("sttMs".into(), serde_json::json!(result.ms));
+            rec.insert("engine".into(), serde_json::json!(result.engine()));
             rec.insert(
                 "wake".into(),
                 serde_json::json!({ "caught": true, "note": decision.note.as_deref().map(history::safe_note) }),
@@ -823,9 +838,10 @@ impl Hub {
         self.state.app.log.info(
             "VoiceListen",
             &format!(
-                "Wake word in guild {} ({} ms audio, stt {} ms, total {} ms): {}",
+                "Wake word in guild {} ({} ms audio, stt {} {} ms, total {} ms): {}",
                 job.guild_id,
                 audio_ms,
+                result.engine(),
                 result.ms,
                 started.elapsed().as_millis(),
                 match &kind {

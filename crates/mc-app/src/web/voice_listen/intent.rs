@@ -11,7 +11,7 @@
 use regex::Regex;
 
 /// 옮겨 온 원본 커밋(discord-voice-assistant main).
-pub const UPSTREAM_COMMIT: &str = "e4244c3";
+pub const UPSTREAM_COMMIT: &str = "6926307";
 
 /// 비교용 — 공백·문장부호를 빼고 소문자로(원본 `convo::name_key`).
 pub fn name_key(word: &str) -> String {
@@ -38,8 +38,9 @@ pub const MAX_WAKE_CHARS: usize = 10;
 /// 음악봇 쪽 곡 검색어 한도(1~200자)
 const MAX_QUERY_CHARS: usize = 200;
 
-/// 받아쓰기가 "헤이"를 적는 모양 — convo.rs HEY에 large-v3-turbo가 적는 꼴(헤의·해의·해외·헤일·하이·케이·K)을 더했다
-const HEY: &str = r"헤이|해이|에이|헤의|해의|해외|헤일|하이|케이|(?i:hey|hi|k)";
+/// 받아쓰기가 "헤이"를 적는 모양 — convo.rs HEY에 large-v3-turbo가 적는 꼴(헤의·해의·해외·헤일·하이·케이·K)과
+/// Cohere Transcribe가 짧은 말에서 적는 꼴(페이·테이, 2026-12-24 합성 음성)을 더했다
+const HEY: &str = r"헤이|해이|에이|헤의|해의|해외|헤일|하이|케이|페이|테이|(?i:hey|hi|k)";
 
 // ───────────────────────── 호출어 ─────────────────────────
 
@@ -747,6 +748,16 @@ mod tests {
             find_wake("헤이 음악봇 밤편지 틀어줘", &w).is_none(),
             "바꾼 서버에선 기본 호출어가 안 걸린다"
         );
+    }
+
+    #[test]
+    fn wake_cohere_spellings() {
+        for (t, rest) in [("페이 음악봇 스킵.", "스킵."), ("테이 음악봇 레이디언트 윙스 틀어줘.", "레이디언트 윙스 틀어줘.")] {
+            assert_eq!(find_wake(t, &d()).as_deref(), Some(rest), "{t}");
+        }
+        for t in ["카카오페이 음악봇 스킵", "페이 음악 스킵", "스테이 음악봇 틀어줘"] {
+            assert!(find_wake(t, &d()).is_none(), "{t}");
+        }
     }
 
     #[test]
