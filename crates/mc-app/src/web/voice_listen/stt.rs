@@ -37,6 +37,7 @@ pub fn base_url() -> String {
 }
 
 /// 쓸 엔진 순서. 이 PC 안에서 도는 것(`local-`)만 받는다 — 말소리를 밖으로 보내지 않는다. 하나라도 이상하면 기본값.
+/// Whisper 가 하나도 없으면 끝에 붙인다 — 첫 엔진이 죽거나 꺼져도 듣기가 멈추지 않게.
 pub fn parse_chain(raw: Option<&str>) -> Vec<String> {
     let split = |text: &str| -> Vec<String> {
         text.split(',')
@@ -46,15 +47,29 @@ pub fn parse_chain(raw: Option<&str>) -> Vec<String> {
             .collect()
     };
     let ok = |provider: &String| {
-        provider.len() <= 80
-            && provider.starts_with("local-")
+        let mut parts = provider.splitn(3, ':');
+        let kind = match (parts.next(), parts.next(), parts.next()) {
+            (Some("local-whisper"), Some("cuda" | "cpu"), Some(model)) => !model.is_empty(),
+            (Some("local-whisper"), ..) => false,
+            (Some(name), Some(model), None) => name.starts_with("local-") && !model.is_empty(),
+            _ => false,
+        };
+        kind && provider.len() <= 80
             && provider
                 .chars()
                 .all(|ch| ch.is_ascii_alphanumeric() || "-_.:".contains(ch))
     };
-    raw.map(split)
+    let mut chain = raw
+        .map(split)
         .filter(|chain| (1..=4).contains(&chain.len()) && chain.iter().all(ok))
-        .unwrap_or_else(|| split(DEFAULT_CHAIN))
+        .unwrap_or_else(|| split(DEFAULT_CHAIN));
+    if !chain
+        .iter()
+        .any(|provider| provider.starts_with("local-whisper:"))
+    {
+        chain.push(DEFAULT_TITLE_MODEL.to_string());
+    }
+    chain
 }
 
 pub fn chain() -> &'static [String] {
@@ -210,6 +225,9 @@ pub struct SttResult {
     pub filtered: bool,
     #[serde(default)]
     pub ms: u64,
+    /// 먼저 실패한 엔진에 쓴 시간까지 더한 값(예전 사이드카에는 없다).
+    #[serde(default)]
+    total_ms: Option<u64>,
     /// 실제로 받아쓴 엔진. 예비로 넘어갔으면 체인의 첫 엔진과 다르다.
     #[serde(default)]
     pub provider: Option<String>,
@@ -259,10 +277,12 @@ pub async fn transcribe(
     if !response.status().is_success() {
         return Err(format!("HTTP {}", response.status().as_u16()));
     }
-    response
+    let mut result = response
         .json::<SttResult>()
         .await
-        .map_err(|_| "응답 형식이 달라요".to_string())
+        .map_err(|_| "응답 형식이 달라요".to_string())?;
+    result.ms = result.total_ms.unwrap_or(result.ms);
+    Ok(result)
 }
 
 /// 곡명 다시 받아쓰기 한 번(언어 자동 감지) — 사이드카 `/stt-title` 의 `auto`.
@@ -360,9 +380,13 @@ mod tests {
             "groq-whisper",
             "local-whisper:cuda:x,openai-transcribe",
             "local-a&b=c",
+            "local-whisper",
+            "local-whisper:cuda:",
+            "local-cohere:",
         ] {
             assert_eq!(parse_chain(Some(bad)), [COHERE, WHISPER], "{bad}");
         }
+        assert_eq!(parse_chain(Some(COHERE)), [COHERE, WHISPER]);
         assert_eq!(title_model(&parse_chain(None)), WHISPER);
         assert_eq!(title_model(&parse_chain(Some(COHERE))), WHISPER);
         assert_eq!(
@@ -418,7 +442,7 @@ mod tests {
             ready("local-whisper:cuda:small", false, false)
         );
         assert!(matches!(
-            parse_health(&old, &parse_chain(Some(COHERE))),
+            parse_health(&old, &[COHERE.to_string()]),
             Health::Down(_)
         ));
     }

@@ -22,19 +22,20 @@ pub fn append(data_root: &Path, guild_id: u64, entry: Value) {
 }
 
 /// 판정 근거에서 들린 말(따옴표 안)을 지운다 — 「헤이+호출어 → 곡 담기 '복구노코토'」 → 「… 곡 담기 '…'」.
+/// 곡명은 늘 마지막 따옴표 묶음이고 아포스트로피가 들 수 있어(「Don't …」) 처음부터 마지막 따옴표까지 통째로 지운다.
 pub fn safe_note(note: &str) -> String {
+    let (head, title) = note.split_at(note.find("곡 담기").unwrap_or(note.len()));
     let mut out = String::new();
-    let mut inside = false;
-    for c in note.chars() {
-        if c == '\'' {
-            if inside {
-                out.push('…');
-            }
-            out.push(c);
-            inside = !inside;
-        } else if !inside {
-            out.push(c);
+    for (i, part) in head.split('\'').enumerate() {
+        out.push_str(if i % 2 == 0 { part } else { "'…'" });
+    }
+    match (title.find('\''), title.rfind('\'')) {
+        (Some(a), Some(b)) => {
+            out.push_str(&title[..a]);
+            out.push_str("'…'");
+            out.push_str(&title[b + 1..]);
         }
+        _ => out.push_str(title),
     }
     out
 }
@@ -101,6 +102,16 @@ mod tests {
             safe_note("헤이+비슷한 호출어 '음악볶' → 넘기기"),
             "헤이+비슷한 호출어 '…' → 넘기기"
         );
+        for title in ["Don't Stop Me Now", "Rock 'n' Roll", "I'm"] {
+            assert_eq!(
+                safe_note(&format!("헤이+비슷한 호출어 '음악볶' → 곡 담기 '{title}'")),
+                "헤이+비슷한 호출어 '…' → 곡 담기 '…'"
+            );
+            assert_eq!(
+                safe_note(&format!("헤이+'음박' — 호출어와 조금 비슷, 곡 담기 꼴 '{title}' → 판단 모델에 물음")),
+                "헤이+'…' — 호출어와 조금 비슷, 곡 담기 꼴 '…' → 판단 모델에 물음"
+            );
+        }
         assert_eq!(safe_note("안 걸림: 헤이 뒤가 음악봇 호출어와 다름"), "안 걸림: 헤이 뒤가 음악봇 호출어와 다름");
     }
 
