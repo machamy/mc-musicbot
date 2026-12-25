@@ -337,6 +337,10 @@ fn lattice(text: &str) -> Option<Lattice> {
 
 /// 들은 말의 소리. 한자가 섞였거나 너무 짧으면 `None`.
 fn heard_sounds(text: &str) -> Option<Vec<char>> {
+    sounds_of(text).filter(|sounds| sounds.len() >= MIN_SOUNDS)
+}
+
+fn sounds_of(text: &str) -> Option<Vec<char>> {
     if text.chars().any(|c| READINGS.contains_key(&c)) {
         return None;
     }
@@ -347,11 +351,20 @@ fn heard_sounds(text: &str) -> Option<Vec<char>> {
     // 「놓고또」의 겹친 ㄷㄸ, 「복쿠」의 ㄱㅋ 처럼 같은 소리가 이어지면 하나로 듣는다.
     out.dedup();
     out.truncate(MAX_SOUNDS);
-    (out.len() >= MIN_SOUNDS).then_some(out)
+    Some(out)
 }
 
 /// 들은 소리와 제목의 거리 — 한 소리당 평균 비용(0 = 똑같이 들림). 긴 쪽 길이로 나눈다.
 fn lattice_distance(heard: &[char], title: &Lattice) -> f64 {
+    let (cost, sounds) = lattice_cost(heard, title);
+    if sounds < MIN_SOUNDS {
+        return f64::MAX;
+    }
+    cost / heard.len().max(sounds) as f64
+}
+
+/// (전체 비용, 그 길로 읽은 제목 소리 수).
+fn lattice_cost(heard: &[char], title: &Lattice) -> (f64, usize) {
     // 각 칸은 (비용, 그 길로 온 제목 소리 수). 읽기마다 이어 보고 싼 쪽을 남긴다.
     let mut row: Vec<(f64, usize)> = Vec::with_capacity(heard.len() + 1);
     row.push((0.0, 0));
@@ -384,11 +397,7 @@ fn lattice_distance(heard: &[char], title: &Lattice) -> f64 {
             row = best;
         }
     }
-    let (cost, sounds) = *row.last().unwrap();
-    if sounds < MIN_SOUNDS {
-        return f64::MAX;
-    }
-    cost / heard.len().max(sounds) as f64
+    *row.last().unwrap()
 }
 
 /// 두 글이 얼마나 비슷하게 들리나. 견줄 수 없으면 `None`.
@@ -411,7 +420,7 @@ fn is_noise(part: &str) -> bool {
         "audio", "performancevideo", "visualizer", "teaser",
     ];
     let part = key(part);
-    part.is_empty() || matches!(part.as_str(), "mv" | "pv" | "hd" | "4k" | "topic") || WORDS.iter().any(|word| part.contains(word))
+    part.is_empty() || matches!(part.as_str(), "mv" | "pv" | "hd" | "4k" | "topic" | "cover" | "커버") || WORDS.iter().any(|word| part.contains(word))
 }
 
 /// 제목을 토막낸다 — 「가수 - 곡명 (다른 표기) [가사]」.
@@ -422,14 +431,17 @@ pub fn title_parts(title: &str) -> Vec<String> {
         .map(|word| word.split('#').next().unwrap_or(""))
         .collect::<Vec<_>>()
         .join(" ");
-    for dash in [" - ", " – ", " — ", " ー ", " _ ", "feat.", "Feat.", "ft.", "FEAT."] {
+    for dash in [
+        " - ", " – ", " — ", " ー ", " _ ", "feat.", "Feat.", "ft.", "FEAT.", "covered by", "Covered by", "COVERED BY",
+        "cover by", "Cover by", "歌ってみた", "불러보았다", "불러봤다",
+    ] {
         text = text.replace(dash, "|");
     }
     let mut out: Vec<String> = Vec::new();
     for part in text.split(|c: char| {
         matches!(
             c,
-            '|' | '｜' | '/' | '／' | '(' | ')' | '（' | '）' | '[' | ']' | '【' | '】' | '「' | '」' | '『' | '』'
+            '|' | '｜' | 'ㅣ' | '│' | '/' | '／' | '(' | ')' | '（' | '）' | '[' | ']' | '【' | '】' | '「' | '」' | '『' | '』'
                 | '《' | '》' | '<' | '>' | '"' | '“' | '”' | '\'' | '‘' | '’' | ':' | '：' | '~' | '～' | ','
         )
     }) {
@@ -442,11 +454,184 @@ pub fn title_parts(title: &str) -> Vec<String> {
     out
 }
 
+/// 한 곡에서 견줄 가수 이름 꼴 수.
+const MAX_NAMES: usize = 12;
+/// 가수 이름으로 볼 가장 짧은 소리 수.
+const MIN_NAME_SOUNDS: usize = 3;
+
+/// 채널 이름에서 가수 이름이 아닌 꼬리를 뗀다.
+fn channel_name(channel: &str) -> String {
+    channel.trim_end_matches(" - Topic").trim().to_string()
+}
+
+/// 이름을 부르는 꼴 — 통째, 그리고 낱말이 2~4개면 낱말 하나씩.
+pub fn name_forms(name: &str) -> Vec<String> {
+    const GENERIC: &[&str] = &[
+        "official", "channel", "ch", "topic", "music", "records", "entertainment", "labels", "tv", "cover", "covered",
+        "by", "the", "feat", "ft", "공식", "채널", "커버", "뮤직", "公式", "チャンネル", "歌ってみた", "youtube",
+    ];
+    let whole = name.trim();
+    let mut out: Vec<String> = Vec::new();
+    if !whole.is_empty() {
+        out.push(whole.to_string());
+    }
+    let words: Vec<&str> = whole
+        .split_whitespace()
+        .map(|word| word.trim_matches(|c: char| !c.is_alphanumeric()))
+        .filter(|word| !word.is_empty() && !GENERIC.contains(&word.to_lowercase().as_str()))
+        .collect();
+    if (1..=4).contains(&words.len()) {
+        for word in words {
+            if word != whole && word.chars().count() >= 2 {
+                out.push(word.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// 두 이름이 얼마나 비슷하게 들리나 — 이름은 짧아서 [`distance`] 의 길이 하한을 쓰지 않는다. 글자가 같으면 0.
+fn name_distance(heard: &str, name: &str) -> Option<f64> {
+    let heard_key = key(heard);
+    if heard_key.chars().count() >= 2 && heard_key == key(name) {
+        return Some(0.0);
+    }
+    let sounds = sounds_of(heard)?;
+    let (cost, read) = lattice_cost(&sounds, &lattice(name)?);
+    (sounds.len() >= MIN_NAME_SOUNDS && read >= MIN_NAME_SOUNDS)
+        .then(|| cost / sounds.len().max(read) as f64)
+}
+
+/// 가수로 들렸을 수 있는 말 토막 — 맨 앞·맨 뒤 한두 낱말(「리제 멜트」·「멜트 리제」). 붙여 썼으면 앞 2~4글자.
+fn singer_spots(heard: &str) -> Vec<String> {
+    let words: Vec<&str> = heard.split_whitespace().collect();
+    let mut out = Vec::new();
+    if words.len() >= 2 {
+        for take in 1..=2.min(words.len() - 1) {
+            out.push(words[..take].join(" "));
+            out.push(words[words.len() - take..].join(" "));
+        }
+    } else if let Some(word) = words.first() {
+        let chars: Vec<char> = word.chars().collect();
+        for take in 2..=4 {
+            if chars.len() >= take + 2 {
+                out.push(chars[..take].iter().collect());
+            }
+        }
+    }
+    out
+}
+
+/// 제목에서 가수 이름이 놓이는 자리 — 「가수 - 곡명」의 앞, 「곡명 / 가수」·「곡명ㅣ가수 【Cover】」의 뒤.
+fn title_names(title: &str) -> Vec<String> {
+    let mut sides: Vec<&str> = Vec::new();
+    if let Some(at) = [" - ", " – ", " — ", " _ "].iter().filter_map(|dash| title.find(dash)).min() {
+        sides.push(&title[..at]);
+    }
+    for bar in ['/', '／', '|', '｜', 'ㅣ', '│'] {
+        if let Some((_, after)) = title.rsplit_once(bar) {
+            sides.push(after);
+        }
+    }
+    for by in ["covered by", "Covered by", "COVERED BY", "cover by", "Cover by"] {
+        if let Some((_, after)) = title.split_once(by) {
+            sides.push(after);
+        }
+    }
+    sides
+        .into_iter()
+        .flat_map(title_parts)
+        .flat_map(|part| part.split(" x ").map(|name| name.trim().to_string()).collect::<Vec<_>>())
+        .collect()
+}
+
+/// 서버 기록의 채널·가수 이름 중 들은 말의 앞·뒤 토막과 비슷하게 들리는 것(가까운 순, 최대 `limit`개).
+/// **힌트일 뿐이다** — 이름은 짧아 우연히 닮기 쉬우니 이것만으로 곡을 고르지 않는다.
+pub fn singers(heard: &[&str], history: &[TrackRef], limit: usize) -> Vec<String> {
+    let spots: Vec<String> = heard.iter().flat_map(|text| singer_spots(text)).collect();
+    if spots.is_empty() {
+        return Vec::new();
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut names: Vec<String> = Vec::new();
+    for track in history {
+        for name in std::iter::once(channel_name(track.artist.as_deref().unwrap_or(""))).chain(title_names(track.display_title())) {
+            // 긴 토막은 이름이 아니라 곡 설명이다.
+            if name.split_whitespace().count() <= 4 && seen.insert(key(&name)) {
+                names.push(name);
+            }
+        }
+    }
+    let mut out: Vec<(f64, String)> = names
+        .into_iter()
+        .filter_map(|name| {
+            let forms = name_forms(&name);
+            let best = spots
+                .iter()
+                .flat_map(|spot| forms.iter().filter_map(|form| name_distance(spot, form)))
+                .min_by(f64::total_cmp)?;
+            (best <= NEAR).then_some((best, name))
+        })
+        .collect();
+    out.sort_by(|a, b| a.0.total_cmp(&b.0));
+    out.into_iter().take(limit).map(|(_, name)| name).collect()
+}
+
+/// 이 영상에 그 가수가 적혀 있나(제목·채널). 글자로 들어 있거나, 같은 소리의 다른 표기(「리제」·「Lize」).
+pub fn credits(track: &TrackRef, singer: &str) -> bool {
+    let wanted = key(singer);
+    if wanted.chars().count() < 2 {
+        return false;
+    }
+    let channel = track.artist.as_deref().map(channel_name).unwrap_or_default();
+    if key(track.display_title()).contains(&wanted) || key(&channel).contains(&wanted) {
+        return true;
+    }
+    let singer_forms = name_forms(singer);
+    // 성과 이름이 따로 적혀도 된다 — 어느 토막이든 이름 전체와 같거나, 이름의 모든 낱말이 있으면.
+    let forms: Vec<String> = title_parts(track.display_title())
+        .iter()
+        .chain([&channel])
+        .flat_map(|part| {
+            let mut forms = vec![part.clone()];
+            forms.extend(part.split_whitespace().map(str::to_string));
+            forms
+        })
+        .collect();
+    let written = |name: &str| forms.iter().any(|form| name_distance(name, form).is_some_and(|d| d <= SAME_TITLE));
+    written(singer) || (singer_forms.len() > 2 && singer_forms[1..].iter().all(|word| written(word)))
+}
+
+/// 띄어 말한 요청의 한쪽 토막이 이 곡의 제목 토막과 같게 들리고, **나머지 낱말은 모두 이 영상에 적힌 이름**과
+/// 비슷하게 들리나(「요네즈 켄시 레몬」 ↔ 「米津玄師 Kenshi Yonezu - Lemon」). 설명할 수 없는 낱말이 남으면 아니다.
+/// AI 가 끝까지 못 간 때 원래 검색 결과를 거르는 데만 쓴다.
+pub fn title_and_names(heard: &str, track: &TrackRef) -> bool {
+    let words: Vec<&str> = heard.split_whitespace().collect();
+    let parts = title_parts(track.display_title());
+    let channel = track.artist.as_deref().map(channel_name).unwrap_or_default();
+    let names: Vec<String> = parts.iter().chain([&channel]).flat_map(|part| name_forms(part)).collect();
+    let named = |rest: &[&str]| {
+        rest.iter().all(|word| names.iter().any(|name| name_distance(word, name).is_some_and(|d| d <= NEAR)))
+    };
+    let titled = |piece: &[&str]| {
+        let piece = piece.join(" ");
+        let said = key(&piece);
+        parts.iter().any(|part| {
+            (said.chars().count() >= 2 && said == key(part))
+                || distance(&piece, part).is_some_and(|d| is_same(&[&piece], d))
+        })
+    };
+    (1..words.len()).any(|cut| {
+        let (front, back) = words.split_at(cut);
+        (titled(back) && named(front)) || (titled(front) && named(back))
+    })
+}
+
 /// 들은 말과 견줄 곡.
 struct Song<'a> {
     track: &'a TrackRef,
-    /// 토막 하나와, 가수+곡명처럼 둘을 이은 꼴.
-    spoken: Vec<(String, Lattice)>,
+    /// 토막 하나와, 가수+곡명처럼 둘을 이은 꼴(두 토막 각각의 읽기를 함께 둔다).
+    spoken: Vec<(String, Lattice, Option<[Lattice; 2]>)>,
 }
 
 /// 가장 짧게 읽었을 때와 가장 길게 읽었을 때의 소리 수.
@@ -457,28 +642,50 @@ fn lengths(cells: &Lattice) -> (usize, usize) {
     })
 }
 
+/// 제목 토막마다 가수 자리인가. 채널 이름에 든 토막이 있으면 그것만, 없으면 「가수 - 곡명」 같은 자리로 본다.
+/// 전부 가수 자리로 보이면 어느 쪽인지 모르는 것이라 아무것도 빼지 않는다.
+fn singer_parts(title: &str, parts: &[String], channel: &str) -> Vec<bool> {
+    let is_channel = |part: &String| {
+        let part = key(part);
+        part.chars().count() >= 2 && key(channel).contains(&part)
+    };
+    let marked: Vec<bool> = if parts.iter().any(is_channel) {
+        parts.iter().map(is_channel).collect()
+    } else {
+        let names: Vec<String> = title_names(title).iter().map(|name| key(name)).collect();
+        parts.iter().map(|part| names.contains(&key(part))).collect()
+    };
+    if marked.iter().all(|name| *name) { vec![false; parts.len()] } else { marked }
+}
+
 fn song(track: &TrackRef) -> Song<'_> {
     let parts = title_parts(track.display_title());
     let mut names = parts.clone();
-    if let Some(channel) = track.artist.as_deref() {
-        let channel = channel.trim_end_matches(" - Topic").trim();
-        if !channel.is_empty() && !names.iter().any(|name| key(name) == key(channel)) {
-            names.push(channel.to_string());
+    // 가수는 이름만 부르기도 한다(「아카네 리제」 → 「리제」) — 여러 낱말 이름은 낱말로도 견준다.
+    let channel = track.artist.as_deref().map(channel_name).unwrap_or_default();
+    for name in parts.iter().chain([&channel]).flat_map(|part| name_forms(part)) {
+        if names.len() < MAX_NAMES && !names.iter().any(|seen| key(seen) == key(&name)) {
+            names.push(name);
         }
     }
-    let mut spoken: Vec<(String, Lattice)> = Vec::new();
-    let mut add = |text: String| {
+    let mut spoken: Vec<(String, Lattice, Option<[Lattice; 2]>)> = Vec::new();
+    let mut add = |text: String, pair: Option<[&str; 2]>| {
         if let Some(cells) = lattice(&text) {
-            spoken.push((text, cells));
+            let pair = pair.and_then(|[a, b]| Some([lattice(a)?, lattice(b)?]));
+            spoken.push((text, cells, pair));
         }
     };
-    for part in &parts {
-        add(part.clone());
-        for name in names.iter().filter(|name| key(name) != key(part)) {
+    // 가수 이름만으로는 그 곡이라고 보지 않는다 — 곡명 자리의 토막만 혼자 견준다.
+    let singers = singer_parts(track.display_title(), &parts, &channel);
+    for (index, part) in parts.iter().enumerate() {
+        if !singers[index] {
+            add(part.clone(), None);
+        }
+        for name in names.iter().filter(|name| !key(part).contains(&key(name))) {
             // 「가수 곡명」. 순서를 바꾼 꼴은 바깥 고리가 한 번씩 만든다(가수 이름만 채널에서 왔으면 따로).
-            add(format!("{name} {part}"));
+            add(format!("{name} {part}"), Some([name, part]));
             if !parts.contains(name) {
-                add(format!("{part} {name}"));
+                add(format!("{part} {name}"), Some([name, part]));
             }
         }
     }
@@ -492,13 +699,15 @@ pub struct Match {
     /// 맞은 제목 토막(곡명, 또는 가수+곡명).
     pub part: String,
     pub distance: f64,
+    /// 가수 이름까지 붙여 맞았다 — 가수를 말한 요청일 수 있다.
+    pub named: bool,
 }
 
 /// 들은 말 하나와 곡의 거리와 맞은 토막.
-fn best_part(heard: &str, sounds: Option<&[char]>, song: &Song<'_>) -> Option<(f64, String)> {
+fn best_part(heard: &str, sounds: Option<&[char]>, song: &Song<'_>) -> Option<(f64, String, bool)> {
     let heard_key = key(heard);
-    let mut best: Option<(f64, String)> = None;
-    for (part, cells) in &song.spoken {
+    let mut best: Option<(f64, String, bool)> = None;
+    for (part, cells, named) in &song.spoken {
         // 글자가 똑같으면(다시 받아쓰기가 일본어로 맞힌 경우) 소리를 볼 것도 없다.
         let distance = if heard_key.chars().count() >= 2 && heard_key == key(part) {
             0.0
@@ -512,11 +721,22 @@ fn best_part(heard: &str, sounds: Option<&[char]>, song: &Song<'_>) -> Option<(f
         } else {
             continue;
         };
-        if best.as_ref().is_none_or(|(seen, _)| distance < *seen) {
-            best = Some((distance, part.clone()));
+        if best.as_ref().is_none_or(|(seen, ..)| distance < *seen) {
+            // 한쪽 토막만으로도 그만큼 맞으면 둘을 다 말한 것이 아니다(긴 가수 이름 + 짧은 곡명은 곡명이 없어도 가깝다).
+            // 그 토막이 곡명이면 따로 견준 것이 이미 있다.
+            if let (Some(pair), Some(sounds)) = (named, sounds) {
+                let alone = |piece: &Lattice| {
+                    let (cost, read) = lattice_cost(sounds, piece);
+                    cost / sounds.len().max(read) as f64 <= distance
+                };
+                if pair.iter().any(alone) {
+                    continue;
+                }
+            }
+            best = Some((distance, part.clone(), named.is_some()));
         }
     }
-    best.filter(|(distance, _)| *distance < f64::MAX)
+    best.filter(|(distance, ..)| *distance < f64::MAX)
 }
 
 /// 들은 말이 이 곡(제목·가수)처럼 들리나 — 가장 가까운 거리.
@@ -525,7 +745,7 @@ pub fn track_distance(heard: &[&str], track: &TrackRef) -> Option<f64> {
     heard
         .iter()
         .filter_map(|text| best_part(text, heard_sounds(text).as_deref(), &song))
-        .map(|(distance, _)| distance)
+        .map(|(distance, ..)| distance)
         .min_by(f64::total_cmp)
 }
 
@@ -539,7 +759,7 @@ pub fn closest(heard: &[&str], history: &[TrackRef]) -> Vec<Match> {
             .iter()
             .map(song)
         .filter_map(|song| {
-            let (distance, part) = sounds
+            let (distance, part, named) = sounds
                 .iter()
                 .filter_map(|(text, sounds)| best_part(text, sounds.as_deref(), &song))
                 .min_by(|a, b| a.0.total_cmp(&b.0))?;
@@ -547,6 +767,7 @@ pub fn closest(heard: &[&str], history: &[TrackRef]) -> Vec<Match> {
                 track: song.track.clone(),
                 part,
                 distance,
+                named,
             })
         })
         .collect()
@@ -662,6 +883,7 @@ mod tests {
         assert_eq!(title_parts("Mrs. GREEN APPLE - 僕のこと"), ["Mrs. GREEN APPLE", "僕のこと"]);
         assert_eq!(title_parts("YOASOBI「アイドル」 Official Music Video"), ["YOASOBI", "アイドル"]);
         assert_eq!(title_parts("요아소비 - 아이돌(アイドル) [가사/발음/해석]"), ["요아소비", "아이돌", "アイドル"]);
+        assert_eq!(title_parts("Melt (メルト)  ㅣ아카네 리제 【Cover】"), ["Melt", "メルト", "아카네 리제"]);
         assert_eq!(title_parts("back number - 花束 #jpop #일본노래"), ["back number", "花束"]);
     }
 }

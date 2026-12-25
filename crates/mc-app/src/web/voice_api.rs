@@ -161,6 +161,8 @@ pub struct PlayRequest {
     pub title_alt: Option<String>,
     /// 다시 받아썼지만 확신이 낮아 버린 곡명(직접 듣기만) — 소리 단서로만 쓴다. 본문으로는 받지 않는다.
     pub title_weak: Option<String>,
+    /// 곡을 찾을 마감(말이 끝난 때 기준, 직접 듣기만). 본문으로는 받지 않는다.
+    pub deadline: Option<Instant>,
     /// 보낸 쪽이 「○○ 맞아?」 같은 되묻기를 읽어 줄 수 있다(`confirm`·`clarify` 응답을 받는다).
     /// 없으면 확신이 낮아도 가장 그럴듯한 곡을 담고, 대상을 모르면 `not_found` 로 답한다.
     pub can_ask: bool,
@@ -354,6 +356,7 @@ fn parse_request(body: &[u8]) -> Result<PlayRequest, VoiceError> {
         transcript: optional("transcript", MAX_TRANSCRIPT_CHARS),
         title_alt: optional("title_alt", MAX_TITLE_ALT_CHARS),
         title_weak: None,
+        deadline: None,
         can_ask: flag("can_ask"),
         exact: flag("exact"),
         direct: false,
@@ -1557,6 +1560,7 @@ impl VoiceHost for AppVoiceHost {
                 transcript: request.transcript.clone(),
                 title_alt: request.title_alt.clone(),
                 title_weak: request.title_weak.clone(),
+                deadline: request.deadline,
                 exact: request.exact,
                 quiet: request.direct,
                 trace_id: request.direct.then(|| request.request_id.clone()),
@@ -2861,6 +2865,7 @@ mod tests {
             transcript: None,
             title_alt: None,
             title_weak: None,
+            deadline: None,
             can_ask: false,
             exact: false,
             direct: true,
@@ -3026,6 +3031,7 @@ mod tests {
             transcript: None,
             title_alt: None,
             title_weak: None,
+            deadline: None,
             can_ask: false,
             exact: false,
             direct: true,
@@ -3227,6 +3233,7 @@ mod tests {
                 transcript: None,
                 title_alt: None,
                 title_weak: None,
+                deadline: None,
                 can_ask: false,
                 exact: false,
                 direct: origin == Origin::Direct,
@@ -3253,6 +3260,7 @@ mod tests {
             transcript: None,
             title_alt: None,
             title_weak: None,
+            deadline: None,
             can_ask: false,
             exact: false,
             direct: false,

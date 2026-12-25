@@ -362,6 +362,7 @@ fn song_plan(title: &str, artist: &str, queries: &[&str], confidence: Confidence
         kind: PlanKind::Song,
         title: title.into(),
         artist: artist.into(),
+        singer: String::new(),
         queries: queries.iter().map(|q| q.to_string()).collect(),
         confidence,
         question: String::new(),
@@ -383,7 +384,6 @@ fn infer_with(brain: FakeBrain) -> (SongInfer, Arc<FakeBrain>) {
     (
         SongInfer::with_brain(
             brain.clone(),
-            Duration::from_secs(3),
             Duration::from_secs(8),
         ),
         brain,
@@ -802,7 +802,7 @@ async fn slow_brain_gives_up_after_the_extra_budget() {
     let mut brain = FakeBrain::new(song_plan("밤편지", "IU", &["밤편지 IU"], Confidence::High));
     brain.plan_delay = Duration::from_secs(5);
     let brain = Arc::new(brain);
-    let infer = SongInfer::with_brain(brain, Duration::from_millis(100), Duration::from_secs(8));
+    let infer = SongInfer::with_brain(brain, Duration::from_millis(100));
     let search = FakeSearch::with(&[("밤편지", bampyeonji_hits())]);
     let started = Instant::now();
     let report = infer.infer(&ask("밤편지", ""), &search).await;
@@ -835,7 +835,7 @@ async fn slow_brain_fallback_keeps_songs_only() {
         Arc::new(brain)
     };
     // 원래 검색 뒤 기다림(extra)을 넘김 — 뉴스는 빼고 노래.
-    let infer = SongInfer::with_brain(slow(), Duration::from_millis(100), Duration::from_secs(8));
+    let infer = SongInfer::with_brain(slow(), Duration::from_millis(100));
     let search = FakeSearch::with(&[("복구노코토", vec![news.clone(), song])]);
     let report = infer.infer(&ask("복구노코토", ""), &search).await;
     assert!(
@@ -844,7 +844,7 @@ async fn slow_brain_fallback_keeps_songs_only() {
         report.outcome
     );
     // 전체 상한(hard cap)에 걸려도 같다 — 노래가 없으면 못 찾음.
-    let infer = SongInfer::with_brain(slow(), Duration::from_secs(8), Duration::from_millis(200));
+    let infer = SongInfer::with_brain(slow(), Duration::from_millis(200));
     let search = FakeSearch::with(&[("복구노코토", vec![news])]);
     let report = infer.infer(&ask("복구노코토", ""), &search).await;
     assert!(matches!(&report.outcome, Outcome::NoMatch { .. }), "{:?}", report.outcome);
@@ -963,7 +963,7 @@ async fn live_song_infer_table() {
     let (key, _) = crate::player::drift_filter::load_api_key(&data_root)
         .expect("키가 없어요 (MUSICBOT_ANTHROPIC_API_KEY_FILE 또는 ANTHROPIC_API_KEY)");
     let brain = Arc::new(AnthropicBrain::new(key).unwrap());
-    let infer = SongInfer::with_brain(brain, DEFAULT_EXTRA, HARD_CAP);
+    let infer = SongInfer::with_brain(brain, HARD_CAP);
     // 추론 시간만 따로 보려고 예산을 넉넉히 둔 판도 같이 돌린다(시간 초과가 결과표를 가리지 않게).
     let ytdlp = crate::media::ytdlp::YtDlp {
         exe: std::env::var("YTDLP").unwrap_or_else(|_| "yt-dlp".into()),
@@ -1091,9 +1091,9 @@ async fn medium_confidence_with_matching_first_skips_choose() {
     );
 }
 
-/// 고르기 단계가 늦으면 모델이 확인하지 않은 AI 1순위 대신 **원래 검색**을 담는다.
+/// 고르기 단계가 늦고 AI 후보가 확실하지 않으면, 들은 말과 맞는 **원래 검색** 결과만 담는다.
 #[tokio::test]
-async fn slow_choose_falls_back_to_the_plain_search() {
+async fn slow_choose_falls_back_only_to_what_was_heard() {
     struct SlowChoose(FakeBrain);
     impl SongBrain for SlowChoose {
         fn guess<'a>(&'a self, _ask: &'a SongAsk) -> BoxFuture<'a, Result<(Vec<Guess>, Usage), String>> {
@@ -1123,17 +1123,20 @@ async fn slow_choose_falls_back_to_the_plain_search() {
     let infer = SongInfer::with_brain(
         Arc::new(brain),
         Duration::from_millis(200),
-        Duration::from_secs(8),
     );
     let mut search = FakeSearch::with(&[("僕のこと", boku_hits()), ("보쿠노", bampyeonji_hits())]);
     search.delay = Duration::from_millis(20);
     let report = infer.infer(&ask("보쿠노", ""), &search).await;
+    // 「보쿠노」로 찾은 「밤편지」는 그렇게 들리지 않는다 — 담지 않는다.
+    assert!(matches!(&report.outcome, Outcome::NoMatch { .. }), "{:?}", report.outcome);
+    assert_eq!(report.calls, 2, "고르기를 불렀다(비용 계산에 들어간다)");
+    // 검색 결과가 들은 말과 맞으면 담는다.
+    let report = infer.infer(&ask("밤편지", ""), &FakeSearch::with(&[("僕のこと", boku_hits()), ("밤편지", bampyeonji_hits())])).await;
     assert!(
         matches!(&report.outcome, Outcome::Fallback { baseline: PlainPick::Track(track), .. } if track.content_id == "bp1"),
         "{:?}",
         report.outcome
     );
-    assert_eq!(report.calls, 2, "고르기를 불렀다(비용 계산에 들어간다)");
 }
 
 /// 실측: 「아무거나」에서 검색어 목록이 비어 왔다 — 제목·가수로 대신 찾는다.
@@ -1241,7 +1244,6 @@ async fn total_time_is_capped_even_when_search_hangs() {
     brain.plan_delay = Duration::from_secs(30);
     let infer = SongInfer::with_brain(
         Arc::new(brain),
-        Duration::from_millis(100),
         Duration::from_millis(300),
     );
     let mut search = FakeSearch::with(&[("밤편지", bampyeonji_hits())]);
@@ -1647,6 +1649,7 @@ fn guess(title: &str, artist: &str, reading: &str) -> Guess {
         artist: artist.into(),
         reading: reading.into(),
         query: format!("{title} {artist}"),
+        singer: String::new(),
     }
 }
 
@@ -1792,7 +1795,7 @@ async fn sound_search_never_exceeds_the_old_ceiling() {
     let mut brain = unclear_brain();
     brain.guess_delay = Duration::from_secs(60);
     let cap = Duration::from_millis(100);
-    let infer = SongInfer::with_brain(Arc::new(brain), cap, cap);
+    let infer = SongInfer::with_brain(Arc::new(brain), cap);
     let started = Instant::now();
     let report = infer.infer(&ask("복구 놓고 또", ""), &FakeSearch::default()).await;
     assert!(matches!(report.outcome, Outcome::NoMatch { .. }));
@@ -1806,7 +1809,7 @@ async fn late_or_failed_brain_still_uses_the_history() {
     slow.plan_delay = Duration::from_secs(60);
     let short = Duration::from_millis(100);
     for brain in [slow, FakeBrain::failing()] {
-        let infer = SongInfer::with_brain(Arc::new(brain), short, short);
+        let infer = SongInfer::with_brain(Arc::new(brain), short);
         let search = FakeSearch::with(&[("복구 놓고 또", vec![news()])]);
         let report = infer.infer(&listening("복구 놓고 또"), &search).await;
         assert_eq!(picked_id(&report), Some(("p04", true)), "{:?}", report.outcome);
@@ -1875,8 +1878,269 @@ async fn live_sound_search() {
     ] {
         let mut brain = unclear_brain();
         brain.guesses = answer.into_iter().collect();
-        let infer = SongInfer::with_brain(Arc::new(brain), DEFAULT_EXTRA, HARD_CAP);
+        let infer = SongInfer::with_brain(Arc::new(brain), HARD_CAP);
         let report = infer.infer(&ask(heard, ""), &ytdlp).await;
         println!("{heard} → {} | {:?}", report.summary_line(), report.rescue);
     }
+}
+
+// ───────────── 시간 초과·가수+곡 (v4.99) ─────────────
+
+/// 고르기가 끝나지 않는 가짜 Claude.
+struct StuckChoose(FakeBrain);
+
+impl SongBrain for StuckChoose {
+    fn plan<'a>(&'a self, ask: &'a SongAsk) -> BoxFuture<'a, Result<(Plan, Usage), String>> {
+        self.0.plan(ask)
+    }
+    fn choose<'a>(&'a self, _: &'a SongAsk, _: &'a Plan, _: &'a [String]) -> BoxFuture<'a, Result<(Choice, Usage), String>> {
+        Box::pin(std::future::pending())
+    }
+    fn guess<'a>(&'a self, ask: &'a SongAsk) -> BoxFuture<'a, Result<(Vec<Guess>, Usage), String>> {
+        self.0.guess(ask)
+    }
+}
+
+fn sung(singer: &str, plan: Plan) -> Plan {
+    Plan { singer: singer.into(), ..plan }
+}
+
+fn meltdown() -> SearchHit {
+    hit("md1", "[한글자막] 오빠는 끝! op Full - 아이덴TT 멜트다운 / 에나코 feat.P마루사마", "자막 채널", 200.0, 3_000_000, false)
+}
+
+fn melt_hits() -> Vec<SearchHit> {
+    vec![
+        hit("ml1", "【初音ミク】 メルト 【オリジナル】", "ryo (supercell)", 260.0, 20_000_000, true),
+        hit("ml2", "Melt (メルト)  ㅣ아카네 리제 【Cover】", "아카네 리제 AKANE LIZE", 259.0, 300_000, false),
+        hit("ml3", "メルト 歌ってみた / 다른사람", "다른사람", 262.0, 5_000_000, false),
+    ]
+}
+
+/// 2026-12-25 운영(vr-e184…): 「리제 멜트」 → 「이제 멜트」. 9초에 끊겨 「멜트다운」 영상이 비교 없이 담겼다.
+/// 시간이 넘어도 원래 검색 결과는 들은 말과 맞을 때만 담는다. 맞는 것은 그대로 담는다.
+#[tokio::test]
+async fn a_late_fallback_must_sound_like_what_was_heard() {
+    let cases = [
+        ("이제 멜트", meltdown(), false),
+        ("아카네 리제 멜트", hit("gd1", "Golden - HUNTR/X (KPop Demon Hunters)ㅣAkane Lize x Aokumo Rin", "Aokumo Rin", 200.0, 90_000, false), false),
+        ("우리 사이 나비", hit("n1", "Some Band - Unrelated Song (Official MV)", "Some Band", 200.0, 9_000_000, true), false),
+        ("아이유 밤편지", hit("ok1", "[MV] IU(아이유) _ Through the Night(밤편지)", "1theK (원더케이)", 254.0, 90_000_000, true), true),
+        ("요네즈 켄시 레몬", hit("ok2", "米津玄師 Kenshi Yonezu - Lemon", "Kenshi Yonezu 米津玄師", 275.0, 900_000_000, true), true),
+        ("반디 오도리코", hit("ok3", "踊り子 / Vaundy：MUSIC VIDEO", "Vaundy", 230.0, 90_000_000, true), true),
+        // 제목만 우연히 들어 있고 나머지 낱말이 그 영상과 상관없으면 담지 않는다.
+        ("오늘 저녁 레몬", hit("no1", "米津玄師 Kenshi Yonezu - Lemon", "Kenshi Yonezu 米津玄師", 275.0, 900_000_000, true), false),
+    ];
+    for (heard, found, expected) in cases {
+        let mut brain = FakeBrain::new(song_plan("", "", &[], Confidence::Low));
+        brain.plan_delay = Duration::from_secs(30);
+        let infer = SongInfer::with_brain(Arc::new(brain), Duration::from_millis(80));
+        let search = FakeSearch::with(&[(heard, vec![found.clone()])]);
+        let report = infer.infer(&ask(heard, ""), &search).await;
+        let queued = matches!(&report.outcome, Outcome::Fallback { baseline: PlainPick::Track(t), .. } if t.content_id == found.track.content_id);
+        assert_eq!(queued, expected, "{heard}: {:?}", report.outcome);
+        if !expected {
+            assert!(matches!(report.outcome, Outcome::NoMatch { .. }), "{heard}: {:?}", report.outcome);
+        }
+    }
+}
+
+/// 고르는 중에 시간이 넘어도 이미 찾은 후보는 버리지 않는다. 계획이 불확실하고 소리도 다르면 담지 않는다.
+#[tokio::test]
+async fn candidates_found_before_the_deadline_are_used() {
+    for (singer, title, confidence, expected) in [
+        ("", "メルト", Confidence::Medium, Some("ml1")),
+        ("아카네 리제", "メルト", Confidence::Medium, Some("ml2")),
+        ("", "メルト", Confidence::Low, None),
+        ("", "Lemon", Confidence::Medium, None),
+        // 제목이 같아도 계획한 가수의 곡이 아니면 확인 없이 담지 않는다.
+        ("", "メルト|다른 밴드", Confidence::Medium, None),
+        // 그 가수의 것이 후보에 없으면 확인 없이 담지 않는다.
+        ("아이유", "メルト", Confidence::Medium, None),
+    ] {
+        // 1순위가 계획과 맞아 고르기를 건너뛰는 길이 아니라, 고르기까지 가게 원곡 가수를 다르게 적는다.
+        let (title, artist) = title.split_once('|').unwrap_or((title, "supercell feat. 初音ミク"));
+        let plan = sung(singer, song_plan(title, artist, &["찾기"], confidence));
+        let infer = SongInfer::with_brain(Arc::new(StuckChoose(FakeBrain::new(plan))), Duration::from_millis(80));
+        let search = FakeSearch::with(&[("찾기", melt_hits()), ("이제 멜트", vec![meltdown()])]);
+        let report = infer.infer(&ask("이제 멜트", ""), &search).await;
+        assert_eq!(picked_id(&report).map(|p| p.0), expected, "{singer} {title}: {:?}", report.outcome);
+        if expected.is_none() {
+            assert!(matches!(report.outcome, Outcome::NoMatch { .. }), "{:?}", report.outcome);
+        }
+    }
+}
+
+/// Claude 호출 하나가 시간 초과로 끝난 것도 「늦음」이다 — 비교 없이 담지 않는다.
+#[tokio::test]
+async fn a_timed_out_call_is_treated_as_late() {
+    let mut brain = FakeBrain::failing();
+    brain.plan = Err(TIMED_OUT.into());
+    let (infer, _) = infer_with(brain);
+    let search = FakeSearch::with(&[("이제 멜트", vec![meltdown()])]);
+    let report = infer.infer(&ask("이제 멜트", ""), &search).await;
+    assert!(matches!(report.outcome, Outcome::NoMatch { .. }), "{:?}", report.outcome);
+}
+
+/// 가수를 말하면 그 가수가 부른 판, 말하지 않았거나 원곡 가수를 말했으면 원곡. 남의 커버는 여전히 뺀다.
+#[tokio::test]
+async fn a_named_singer_beats_the_original() {
+    for (singer, expected) in [("아카네 리제", "ml2"), ("리제", "ml2"), ("Lize", "ml2"), ("", "ml1"), ("初音ミク", "ml1"), ("아이유", "ml1")] {
+        let plan = sung(singer, song_plan("メルト", "初音ミク", &["찾기"], Confidence::Medium));
+        let (infer, brain) = infer_with(FakeBrain::new(plan));
+        let search = FakeSearch::with(&[("찾기", melt_hits())]);
+        let report = infer.infer(&ask("리제 멜트", ""), &search).await;
+        assert_eq!(picked_id(&report).map(|p| p.0), Some(expected), "{singer}: {:?}", report.outcome);
+        assert!(!report.candidates.iter().any(|title| title.contains("다른사람")), "{:?}", report.candidates);
+        // 부른 가수의 것이 없으면 확인하고 담는다.
+        assert_eq!(brain.chooses.load(Ordering::SeqCst), usize::from(singer == "아이유"), "{singer}");
+    }
+}
+
+/// 「리제가 부른 멜트 커버」처럼 커버라고 말해도 다른 사람의 커버는 섞이지 않는다. 가수를 안 말하면 누구 것이든 된다.
+#[tokio::test]
+async fn a_named_singers_cover_excludes_other_covers() {
+    for (singer, others) in [("아카네 리제", false), ("", true)] {
+        let plan = sung(singer, song_plan("メルト", "初音ミク", &["찾기"], Confidence::Low));
+        let (infer, _) = infer_with(FakeBrain::new(plan));
+        let search = FakeSearch::with(&[("찾기", melt_hits())]);
+        let report = infer.infer(&ask("리제 멜트 커버", ""), &search).await;
+        assert!(report.candidates.iter().any(|title| title.contains("아카네 리제")));
+        assert_eq!(report.candidates.iter().any(|title| title.contains("다른사람")), others, "{:?}", report.candidates);
+    }
+}
+
+/// 가수+곡 — 널리 알려진 곡과, 시험용 커버 영상 제목.
+fn played_with_singers() -> Vec<TrackRef> {
+    let mut history = played();
+    history.extend(
+        [
+            ("s01", "メルト covered by 아카네 리제", "아카네 리제 AKANE LIZE"),
+            ("s06", "ray - Super Princess Kaguya! Ver. / BUMP OF CHICKEN | Shirayuki Hina x Akane Rize Cover", "시라유키 히나 SHIRAYUKI HINA"),
+            ("s07", "Asu no Yozora Shoukaihan(アスノヨゾラ哨戒班)ㅣAkane Lize 【COVER】", "아카네 리제 AKANE LIZE"),
+            ("s02", "新時代 (ウタ from ONE PIECE FILM RED)", "Ado"),
+            ("s03", "[MV] IU(아이유) _ Good Day(좋은 날)", "1theK (원더케이)"),
+            ("s04", "볼빨간사춘기 - 여행 [가사]", "가사 채널"),
+            ("s05", "태연 (TAEYEON) - 만약에", "태연 - Topic"),
+        ]
+        .iter()
+        .map(|(id, title, channel)| hit(id, title, channel, 240.0, 0, false).track),
+    );
+    history
+}
+
+/// 가수 이름까지 깨진 말을 서버 기록의 이름으로 맞춘다. 커버라도 그 가수가 부른 것이면 그것을 담는다.
+#[tokio::test]
+async fn garbled_singer_and_song_are_found_in_the_history() {
+    let history = played_with_singers();
+    let mut missed = Vec::new();
+    for (heard, id) in [
+        ("이제 멜트", "s01"),
+        ("리제 멜트", "s01"),
+        ("아카네 이제 멜트", "s01"),
+        ("멜트 리제", "s01"),
+        ("이제 아스노 요조라 쇼카이한", "s07"),
+        ("아도 신지다이", "s02"),
+        ("아이유 조은 날", "s03"),
+        ("볼 빨간 사춘기 여행", "s04"),
+        ("태현 만약에", "s05"),
+        ("반디 가이쥬노 하나우타", "p08"),
+        ("요아소비 군죠", "p03"),
+        ("에이머 잔쿄 산카", "p10"),
+    ] {
+        let mut request = ask(heard, &format!("{heard} 틀어줘"));
+        request.listen(&history);
+        // 계획이 자신 없으면 검색 없이 바로 서버 기록으로 간다.
+        let (infer, _) = infer_with(FakeBrain::new(song_plan(heard, "", &["딴 검색어"], Confidence::Low)));
+        let search = FakeSearch::with(&[("딴 검색어", vec![meltdown()])]);
+        let report = infer.infer(&request, &search).await;
+        if picked_id(&report).map(|p| p.0) != Some(id) {
+            let near: Vec<_> = request.near.iter().take(3).map(|m| (m.part.clone(), m.distance)).collect();
+            missed.push(format!("{heard} → {id}: {:?} near={near:?} singers={:?}", report.outcome, request.singers));
+        }
+    }
+    assert!(missed.is_empty(), "{missed:#?}");
+}
+
+/// 가수 이름만 말한 것으로는 서버 기록의 아무 곡이나 담지 않는다 — AI 가 그 가수의 곡을 고르게 둔다.
+#[test]
+fn a_singer_alone_is_not_a_song() {
+    for heard in ["요아소비", "미세스 그린애플", "버스커 버스커", "볼 빨간 사춘기", "아카네 리제", "아카네 이제"] {
+        let mut request = ask(heard, "");
+        request.listen(&played_with_singers());
+        assert!(request.sure.is_empty(), "{heard}: {:?}", request.sure);
+    }
+}
+
+/// 앞·뒤 낱말과 비슷하게 들리는 가수를 힌트로 보낸다. 관계없는 말에는 붙지 않는다.
+#[test]
+fn similar_singers_are_sent_as_hints() {
+    let history = played_with_singers();
+    for (heard, name) in [("이제 멜트", "아카네 리제"), ("아도 아무 노래", "Ado"), ("좋은 날 아이유", "아이유"), ("반디 오도리코", "Vaundy")] {
+        let mut request = ask(heard, "");
+        request.listen(&history);
+        assert!(request.singers.iter().any(|s| s.contains(name)), "{heard}: {:?}", request.singers);
+        assert!(build_plan_prompt(&request).contains("similar_sounding_singers_here"));
+    }
+    let mut request = ask("오늘 저녁 뭐 먹지", "");
+    request.listen(&history);
+    assert!(request.singers.is_empty(), "{:?}", request.singers);
+    // 곡 제목은 가수 힌트가 아니다.
+    let mut request = ask("오도리코 노래", "");
+    request.listen(&history);
+    assert!(!request.singers.iter().any(|s| s.contains("踊り子")), "{:?}", request.singers);
+}
+
+/// 서버 기록에 없는 가수+곡 — 소리 추측이 가수를 나눠 답하면 이어서 견주고, 그 가수의 영상을 고른다.
+#[tokio::test]
+async fn a_guess_with_a_singer_is_compared_together() {
+    let mut brain = unclear_brain();
+    brain.guesses = vec![Guess {
+        singer: "아카네 리제".into(),
+        query: "리제 メルト".into(),
+        ..guess("メルト", "supercell", "메루토")
+    }];
+    let (infer, _) = infer_with(brain);
+    let search = FakeSearch::with(&[("리제 メルト", melt_hits())]);
+    let report = infer.infer(&ask("이제 멜트", ""), &search).await;
+    assert_eq!(picked_id(&report).map(|p| p.0), Some("ml2"), "{:?}", report.outcome);
+}
+
+/// 받아쓰기가 얼마나 걸렸든 말이 끝난 때부터의 마감 안에 답한다 — AI 도 검색도 멈춰 있어도.
+#[tokio::test]
+async fn the_deadline_counts_from_the_end_of_speech() {
+    for left_ms in [0_u64, 300, 3_200] {
+        let mut brain = FakeBrain::new(song_plan("밤편지", "", &["밤편지"], Confidence::High));
+        brain.plan_delay = Duration::from_secs(60);
+        let infer = SongInfer::with_brain(Arc::new(brain), HARD_CAP);
+        let mut search = FakeSearch::default();
+        search.delay = Duration::from_secs(60);
+        let started = Instant::now();
+        let left = Duration::from_millis(left_ms);
+        let request = SongAsk { deadline: Some(started + left), ..ask("밤편지", "") };
+        let report = infer.infer(&request, &search).await;
+        assert!(matches!(report.outcome, Outcome::NoMatch { .. }), "{:?}", report.outcome);
+        assert!(started.elapsed() < left + Duration::from_millis(700), "{left:?}: {:?}", started.elapsed());
+        // AI 를 끈 서버의 검색도 같은 마감을 지킨다.
+        let started = Instant::now();
+        assert!(matches!(plain_pick_until(&request, &search, started + left).await, PlainPick::NotFound));
+        assert!(started.elapsed() < left + Duration::from_millis(700));
+    }
+}
+
+/// 보통 받아쓰기(실측 ≈3.5초)라면 추론이 제 상한을 다 쓸 수 있다.
+#[test]
+fn the_usual_transcription_leaves_the_full_budget() {
+    assert!(Duration::from_millis(3_500) + HARD_CAP + BASELINE_TAIL <= WHOLE_LIMIT);
+}
+
+/// 서버 기록 1,800곡과 견주는 시간 — 답을 늦추지 않아야 한다(디버그 빌드에서도 넉넉히).
+#[test]
+fn listening_to_a_long_history_is_quick() {
+    let history: Vec<TrackRef> = played_with_singers().into_iter().cycle().take(1_800).collect();
+    let mut request = ask("아카네 이제 멜트", "");
+    let started = Instant::now();
+    request.listen(&history);
+    println!("1,800곡: {:?}", started.elapsed());
+    assert!(started.elapsed() < Duration::from_secs(8), "{:?}", started.elapsed());
 }

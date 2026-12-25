@@ -48,17 +48,18 @@ const API_VERSION: &str = "2026-10-21";
 pub const PRICE_INPUT_PER_MTOK: f64 = 0.10;
 pub const PRICE_OUTPUT_PER_MTOK: f64 = 0.50;
 
-/// 원래 검색이 끝난 뒤 AI 를 더 기다려 주는 시간. 넘으면 원래 검색 결과로 간다.
-/// 2026-12-17 보조 PC 실측: 계획 ≈1.5초 + 유튜브 검색 ≈3초 + 고르기 ≈1초 — 3초·6초로는 「복구노코토」(僕のこと)처럼
-/// 계획이 맞아도 검색 중에 끊겨 받아쓴 말 그대로 검색(엉뚱한 영상)으로 갔다. 그래서 5초·9초.
-pub const DEFAULT_EXTRA: Duration = Duration::from_secs(5);
-/// 추론 전체 시간 상한(원래 검색과 같이 시작). 넘으면 AI 결과는 버린다.
-pub const HARD_CAP: Duration = Duration::from_secs(9);
+/// 추론 전체 시간 상한(원래 검색과 같이 시작). 정확도가 먼저다 — 오너 결정 2026-12-25 「시간 더 걸려도 됨」.
+/// 보조 PC 실측: 계획 2.7~4.2초 + 검색 4~6초 + 고르기 1~2초, 소리로 다시 찾으면 추측 2초 + 검색 4초가 더 든다.
+/// 예전의 9초에서는 맞는 후보를 찾아 놓고도 고르는 중에 끊겼다. 받아쓰기(≈3.5초)까지 더해 25초 안에 끝난다.
+pub const HARD_CAP: Duration = Duration::from_secs(18);
 /// 상한에 닿았는데 원래 검색도 아직이면 그것만 이만큼 더 기다린다. 그래도 안 끝나면 「못 찾음」.
-/// (AI 를 끈 서버의 검색 시간과 같은 몫이다 — AI 때문에 늘어나는 시간은 [`HARD_CAP`] 까지다.)
-pub const BASELINE_TAIL: Duration = Duration::from_secs(4);
+pub const BASELINE_TAIL: Duration = Duration::from_secs(3);
 /// HTTP 한 번의 시간 제한.
-const CALL_TIMEOUT: Duration = Duration::from_secs(5);
+const CALL_TIMEOUT: Duration = Duration::from_secs(8);
+/// 말이 끝난 때부터 답까지의 전체 상한 — 받아쓰기·다시 받아쓰기·추론·검색을 모두 합친다.
+pub const WHOLE_LIMIT: Duration = Duration::from_secs(25);
+/// 호출 시간 초과 오류 문구 — 키·형식 오류와 달리 「늦음」으로 다룬다.
+const TIMED_OUT: &str = "시간 초과";
 
 /// 검색어 하나당 후보 수.
 pub const SEARCH_COUNT: usize = 5;
@@ -86,6 +87,8 @@ const NEAR_TITLES: usize = 5;
 const WEAK_BACKING: f64 = 0.4;
 /// 낮은 확신으로 고른 곡이 이보다 다르게 들리면 담지 않고 다시 찾는다.
 const UNLIKE: f64 = 0.4;
+/// 첫 계획에 힌트로 줄 「말의 앞뒤와 비슷하게 들리는 가수」 수.
+const SINGER_HINTS: usize = 8;
 /// 다시 추측한 곡 중 검색해 볼 수.
 const MAX_GUESSES: usize = 2;
 
@@ -107,12 +110,16 @@ pub struct SongAsk {
     pub sure: Vec<sound::Match>,
     /// 서버가 튼 곡 제목(최신이 앞). 소리로 다시 추측할 때만 보낸다.
     pub played: Vec<String>,
+    /// 서버가 튼 곡의 채널·가수 이름 중 들은 말의 앞·뒤와 비슷하게 들리는 것. 힌트로만 쓴다.
+    pub singers: Vec<String>,
     /// 서버 최근 재생·자동추천 곡 **제목만**, 최신이 앞. 요청자 이름·아티스트는 보내지 않는다.
     pub recent: Vec<String>,
     /// 지금 곡과 대기열(제목만).
     pub queue: Vec<String>,
     /// 이보다 긴 영상은 사용자가 따로 말하지 않으면 빼는 상한(분).
     pub max_minutes: u32,
+    /// 이때까지는 답해야 한다(말이 끝난 때부터 잰 전체 상한). 없으면 [`HARD_CAP`] 만 본다.
+    pub deadline: Option<Instant>,
 }
 
 impl Default for SongAsk {
@@ -125,9 +132,11 @@ impl Default for SongAsk {
             near: Vec::new(),
             sure: Vec::new(),
             played: Vec::new(),
+            singers: Vec::new(),
             recent: Vec::new(),
             queue: Vec::new(),
             max_minutes: rank::DEFAULT_MAX_MINUTES,
+            deadline: None,
         }
     }
 }
@@ -168,6 +177,10 @@ impl SongAsk {
                 .collect();
             sure = sound::sure(&[weak], &backed).into_iter().cloned().collect();
         }
+        let mut said = heard;
+        said.extend(self.title_weak.as_deref());
+        let singers = sound::singers(&said, history, SINGER_HINTS);
+        self.singers = singers.iter().map(|name| clip_to(name, 40)).collect();
         self.played = history
             .iter()
             .take(PLAYED_TITLES)
@@ -191,6 +204,14 @@ impl SongAsk {
     }
 }
 
+impl SongAsk {
+    /// AI 가 끝까지 못 간 때 받아쓴 말 그대로의 검색 결과를 담아도 되나 — 통째로 비슷하게 들리거나,
+    /// 제목과 같게 들리는 토막 말고 남는 낱말이 모두 그 영상의 가수 이름이어야 한다.
+    fn fits(&self, track: &TrackRef) -> bool {
+        self.sounds_like(track) || self.heard().iter().any(|heard| sound::title_and_names(heard, track))
+    }
+}
+
 /// 소리로 다시 추측한 곡 하나.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Guess {
@@ -199,6 +220,8 @@ pub struct Guess {
     /// 그 제목을 한국 사람이 들리는 대로 한글로 적은 것 — 들은 말과 견준다.
     pub reading: String,
     pub query: String,
+    /// 말한 사람이 부른 가수(없으면 빈 글).
+    pub singer: String,
 }
 
 /// 1단계 — 계획.
@@ -206,7 +229,10 @@ pub struct Guess {
 pub struct Plan {
     pub kind: PlanKind,
     pub title: String,
+    /// 원곡 가수.
     pub artist: String,
+    /// 말한 사람이 **직접 부른** 가수(없으면 빈 글) — 그 가수가 부른 판이 원곡보다 앞선다.
+    pub singer: String,
     pub queries: Vec<String>,
     pub confidence: Confidence,
     /// 무엇을 가리키는지 모를 때 되물을 한 문장(한국어).
@@ -546,6 +572,13 @@ pub async fn plain_pick(ask: &SongAsk, search: &dyn SongSearch) -> PlainPick {
     }
 }
 
+/// [`plain_pick`] 을 `deadline` 까지만 기다린다.
+async fn plain_pick_until(ask: &SongAsk, search: &dyn SongSearch, deadline: Instant) -> PlainPick {
+    tokio::time::timeout_at(deadline.into(), plain_pick(ask, search))
+        .await
+        .unwrap_or(PlainPick::NotFound)
+}
+
 /// AI 와 같이 돌리는 원래 검색 — 같은 검색 결과로 (그냥 고른 것, **노래 영상만** 남겨 고른 것)을 함께 만든다.
 /// 노래 쪽은 AI 가 「무슨 곡인지 모르겠다」고 했을 때 쓴다(뉴스·강의·쇼츠를 담지 않게). 둘 중 하나라도 비면
 /// 넓게 한 번 더 찾는다(검색은 많아야 두 번 — 원래 검색과 같다).
@@ -612,6 +645,8 @@ enum Trouble {
     Unsure(String),
     /// 호출이 실패했다(키·HTTP·형식).
     Failed(String),
+    /// 호출 하나가 제시간에 안 왔거나 고르기가 실패했다 — 여기까지 찾은 것 중 맞는 것만 쓴다.
+    Late(String),
 }
 
 /// AI 가 가리키는 말이 아닌데 「모르겠다(unclear)」고 답했다는 표시 — 이때는 노래 영상만 남긴 원래 검색으로 가고,
@@ -640,7 +675,6 @@ struct Budget {
 #[derive(Clone)]
 pub struct SongInfer {
     brain: Option<Arc<dyn SongBrain>>,
-    extra: Duration,
     hard_cap: Duration,
     budget: Arc<std::sync::Mutex<Budget>>,
 }
@@ -659,16 +693,14 @@ impl SongInfer {
     pub fn disabled() -> Self {
         Self {
             brain: None,
-            extra: DEFAULT_EXTRA,
             hard_cap: HARD_CAP,
             budget: Arc::default(),
         }
     }
 
-    pub fn with_brain(brain: Arc<dyn SongBrain>, extra: Duration, hard_cap: Duration) -> Self {
+    pub fn with_brain(brain: Arc<dyn SongBrain>, hard_cap: Duration) -> Self {
         Self {
             brain: Some(brain),
-            extra,
             hard_cap,
             budget: Arc::default(),
         }
@@ -713,7 +745,7 @@ impl SongInfer {
         };
         match AnthropicBrain::new(key) {
             Ok(brain) => (
-                Self::with_brain(Arc::new(brain), DEFAULT_EXTRA, HARD_CAP),
+                Self::with_brain(Arc::new(brain), HARD_CAP),
                 format!("음성 곡 추론: 켜짐 ({MODEL}, {source})"),
             ),
             Err(error) => (
@@ -750,10 +782,13 @@ impl SongInfer {
             Box::pin(plain_pick_pair(ask, search));
         let mut smart_fut: BoxFuture<'_, Result<Outcome, Trouble>> =
             Box::pin(smart(brain.as_ref(), ask, search, &progress));
-        let hard = tokio::time::sleep(self.hard_cap);
+        // 받아쓰기가 오래 걸렸으면 남은 시간만 쓴다 — 말이 끝난 때부터의 전체 상한을 지킨다.
+        let end = started + self.hard_cap + BASELINE_TAIL;
+        let end = ask.deadline.map_or(end, |limit| limit.min(end));
+        let stop = end.checked_sub(BASELINE_TAIL).map_or(started, |at| at.max(started));
+        let hard = tokio::time::sleep_until(stop.into());
         tokio::pin!(hard);
         let mut baseline: Option<(PlainPick, PlainPick)> = None;
-        let mut grace: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
         let report = |outcome: Outcome| {
             let progress = std::mem::take(&mut *progress.lock().unwrap());
             Report {
@@ -768,22 +803,13 @@ impl SongInfer {
                 rescue: progress.rescue,
             }
         };
-        // 시간이 넘었다 — AI 가 어디까지 왔든 원래 검색으로 간다. 고르기 전의 AI 1순위는
-        // 모델이 확인하지 않은 후보라 담지 않는다. 서버가 튼 곡 중 똑같이 들리는 것이 있으면 그것,
-        // 아니면 **노래 영상만** 남기고, 없으면 못 찾음(오너 규칙 2026-12-17).
-        let late = |reason: String, song: PlainPick| -> Outcome {
-            match played_now(ask, &progress) {
-                Some(found) => found,
-                None => songs_only(reason, song),
-            }
-        };
-        // 어떤 길로 가도 이때까지는 끝난다(원래 있던 상한 + 꼬리 — 늘리지 않았다).
-        let deadline = tokio::time::Instant::from_std(started) + self.hard_cap + BASELINE_TAIL;
+        // 어떤 길로 가도 이때까지는 끝난다.
+        let deadline = tokio::time::Instant::from_std(end);
+        let mut late: Option<String> = None;
         let outcome = loop {
             tokio::select! {
                 found = &mut baseline_fut, if baseline.is_none() => {
                     baseline = Some(found);
-                    grace = Some(Box::pin(tokio::time::sleep(self.extra)));
                 }
                 done = &mut smart_fut => {
                     break match done {
@@ -828,6 +854,10 @@ impl SongInfer {
                                 _ => songs_only(reason, PlainPick::NotFound),
                             }
                         }
+                        Err(Trouble::Late(reason)) => {
+                            late = Some(reason);
+                            Outcome::Off
+                        }
                         Err(Trouble::Failed(reason)) => {
                             // AI 호출이 실패했다 — 원래 검색으로 간다. 남은 시간(상한 + 꼬리) 안에서만.
                             if let Some(found) = played_now(ask, &progress) {
@@ -843,22 +873,37 @@ impl SongInfer {
                         }
                     };
                 }
-                _ = async { grace.as_mut().expect("grace").await }, if grace.is_some() => {
-                    let reason = format!("원래 검색보다 {}초 넘게 걸림", self.extra.as_secs_f64());
-                    break late(reason, baseline.take().map_or(PlainPick::NotFound, |(_, song)| song));
-                }
                 _ = &mut hard => {
-                    let reason = format!("{}초 안에 끝나지 않음", self.hard_cap.as_secs_f64());
-                    let found = match baseline.take() {
+                    late = Some(format!("{:.1}초 안에 끝나지 않음", stop.duration_since(started).as_secs_f64()));
+                    break Outcome::Off;
+                }
+            }
+        };
+        // 시간이 넘었다(전체 상한이거나 Claude 호출 하나가). 끝난 것만으로 고르되 **들은 말과 맞는 것만** 담는다 —
+        // 서버가 튼 같은 소리의 곡, AI 가 이미 찾아 둔 후보, 받아쓴 말 그대로의 검색 순서. 없으면 못 찾음.
+        let outcome = match late {
+            None => outcome,
+            Some(reason) => match played_now(ask, &progress).or_else(|| found_already(ask, &progress)) {
+                Some(found) => found,
+                None => {
+                    let song = match baseline.take() {
                         Some((_, song)) => song,
-                        None if !ask.sure.is_empty() => PlainPick::NotFound,
-                        None => tokio::time::timeout(BASELINE_TAIL, &mut baseline_fut)
+                        None => tokio::time::timeout_at(deadline, &mut baseline_fut)
                             .await
                             .map_or(PlainPick::NotFound, |(_, song)| song),
                     };
-                    break late(reason, found);
+                    match song {
+                        PlainPick::Track(track) if ask.fits(&track) => {
+                            progress.lock().unwrap().rescue = Some(Rescue {
+                                from: "search",
+                                distance: sound::track_distance(&ask.heard(), &track),
+                            });
+                            songs_only(reason, PlainPick::Track(track))
+                        }
+                        _ => songs_only(reason, PlainPick::NotFound),
+                    }
                 }
-            }
+            },
         };
         drop(smart_fut);
         report(outcome)
@@ -879,6 +924,41 @@ struct Progress {
     rescue: Option<Rescue>,
     /// 고르기가 물린 후보의 영상 id.
     rejected: Vec<String>,
+    /// 검색이 끝난 AI 후보 — 고르기 전에 시간이 넘으면 이 중 맞는 것을 쓴다.
+    found: Option<Found>,
+}
+
+/// 고르기 직전까지 온 AI 쪽 결과.
+struct Found {
+    plan: Plan,
+    note: Option<String>,
+    /// 순위대로의 후보. 두 번째 값은 바라지 않은 커버·라이브 등이 아닌가.
+    tracks: Vec<(TrackRef, bool)>,
+}
+
+/// 계획한 원곡 가수가 영상에 적혀 있나 — 같은 제목의 다른 곡을 거른다. 여럿이면(「ryo (supercell)」) 하나라도.
+fn by_artist(track: &TrackRef, artist: &str) -> bool {
+    artist.trim().is_empty() || sound::name_forms(artist).iter().any(|name| sound::credits(track, name))
+}
+
+/// 고르기를 못 마쳤을 때 — 이미 찾은 후보 중 확인 없이도 맞다고 볼 수 있는 것.
+/// 계획한 제목(가수를 말했으면 가수도)이 적혀 있고, 계획에 자신이 있었거나 들은 말처럼 들려야 한다.
+fn found_already(ask: &SongAsk, progress: &std::sync::Mutex<Progress>) -> Option<Outcome> {
+    let found = progress.lock().unwrap().found.take()?;
+    let plan = &found.plan;
+    let recommend = plan.kind == PlanKind::Recommend;
+    let (track, _) = found.tracks.into_iter().find(|(track, clean)| {
+        let titled = title_matches(track, &plan.title);
+        *clean
+            && if plan.singer.is_empty() { by_artist(track, &plan.artist) } else { sound::credits(track, &plan.singer) }
+            && ((titled && (recommend || plan.confidence != Confidence::Low)) || (!recommend && ask.sounds_like(track)))
+    })?;
+    Some(Outcome::Picked {
+        track,
+        confident: recommend,
+        reason: format!("시간이 모자라 「{}」 후보 중 맞는 것", plan_label(plan)),
+        note: found.note,
+    })
 }
 
 /// 서버 기록에서 똑같이 들린 곡 — 담을 수 있는 영상을 원곡 우선으로 하나와, 그것이 원곡 영상인지.
@@ -893,10 +973,18 @@ fn played_pick(ask: &SongAsk) -> Option<(TrackRef, bool)> {
             verified: own_channel(&m.track),
         })
         .collect();
-    let best = rank::rank(&[hits], ask.wants(), ask.max_minutes)
-        .kept
-        .into_iter()
-        .next()?;
+    let pick = |wants: Wants| rank::rank(std::slice::from_ref(&hits), wants, ask.max_minutes).kept.into_iter().next();
+    // 가수 이름까지 붙여 맞은 커버는 그 가수가 부른 판을 말한 것이다.
+    let named = |best: &Ranked| {
+        ask.sure.iter().any(|m| m.named && m.track.content_id == best.track().content_id)
+    };
+    let best = match pick(ask.wants()) {
+        Some(best) => best,
+        None => {
+            let cover = pick(Wants { cover: true, ..ask.wants() }).filter(named)?;
+            return Some((cover.hit.track, true));
+        }
+    };
     let original = best.traits.topic || best.traits.official || best.traits.verified;
     Some((best.hit.track, original))
 }
@@ -992,13 +1080,15 @@ async fn by_sound(
     .await;
     progress.lock().unwrap().stages.push(("추측 검색", step.elapsed()));
     for ((distance, guess), list) in guesses.into_iter().zip(lists) {
-        let mut kept = rank::rank(&[list], wants, ask.max_minutes).kept;
+        let mut kept = rank_for(&[list], wants, &guess.singer, &guess.artist, ask.max_minutes).kept;
         // 추측한 제목이 실제로 있는 노래 영상만. 가수까지 맞으면 앞으로(그 안에서는 원곡·조회수 순서 그대로).
         kept.retain(|ranked| rank::is_song_video(&ranked.hit) && title_matches(ranked.track(), &guess.title));
         let artist = normalize(&guess.artist);
         kept.sort_by_key(|ranked| {
             let track = ranked.track();
-            !artist.is_empty()
+            let by_singer = named_singer(&guess.singer, &guess.artist).is_some_and(|s| sound::credits(track, s));
+            !by_singer
+                && !artist.is_empty()
                 && !normalize(&format!("{} {}", track.display_title(), track.artist.as_deref().unwrap_or("")))
                     .contains(&artist)
         });
@@ -1029,14 +1119,23 @@ fn guess_distance(ask: &SongAsk, guess: &Guess) -> Option<f64> {
     let honest = if guess.title.chars().any(|c| c.is_ascii_alphabetic()) { 0.5 } else { 0.35 };
     // 제목을 읽을 수 없으면 모델이 적은 읽기를 확인할 길이 없다 — 믿지 않는다.
     let reading_ok = by_title.is_some_and(|distance| distance <= honest);
+    // 가수를 함께 말했으면 「가수 곡명」으로도 견준다(성을 빼고 부르기도 한다).
+    let singer = guess.singer.trim();
+    let mut singers = vec![String::new()];
+    if !singer.is_empty() {
+        singers.push(format!("{singer} "));
+        singers.extend(singer.split_whitespace().last().filter(|last| *last != singer).map(|last| format!("{last} ")));
+    }
     ask.heard()
         .into_iter()
         .chain(ask.title_weak.as_deref())
         .flat_map(|heard| {
-            [
-                sound::distance(heard, &guess.title),
-                sound::distance(heard, &guess.reading).filter(|_| reading_ok),
-            ]
+            singers.iter().flat_map(move |singer| {
+                [
+                    sound::distance(heard, &format!("{singer}{}", guess.title)),
+                    sound::distance(heard, &format!("{singer}{}", guess.reading)).filter(|_| reading_ok),
+                ]
+            })
         })
         .flatten()
         .filter(|distance| *distance <= sound::NEAR)
@@ -1055,7 +1154,10 @@ async fn smart(
     let (plan, usage) = brain
         .plan(ask)
         .await
-        .map_err(|error| Trouble::Failed(format!("계획 실패: {error}")))?;
+        .map_err(|error| {
+            let reason = format!("계획 실패: {error}");
+            if error.contains(TIMED_OUT) { Trouble::Late(reason) } else { Trouble::Failed(reason) }
+        })?;
     {
         let mut progress = progress.lock().unwrap();
         progress.usage.add(usage);
@@ -1087,6 +1189,10 @@ async fn smart(
         };
         return Ok(Outcome::Unclear { question });
     }
+    // 계획에 자신이 없는데 서버가 튼 곡 중 똑같이 들리는 것이 있으면 그쪽이 더 믿을 만하다 — 검색하지 않고 바로 간다.
+    if plan.kind == PlanKind::Song && plan.confidence == Confidence::Low && !ask.sure.is_empty() {
+        return Err(unsure("서버에서 튼 곡과 같은 소리"));
+    }
     let note = (plan.kind == PlanKind::Recommend).then(|| {
         if plan.note.trim().is_empty() {
             "분위기에 맞춰 골랐어".to_string()
@@ -1097,7 +1203,8 @@ async fn smart(
     let mut queries = clean_queries(&plan.queries);
     if queries.is_empty() && !plan.title.trim().is_empty() {
         // 검색어를 안 줬어도 제목을 줬으면 그걸로 찾는다(실측: 「아무거나」에서 빈 목록이 왔다).
-        queries = clean_queries(&[format!("{} {}", plan.title, plan.artist)]);
+        let by = if plan.singer.trim().is_empty() { &plan.artist } else { &plan.singer };
+        queries = clean_queries(&[format!("{} {by}", plan.title)]);
     }
     if queries.is_empty() {
         return Err(unsure(EMPTY_PLAN_REASON));
@@ -1111,11 +1218,11 @@ async fn smart(
             .map(|query| search.search(query, SEARCH_COUNT)),
     )
     .await;
-    let mut ranking = rank::rank(&lists, wants, ask.max_minutes);
+    let mut ranking = rank_for(&lists, wants, &plan.singer, &plan.artist, ask.max_minutes);
     if ranking.kept.is_empty() && lists.iter().any(|list| !list.is_empty()) {
         // 전부 길거나 모음이었다 — 첫 검색어로 넓게 다시 찾는다.
         lists.push(search.search(&queries[0], WIDE_SEARCH_COUNT).await);
-        ranking = rank::rank(&lists, wants, ask.max_minutes);
+        ranking = rank_for(&lists, wants, &plan.singer, &plan.artist, ask.max_minutes);
     }
     progress
         .lock()
@@ -1137,13 +1244,37 @@ async fn smart(
     }
     // 계획한 곡 제목이 들어간 후보를 앞으로(안정 정렬 — 그 안에서는 원곡 우선 순위 그대로).
     // 실측: 「배드 애플」에서 다른 곡(「Bad Apple (from Lovelight)」)의 인증 채널이 1순위로 올라왔다.
-    kept.sort_by_key(|ranked| !title_matches(ranked.track(), &plan.title));
+    // 가수를 말했으면 그 가수가 부른 판이 그보다도 앞이다.
+    let singer = named_singer(&plan.singer, &plan.artist);
+    kept.sort_by_key(|ranked| {
+        let track = ranked.track();
+        (
+            singer.is_some_and(|singer| !sound::credits(track, singer)),
+            !title_matches(track, &plan.title),
+        )
+    });
     kept.truncate(MAX_CANDIDATES);
-    progress.lock().unwrap().candidates = kept
-        .iter()
-        .map(|ranked| ranked.track().display_title().to_string())
-        .collect();
-    let first_matches = clean_pick(&kept[0], wants) && matches_plan(kept[0].track(), &plan);
+    {
+        let mut progress = progress.lock().unwrap();
+        progress.candidates = kept
+            .iter()
+            .map(|ranked| ranked.track().display_title().to_string())
+            .collect();
+        progress.found = Some(Found {
+            plan: plan.clone(),
+            note: note.clone(),
+            tracks: kept
+                .iter()
+                .map(|ranked| (ranked.hit.track.clone(), clean_pick(ranked, wants) || singer.is_some()))
+                .collect(),
+        });
+    }
+    let first_matches = match singer {
+        Some(singer) => {
+            title_matches(kept[0].track(), &plan.title) && sound::credits(kept[0].track(), singer)
+        }
+        None => clean_pick(&kept[0], wants) && matches_plan(kept[0].track(), &plan),
+    };
     // 확신이 낮지 않고 1순위가 그 곡이 분명하면 두 번째 호출을 건너뛴다(≈1초 절약).
     if plan.confidence != Confidence::Low && first_matches {
         return Ok(Outcome::Picked {
@@ -1159,7 +1290,7 @@ async fn smart(
     let (choice, usage) = brain
         .choose(ask, &plan, &lines)
         .await
-        .map_err(|error| Trouble::Failed(format!("고르기 실패: {error}")))?;
+        .map_err(|error| Trouble::Late(format!("고르기 실패: {error}")))?;
     {
         let mut progress = progress.lock().unwrap();
         progress.usage.add(usage);
@@ -1199,6 +1330,27 @@ async fn smart(
             choice.reason
         }),
     }
+}
+
+/// 말한 사람이 부른 가수 — 원곡 가수와 같으면 `None`(원곡 우선 규칙이 그대로 맞다).
+fn named_singer<'a>(singer: &'a str, artist: &str) -> Option<&'a str> {
+    let singer = singer.trim();
+    let (said, original) = (normalize(singer), normalize(artist));
+    let same = !original.is_empty()
+        && (original.contains(&said) || said.contains(&original) || sound::distance(singer, artist).is_some_and(|d| d <= sound::SAME));
+    (said.chars().count() >= 2 && !same).then_some(singer)
+}
+
+/// [`rank::rank`] 과 같되, 원곡 가수가 아닌 가수를 말했으면 **그 가수가 부른** 커버는 빼지 않는다.
+fn rank_for(lists: &[Vec<SearchHit>], wants: Wants, singer: &str, artist: &str, max_minutes: u32) -> Ranking {
+    let Some(singer) = named_singer(singer, artist) else {
+        return rank::rank(lists, wants, max_minutes);
+    };
+    let mut ranking = rank::rank(lists, Wants { cover: true, ..wants }, max_minutes);
+    let theirs = |ranked: &Ranked| !ranked.traits.cover || sound::credits(ranked.track(), singer);
+    ranking.kept.retain(theirs);
+    ranking.long_only.retain(theirs);
+    ranking
 }
 
 /// 사용자가 바라지 않은 커버·리믹스·라이브가 아니다.
@@ -1346,7 +1498,14 @@ saying how you chose (e.g. \"신나는 노래로 골랐어\"). \"unclear\" only 
 (\"이거 틀어줘\", \"아까 그거\"); then write question, one short casual Korean sentence asking which song. \
 Korean words that make no sense as a request (\"여론이 가게로\") are usually the sound of a foreign title cut into Korean \
 words (요루니카케루): join them, ignore spacing, say them aloud, and answer kind \"song\" with the closest-sounding real \
-song and confidence low. similar_sounding_played_here, if given, lists songs played on this server whose titles sound \
+song and confidence low. \
+People often say a singer and a song together (\"<singer> <song>\"), and the singer's name can be garbled \
+too: when the whole phrase makes no sense as one title, also try reading its first (or last) word as a singer and the \
+rest as the song. Put the singer they said in singer (empty if they named none) and the song's original artist in \
+artist; they differ when they want someone's cover. If singer is set, the first query must be that singer's name plus \
+the title, and the second the title plus the original artist. similar_sounding_singers_here, if given, lists singers or \
+channels played on this server that sound like the first or last words; use one only when it makes the phrase fit a \
+real song. similar_sounding_played_here, if given, lists songs played on this server whose titles sound \
 close to what was heard, closest first. confidence: high when you are sure of the exact song, medium when it is a good \
 guess, low when unsure (for recommend, how well the song fits).";
 
@@ -1356,6 +1515,8 @@ already sorted by the bot's own ranking. Rules: prefer the original recording of
 official channel (✓), a \"- Topic\" channel, or an Official MV / Official Audio; when candidates are otherwise \
 similar, prefer the one with more views. Pick a cover, \"불러봤다\", 歌ってみた, remix, nightcore or live version \
 only if the listener asked for one (listed under they_asked_for); if they did, prefer that kind. \
+If singer_they_named is given, that singer's own performance of the song comes first, even if it is a cover; take the \
+original only when no candidate is by that singer. \
 Return pick = the candidate number, or 0 if none is that song. Set confident to false when you are not sure \
 the picked song is what they meant, so the bot will ask \"이 곡 맞아?\". reason: one short Korean phrase.";
 
@@ -1365,7 +1526,9 @@ Work from sound alone: join the syllables of heard, ignore spacing and meaning, 
 ㄷ/ㅌ, ㅂ/ㅍ, ㅈ/ㅊ/ㅅ, ㅗ/ㅜ/ㅓ/ㅡ, ㄴ/ㅁ/ㅇ, a dropped or added final consonant, a trailing 또/도/토). Then think of real \
 Japanese, English or Korean song titles (optionally with the artist) that are pronounced that way. heard_again, if given, \
 is a second unsure recognition of the same sound. played_here lists songs this server has played; look there first, \
-reading Japanese titles by their pronunciation. Return up to 3 guesses, closest sound first: title in its original \
+reading Japanese titles by their pronunciation. The first or last word may be a singer's name instead of the title \
+(singers_here lists similar-sounding ones played here); then put that name in singer, only the song in title, and both \
+in query; otherwise leave singer empty. Return up to 3 guesses, closest sound first: title in its original \
 script, artist (may be empty), reading = how that title is actually pronounced, in Hangul (never adjust it toward what \
 was heard), query = YouTube search words for the original recording. Return an empty list when the words are ordinary \
 talk or noise, or when no real song title sounds like them.";
@@ -1379,8 +1542,8 @@ fn guess_schema() -> Value {
                 "type": "array",
                 "items": {
                     "type": "object",
-                    "properties": { "title": text(), "artist": text(), "reading": text(), "query": text() },
-                    "required": ["title", "artist", "reading", "query"],
+                    "properties": { "title": text(), "artist": text(), "singer": text(), "reading": text(), "query": text() },
+                    "required": ["title", "artist", "singer", "reading", "query"],
                     "additionalProperties": false
                 }
             }
@@ -1412,6 +1575,9 @@ pub fn build_guess_request(ask: &SongAsk) -> Value {
     if !played.is_empty() {
         data.insert("played_here".into(), json!(played));
     }
+    if !ask.singers.is_empty() {
+        data.insert("singers_here".into(), json!(ask.singers));
+    }
     request_body(GUESS_SYSTEM, Value::Object(data).to_string(), guess_schema())
 }
 
@@ -1431,6 +1597,7 @@ pub fn parse_guess_response(body: &str) -> Result<(Vec<Guess>, Usage), String> {
                 artist: text("artist"),
                 reading: text("reading"),
                 query: text("query"),
+                singer: text("singer"),
             }
         })
         .collect();
@@ -1444,12 +1611,13 @@ fn plan_schema() -> Value {
             "kind": { "type": "string", "enum": ["song", "recommend", "unclear"] },
             "title": { "type": "string" },
             "artist": { "type": "string" },
+            "singer": { "type": "string" },
             "queries": { "type": "array", "items": { "type": "string" } },
             "confidence": { "type": "string", "enum": ["high", "medium", "low"] },
             "question": { "type": "string" },
             "note": { "type": "string" }
         },
-        "required": ["kind", "title", "artist", "queries", "confidence", "question", "note"],
+        "required": ["kind", "title", "artist", "singer", "queries", "confidence", "question", "note"],
         "additionalProperties": false
     })
 }
@@ -1506,6 +1674,9 @@ pub fn build_plan_prompt(ask: &SongAsk) -> String {
             .collect();
         data.insert("similar_sounding_played_here".into(), titles(&near));
     }
+    if !ask.singers.is_empty() {
+        data.insert("similar_sounding_singers_here".into(), titles(&ask.singers));
+    }
     Value::Object(data).to_string()
 }
 
@@ -1552,6 +1723,9 @@ pub fn build_choose_prompt(ask: &SongAsk, plan: &Plan, candidates: &[String]) ->
         },
         json!(clip(&plan_label(plan))),
     );
+    if !plan.singer.trim().is_empty() {
+        data.insert("singer_they_named".into(), json!(clip(plan.singer.trim())));
+    }
     data.insert("confidence".into(), json!(plan.confidence.as_str()));
     data.insert(
         "candidates".into(),
@@ -1665,6 +1839,7 @@ pub fn parse_plan_response(body: &str) -> Result<(Plan, Usage), String> {
             kind,
             title: text("title"),
             artist: text("artist"),
+            singer: text("singer"),
             queries,
             confidence: Confidence::parse(&text("confidence")),
             question: text("question"),
@@ -1727,12 +1902,16 @@ impl AnthropicBrain {
             .send()
             .await
             // reqwest 오류 문구에는 키가 안 들어간다(헤더는 찍지 않는다).
-            .map_err(|error| format!("요청 실패: {error}"))?;
+            .map_err(|error| {
+                if error.is_timeout() { TIMED_OUT.to_string() } else { format!("요청 실패: {error}") }
+            })?;
         let status = response.status();
         let text = response
             .text()
             .await
-            .map_err(|error| format!("응답을 못 읽었어요: {error}"))?;
+            .map_err(|error| {
+                if error.is_timeout() { TIMED_OUT.to_string() } else { format!("응답을 못 읽었어요: {error}") }
+            })?;
         if !status.is_success() {
             // 오류 본문에서 type/message 만 뽑는다. 본문 전체를 로그에 남기지 않는다.
             let detail = serde_json::from_str::<Value>(&text)
@@ -1795,6 +1974,8 @@ pub struct Spoken {
     pub title_weak: Option<String>,
     /// 확인된 곡명(「응, 맞아」 뒤 다시 보낸 요청 등) — 추론하지 않고 원래 검색만 한다.
     pub exact: bool,
+    /// 이때까지는 답해야 한다. 없으면 부른 때부터 [`WHOLE_LIMIT`].
+    pub deadline: Option<Instant>,
     /// 받아쓴 말·검색어를 로그에 남기지 않는다(음악봇 직접 듣기).
     pub quiet: bool,
     /// 있으면 추론 과정을 [`take_trace`] 로 꺼낼 수 있게 남긴다(「최근 음성 요청」 화면).
@@ -1910,6 +2091,9 @@ pub const NO_MATCH: &str = "그 곡을 못 찾았어요. 곡 이름이나 가수
 const LONG_ONLY_NOT_FOUND: &str =
     "찾은 게 긴 모음 영상뿐이에요. 곡 이름을 더 정확히 말해 주세요.";
 
+/// 서버 기록과 소리를 견주는 데 쓰는 시간의 상한(보통 0.1초).
+const LISTEN_LIMIT: Duration = Duration::from_secs(3);
+
 /// 말로 한 요청을 한 곡으로.
 ///
 /// - 주소면 원래 길(`resolve_input`)로 바로 찾는다. 재생목록 링크는 호출부가 먼저 거른다.
@@ -1921,9 +2105,13 @@ pub async fn resolve_spoken(
     guild_id: u64,
     spoken: &Spoken,
 ) -> Resolved {
+    let deadline = spoken.deadline.unwrap_or_else(|| Instant::now() + WHOLE_LIMIT);
     if crate::media::resolver::can_resolve(&spoken.query) {
         use crate::commands::handlers::{ResolveOutcome, resolve_input};
-        return match resolve_input(app, &spoken.query).await {
+        let Ok(found) = tokio::time::timeout_at(deadline.into(), resolve_input(app, &spoken.query)).await else {
+            return Resolved::NotFound(NOT_FOUND.into());
+        };
+        return match found {
             Ok(ResolveOutcome::Single(track)) => finish(track, true, String::new(), None),
             Ok(ResolveOutcome::Collection(_)) => Resolved::NotFound(
                 "재생목록은 음성으로 담을 수 없어요. 한 곡을 말해 주세요.".into(),
@@ -1949,6 +2137,7 @@ pub async fn resolve_spoken(
         title_alt: spoken.title_alt.clone(),
         title_weak: spoken.title_weak.clone(),
         max_minutes: settings.voice_max_minutes,
+        deadline: Some(deadline),
         ..SongAsk::default()
     };
     let smart = app.song_infer.is_enabled() && !spoken.exact && settings.voice_smart_search;
@@ -1959,7 +2148,7 @@ pub async fn resolve_spoken(
     let trace_id = spoken.trace_id.as_deref();
     if !smart {
         put_trace(trace_id, serde_json::json!({ "mode": "plain" }));
-        return from_plain(plain_pick(&ask, &ytdlp).await);
+        return from_plain(plain_pick_until(&ask, &ytdlp, deadline).await);
     }
     if !app
         .song_infer
@@ -1970,7 +2159,7 @@ pub async fn resolve_spoken(
             &format!("음성 곡 추론: 오늘 호출 상한에 닿아 원래 검색으로 (guild {guild_id})"),
         );
         put_trace(trace_id, serde_json::json!({ "mode": "budget" }));
-        return from_plain(plain_pick(&ask, &ytdlp).await);
+        return from_plain(plain_pick_until(&ask, &ytdlp, deadline).await);
     }
     let state = app.player.get_state(guild_id).await;
     (ask.recent, ask.queue) = guild_context(&state);
@@ -1985,7 +2174,9 @@ pub async fn resolve_spoken(
             ask
         })
     };
-    if let Ok(listened) = listening.await {
+    // PC 가 바빠 늦어지면 견주기 없이 찾는다 — 전체 마감을 넘기지 않는다.
+    let until = deadline.min(Instant::now() + LISTEN_LIMIT);
+    if let Ok(Ok(listened)) = tokio::time::timeout_at(until.into(), listening).await {
         ask = listened;
     }
     let report = app.song_infer.infer(&ask, &ytdlp).await;
@@ -1996,7 +2187,7 @@ pub async fn resolve_spoken(
         app.log.debug("SongInfer", &report.detail_line(&ask));
     }
     match report.outcome {
-        Outcome::Off => from_plain(plain_pick(&ask, &ytdlp).await),
+        Outcome::Off => from_plain(plain_pick_until(&ask, &ytdlp, deadline).await),
         Outcome::Picked {
             track,
             confident,

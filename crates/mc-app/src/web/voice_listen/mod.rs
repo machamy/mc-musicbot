@@ -56,6 +56,12 @@ const ALLOW_TTL: Duration = Duration::from_secs(30);
 /// 말이 끝나고 이보다 오래 줄 서 있던 발화는 버린다(늦은 명령은 헷갈린다).
 const STALE_AFTER: Duration = Duration::from_secs(4);
 const PER_GUILD_PENDING: usize = 2;
+/// 한 서버에서 동시에 찾는 곡 수. 곡 찾기는 25초까지 걸릴 수 있어 받아쓰기 줄 밖에서 따로 돈다.
+const PER_GUILD_FINDING: usize = 3;
+/// 「찾고 있어요」를 보내는 데 쓰는 시간 상한.
+const FINDING_NOTICE_LIMIT: Duration = Duration::from_secs(3);
+/// 곡 찾기가 이보다 길어지면 채팅에 「찾고 있어요」를 한 번 남긴다.
+const FINDING_NOTICE_AFTER: Duration = Duration::from_secs(5);
 /// 스피커 소리가 마이크로 새는 사람 등 — 한 사람이 받아쓰기를 독차지하지 않게.
 const PER_USER_PER_MINUTE: usize = 12;
 const NOTICE_COOLDOWN: Duration = Duration::from_secs(30);
@@ -278,6 +284,24 @@ struct Job {
 
 // ───────────────────────── 허브 ─────────────────────────
 
+/// 지금 곡을 찾는 자리 — 서버마다 [`PER_GUILD_FINDING`]. 다시 입장해 세션이 바뀌어도 앞서 찾던 것까지 센다.
+#[derive(Default)]
+struct Finding(Mutex<HashMap<u64, Arc<tokio::sync::Semaphore>>>);
+
+impl Finding {
+    /// 자리 하나. 꽉 찼으면 `None`. 돌려준 것을 버리면(끝나거나 죽어도) 자리가 빈다.
+    fn seat(&self, guild_id: u64) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.0
+            .lock()
+            .unwrap()
+            .entry(guild_id)
+            .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(PER_GUILD_FINDING)))
+            .clone()
+            .try_acquire_owned()
+            .ok()
+    }
+}
+
 pub struct Hub {
     state: Arc<WebState>,
     http: reqwest::Client,
@@ -288,6 +312,7 @@ pub struct Hub {
     registered: Mutex<HashMap<u64, Weak<tokio::sync::Mutex<songbird::Call>>>>,
     next_epoch: AtomicU64,
     jobs: mpsc::Sender<Job>,
+    finding: Finding,
     wake_up: Notify,
 }
 
@@ -305,6 +330,7 @@ pub fn spawn(state: Arc<WebState>) {
         registered: Mutex::new(HashMap::new()),
         next_epoch: AtomicU64::new(1),
         jobs: tx,
+        finding: Finding::default(),
         wake_up: Notify::new(),
     });
     if HUB.set(hub.clone()).is_err() {
@@ -859,15 +885,23 @@ impl Hub {
             // AI 곡 추론에는 호출어 뒤 요청 부분만 넘긴다 — 호출어 앞 대화는 밖으로 안 나간다
             intent::Intent::Play(query) | intent::Intent::PlayNow(query) => {
                 let heard = decision.rest.unwrap_or_default();
-                let (alt, weak) = match decision.span {
-                    Some((head, tail)) => self.retitle(&meta, &pcm, head, tail).await,
-                    None => (None, None),
+                let Some(seat) = self.finding.seat(job.guild_id) else {
+                    meta.set("result", serde_json::json!({ "kind": "hint", "why": "찾는 곡이 많아요" }));
+                    self.notice_user(&session, &meta, "먼저 말한 곡들을 아직 찾고 있어요. 잠시 뒤에 다시 말해 주세요.")
+                        .await;
+                    self.keep_record(&meta, handled);
+                    return;
                 };
-                drop(pcm);
-                // 다시 받아쓰기는 AI 에 힌트(title_alt)로만 준다 — 검색어는 첫 받아쓰기 그대로.
-                // 곡명 자리를 잘못 잘라 호출어까지 일본어로 읽으면(「えーうまっこーって僕のことと」, 2026-12-17)
-                // 그 글이 검색어가 되어 엉뚱한 곡을 담았다.
-                self.play(&session, &meta, query, &heard, alt, weak, now).await
+                // 곡 찾기는 따로 돌린다 — 그동안에도 넘기기·볼륨 같은 다른 명령과 다음 곡을 바로 받는다.
+                let deadline = job.ended + crate::song_infer::WHOLE_LIMIT;
+                let hub = self.clone();
+                tokio::spawn(async move {
+                    let _seat = seat;
+                    let ask = PlayAsk { query, heard, title: decision.span.map(|span| (pcm, span)), now, began: handled, deadline };
+                    hub.play(&session, &meta, ask).await;
+                    hub.keep_record(&meta, handled);
+                });
+                return;
             }
             intent::Intent::AskTitle => {
                 let wake = session
@@ -896,7 +930,11 @@ impl Hub {
             intent::Intent::Skip => self.skip(&session, &meta).await,
             intent::Intent::NotCommand => {}
         }
-        // 「최근 음성 요청」 화면용 한 줄(받아쓴 글 없이).
+        self.keep_record(&meta, handled);
+    }
+
+    /// 「최근 음성 요청」 화면용 한 줄을 남긴다(받아쓴 글 없이).
+    fn keep_record(&self, meta: &JobMeta, handled: Instant) {
         let mut rec = std::mem::take(&mut *meta.rec.lock().unwrap());
         rec.insert(
             "handleMs".into(),
@@ -904,7 +942,7 @@ impl Hub {
         );
         history::append(
             &self.state.app.config.data_root,
-            job.guild_id,
+            meta.guild_id,
             serde_json::Value::Object(rec),
         );
     }
@@ -998,10 +1036,17 @@ impl Hub {
     /// 그 곡명을 쓴다([`intent::pick_title`]). 실패·시간 초과면 `None`(처음 받아쓴 곡명으로).
     /// 두 번째 값은 확신이 낮아 버렸지만 소리 단서로는 쓸 글([`intent::weak_title`]).
     /// 로그에는 걸린 시간·언어·씀/안 씀만 — 받아쓴 글은 남기지 않는다.
-    async fn retitle(&self, job: &JobMeta, pcm: &[i16], head: usize, tail: usize) -> (Option<String>, Option<String>) {
+    async fn retitle(
+        &self,
+        job: &JobMeta,
+        pcm: &[i16],
+        head: usize,
+        tail: usize,
+        limit: Duration,
+    ) -> (Option<String>, Option<String>) {
         let guild_id = job.guild_id;
         let result =
-            stt::transcribe_title(&self.http, &self.stt_base, pcm, head, tail, RETITLE_TIMEOUT)
+            stt::transcribe_title(&self.http, &self.stt_base, pcm, head, tail, limit)
                 .await;
         let log = |line: String| self.state.app.log.info("VoiceListen", &line);
         match result {
@@ -1072,12 +1117,9 @@ impl Hub {
         self: &Arc<Self>,
         session: &Arc<Session>,
         job: &JobMeta,
-        query: String,
-        heard: &str,
-        title_alt: Option<String>,
-        title_weak: Option<String>,
-        now: bool,
+        ask: PlayAsk,
     ) {
+        let PlayAsk { query, heard, title, now, began, deadline } = ask;
         // 받아쓰는 사이 끄기·권한 철회·퇴장·채널 이동이 있었으면 담지 않는다.
         // (검색·합류하는 사이 바뀐 것은 `handle_request_live` 가 담기 직전 잠금 안에서 이 세션의
         // 세대·켜짐·채널까지 다시 본다.)
@@ -1094,43 +1136,64 @@ impl Hub {
         let host = AppVoiceHost {
             state: state.clone(),
         };
-        // 채팅 알림에 보여 줄 「들은 말」(곡명 자리). 로그에는 남기지 않는다.
-        let said = match title_alt.as_deref() {
-            Some(alt) => format!("{} / {}", clip_said(&query), clip_said(alt)),
-            None => clip_said(&query),
-        };
-        let request = PlayRequest {
-            guild_id: job.guild_id,
-            user_id: job.user_id,
-            voice_channel_id: job.channel_id,
-            query,
-            request_id: job.id.clone(),
-            ts: chrono::Utc::now().timestamp(),
-            transcript: Some(heard.trim().chars().take(500).collect::<String>())
-                .filter(|t| !t.is_empty()),
-            title_alt,
-            title_weak,
-            // 직접 듣기는 되물어 줄 목소리가 없다 — 확신이 낮아도 고른 곡을 담는다(「맞는 후보 없음」이면 못 찾음).
-            can_ask: false,
-            exact: false,
-            direct: true,
-            now,
-        };
         let live = {
             let hub = self.clone();
             let session = session.clone();
             let job = job.clone();
             move || hub.still_valid(&session, &job)
         };
-        let result = super::voice_api::handle_request_live(
-            &VoicePolicy::shared(),
-            &host,
-            &legacy,
-            request,
-            Origin::Direct,
-            Instant::now(),
-            &live,
-        )
+        let finding = format!("🔎 <@{}> 찾고 있어요… (들은 말 「{}」)", job.user_id, clip_said(&query));
+        let policy = VoicePolicy::shared();
+        let work = async {
+            // 곡명 다시 받아쓰기부터 이미 「찾는 중」이다. 받아쓰기가 오래 걸렸으면 남은 시간의 3분의 1까지만 쓴다.
+            let (title_alt, title_weak) = match title {
+                Some((pcm, (head, tail))) => {
+                    let limit = RETITLE_TIMEOUT.min(deadline.saturating_duration_since(Instant::now()) / 3);
+                    self.retitle(job, &pcm, head, tail, limit).await
+                }
+                None => (None, None),
+            };
+            // 채팅 알림에 보여 줄 「들은 말」(곡명 자리). 로그에는 남기지 않는다.
+            let said = match title_alt.as_deref() {
+                Some(alt) => format!("{} / {}", clip_said(&query), clip_said(alt)),
+                None => clip_said(&query),
+            };
+            let request = PlayRequest {
+                guild_id: job.guild_id,
+                user_id: job.user_id,
+                voice_channel_id: job.channel_id,
+                // 다시 받아쓰기는 AI 에 힌트(title_alt)로만 준다 — 검색어는 첫 받아쓰기 그대로.
+                // 곡명 자리를 잘못 잘라 호출어까지 일본어로 읽으면(「えーうまっこーって僕のことと」, 2026-12-17)
+                // 그 글이 검색어가 되어 엉뚱한 곡을 담았다.
+                query,
+                request_id: job.id.clone(),
+                ts: chrono::Utc::now().timestamp(),
+                transcript: Some(heard.trim().chars().take(500).collect::<String>())
+                    .filter(|t| !t.is_empty()),
+                title_alt,
+                title_weak,
+                deadline: Some(deadline),
+                // 직접 듣기는 되물어 줄 목소리가 없다 — 확신이 낮아도 고른 곡을 담는다(「맞는 후보 없음」이면 못 찾음).
+                can_ask: false,
+                exact: false,
+                direct: true,
+                now,
+            };
+            let result = super::voice_api::handle_request_live(
+                &policy,
+                &host,
+                &legacy,
+                request,
+                Origin::Direct,
+                Instant::now(),
+                &live,
+            )
+            .await;
+            (result, said)
+        };
+        let (result, said) = with_late_notice(work, began + FINDING_NOTICE_AFTER, async {
+            let _ = notice(&state.app, job.guild_id, job.channel_id, &finding).await;
+        })
         .await;
         job.set(
             "ai",
@@ -1240,6 +1303,20 @@ impl Hub {
     }
 }
 
+/// 곡 담기 한 건 — [`Hub::play`] 입력.
+struct PlayAsk {
+    query: String,
+    /// 호출어 뒤 요청 부분(AI 입력으로만).
+    heard: String,
+    /// 곡명을 다시 받아쓸 소리와 곡명 자리(앞·뒤 글자 수).
+    title: Option<(Vec<i16>, (usize, usize))>,
+    now: bool,
+    /// 처리 시작 — 「찾고 있어요」를 여기서부터 잰다.
+    began: Instant,
+    /// 말이 끝난 때부터 잰 마감.
+    deadline: Instant,
+}
+
 #[derive(Clone)]
 struct JobMeta {
     guild_id: u64,
@@ -1281,7 +1358,26 @@ fn job_meta(job: &Job) -> JobMeta {
     }
 }
 
+/// `work` 를 기다리되 `at` 까지 안 끝나면 `tell` 을 한 번 한다. 알리는 동안에도 일은 계속 돈다.
+/// 결과 알림이 「찾고 있어요」보다 먼저 나가지 않게 둘 다 끝나야 돌아온다.
+async fn with_late_notice<T>(
+    work: impl Future<Output = T>,
+    at: Instant,
+    tell: impl Future<Output = ()>,
+) -> T {
+    tokio::pin!(work);
+    tokio::select! {
+        biased;
+        done = &mut work => done,
+        // 채팅 서버가 늦어도 답과 자리를 붙잡지 않게 알리기에는 짧은 상한을 둔다.
+        _ = tokio::time::sleep_until(at.into()) => {
+            tokio::join!(work, tokio::time::timeout(FINDING_NOTICE_LIMIT, tell)).0
+        }
+    }
+}
+
 /// 받아쓰기는 한 번에 하나 — 사이드카도 직렬이라 여러 개 보내 봐야 거기서 줄을 선다.
+/// 곡 찾기는 이 줄을 붙잡지 않는다(`handle_job` 이 따로 띄운다).
 async fn worker(hub: Arc<Hub>, mut rx: mpsc::Receiver<Job>) {
     while let Some(job) = rx.recv().await {
         let session = hub.session(job.guild_id).filter(|s| s.epoch == job.epoch);
@@ -1526,6 +1622,49 @@ mod tests {
             connection_ready: true,
             assistant_in_channel: false,
             stt_usable: true,
+        }
+    }
+
+    /// 서버마다 정해진 수까지만 동시에 찾는다. 끝난 것(작업이 죽은 것도)의 자리는 바로 빈다.
+    #[tokio::test]
+    async fn finding_seats_are_per_guild_and_come_back() {
+        let finding = Finding::default();
+        let mut seats: Vec<_> = (0..PER_GUILD_FINDING).map(|_| finding.seat(1).unwrap()).collect();
+        assert!(finding.seat(1).is_none());
+        assert!(finding.seat(2).is_some(), "다른 서버는 막지 않는다");
+        let dying = seats.pop().unwrap();
+        let task = tokio::spawn(async move {
+            let _seat = dying;
+            panic!("찾다가 죽음(시험)");
+        });
+        assert!(task.await.is_err());
+        assert!(finding.seat(1).is_some());
+        drop(seats);
+        assert_eq!((0..9).map_while(|_| finding.seat(1).map(std::mem::forget)).count(), PER_GUILD_FINDING);
+    }
+
+    /// 오래 걸릴 때만 「찾고 있어요」를 한 번 — 알리는 동안에도 찾기는 계속되고, 결과보다 늦게 나가지 않는다.
+    #[tokio::test]
+    async fn slow_searches_tell_once_and_keep_running() {
+        for (work_ms, told_expected) in [(0, 0), (120, 1)] {
+            let told = AtomicUsize::new(0);
+            let began = Instant::now();
+            let done = with_late_notice(
+                async {
+                    tokio::time::sleep(Duration::from_millis(work_ms)).await;
+                    "끝"
+                },
+                began + Duration::from_millis(40),
+                async {
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    told.fetch_add(1, Ordering::SeqCst);
+                },
+            )
+            .await;
+            assert_eq!(done, "끝");
+            assert_eq!(told.load(Ordering::SeqCst), told_expected);
+            // 알림에 걸린 시간이 찾기에 더해지지 않는다(겹쳐 돈다).
+            assert!(began.elapsed() < Duration::from_millis(work_ms + 500));
         }
     }
 
