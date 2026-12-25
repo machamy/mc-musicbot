@@ -675,6 +675,18 @@ fn parse_play_why(rest: &str) -> (Intent, &'static str) {
     (Intent::Play(q), "곡 담기")
 }
 
+/// 말이 없을 때 받아쓰기가 지어내는 상투 문구.
+const JUNK: [&str; 8] = [
+    "ご視聴ありがとうございました",
+    "ありがとうございました",
+    "チャンネル登録",
+    "字幕",
+    "thank you",
+    "thanks for watching",
+    "subscribe",
+    "다음 영상에서",
+];
+
 /// 곡명 다시 받아쓰기 결과를 쓸지 — 음성 비서(`music::pick_title`)와 같은 규칙. 언어 자동 감지가 일본어·영어로
 /// 확신하고(확률 0.8 이상, 평균 로그확률 -0.8 초과, 말소리 있음) 상투 환각 문구가 아닐 때만.
 /// 한국어로 읽은 외국 곡명(「보쿠노코토」→「복구노코토」)은 자동 감지가 한국어거나 확신이 낮아 처음 것을 그대로 쓴다
@@ -686,16 +698,6 @@ pub fn pick_title(
     logprob: f64,
     no_speech: f64,
 ) -> Option<String> {
-    const JUNK: [&str; 8] = [
-        "ご視聴ありがとうございました",
-        "ありがとうございました",
-        "チャンネル登録",
-        "字幕",
-        "thank you",
-        "thanks for watching",
-        "subscribe",
-        "다음 영상에서",
-    ];
     let t = text
         .trim()
         .trim_matches(|c: char| !c.is_alphanumeric() && c != ')' && c != '!')
@@ -710,6 +712,16 @@ pub fn pick_title(
         && (2..=MAX_QUERY_CHARS).contains(&n)
         && !JUNK.iter().any(|j| lower.contains(j)))
     .then(|| t.to_string())
+}
+
+/// [`pick_title`] 이 버린 다시 받아쓰기도 소리 단서로는 쓸 만한가 — 말소리가 있고 상투 환각 문구가 아니면.
+/// 언어·확률은 보지 않는다: 외국 곡명은 한국어로, 낮은 확률로 읽히는 일이 많다. 이 글은 검색어로 쓰지 않는다.
+pub fn weak_title(text: &str, no_speech: f64) -> Option<String> {
+    let t = text.trim();
+    let n = t.chars().filter(|c| c.is_alphanumeric()).count();
+    let lower = t.to_lowercase();
+    (no_speech < 0.5 && (3..=MAX_QUERY_CHARS).contains(&n) && !JUNK.iter().any(|j| lower.contains(j)))
+        .then(|| t.to_string())
 }
 
 #[cfg(test)]

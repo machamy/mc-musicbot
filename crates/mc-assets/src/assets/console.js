@@ -5417,6 +5417,13 @@ function vreqAiSteps(ai) {
         class: ai.title && title === ai.title ? 'is-picked' : null,
       }, title)))));
   }
+  if (ai.rescue) {
+    const from = {
+      history: '이 서버에서 튼 곡에서 찾음', guess: 'AI 가 소리로 다시 추측', search: '검색 결과에서 찾음', none: '비슷하게 들리는 곡 없음',
+    }[ai.rescue.from] || ai.rescue.from;
+    out.push(vreqStep('👂', '소리로 다시 찾기', from,
+      Number.isFinite(ai.rescue.distance) ? `소리 차이 ${Math.round(ai.rescue.distance * 100)}% (낮을수록 비슷)` : null));
+  }
   const verdict = {
     picked: ['🎯', ai.confident === false ? '골랐어요 (확신 낮음)' : '골랐어요'],
     no_match: ['🚫', '맞는 후보 없음'],

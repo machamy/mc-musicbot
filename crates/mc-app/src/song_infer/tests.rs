@@ -273,6 +273,10 @@ struct FakeBrain {
     plans: AtomicUsize,
     chooses: AtomicUsize,
     seen_candidates: Mutex<Vec<String>>,
+    /// 소리로 다시 추측한 답.
+    guesses: Vec<Guess>,
+    guess_delay: Duration,
+    guessed: AtomicUsize,
 }
 
 impl FakeBrain {
@@ -285,6 +289,9 @@ impl FakeBrain {
             plans: AtomicUsize::new(0),
             chooses: AtomicUsize::new(0),
             seen_candidates: Mutex::new(Vec::new()),
+            guesses: Vec::new(),
+            guess_delay: Duration::ZERO,
+            guessed: AtomicUsize::new(0),
         }
     }
 
@@ -296,6 +303,16 @@ impl FakeBrain {
 }
 
 impl SongBrain for FakeBrain {
+    fn guess<'a>(&'a self, _ask: &'a SongAsk) -> BoxFuture<'a, Result<(Vec<Guess>, Usage), String>> {
+        Box::pin(async move {
+            self.guessed.fetch_add(1, Ordering::SeqCst);
+            if !self.guess_delay.is_zero() {
+                tokio::time::sleep(self.guess_delay).await;
+            }
+            Ok((self.guesses.clone(), Usage { input: 1200, output: 200 }))
+        })
+    }
+
     fn plan<'a>(&'a self, _ask: &'a SongAsk) -> BoxFuture<'a, Result<(Plan, Usage), String>> {
         Box::pin(async move {
             self.plans.fetch_add(1, Ordering::SeqCst);
@@ -1079,6 +1096,9 @@ async fn medium_confidence_with_matching_first_skips_choose() {
 async fn slow_choose_falls_back_to_the_plain_search() {
     struct SlowChoose(FakeBrain);
     impl SongBrain for SlowChoose {
+        fn guess<'a>(&'a self, _ask: &'a SongAsk) -> BoxFuture<'a, Result<(Vec<Guess>, Usage), String>> {
+            Box::pin(async { Ok((Vec::new(), Usage::default())) })
+        }
         fn plan<'a>(&'a self, ask: &'a SongAsk) -> BoxFuture<'a, Result<(Plan, Usage), String>> {
             self.0.plan(ask)
         }
@@ -1477,4 +1497,386 @@ fn pointer_with_ai_off_is_not_found_without_asking() {
         Resolved::NotFound(ref reason) if reason == POINTER_NOT_FOUND
     ));
     assert!(matches!(pointer_reply(true), Resolved::Unclear { .. }));
+}
+
+// ───────────── 소리로 다시 찾기 (v4.97) ─────────────
+
+/// 계획이 「모르겠다」로 끝나는 가짜 Claude.
+fn unclear_brain() -> FakeBrain {
+    let mut plan = song_plan("", "", &[], Confidence::Low);
+    plan.kind = PlanKind::Unclear;
+    FakeBrain::new(plan)
+}
+
+/// 서버가 튼 곡 — 널리 알려진 곡의 공개 영상 제목으로 만든 가짜 기록(실제 서버 기록이 아니다).
+fn played() -> Vec<TrackRef> {
+    [
+        ("p01", "YOASOBI「アイドル」 Official Music Video", "Ayase / YOASOBI"),
+        ("p02", "YOASOBI「夜に駆ける」 Official Music Video", "Ayase / YOASOBI"),
+        ("p03", "YOASOBI「群青」Official Music Video", "Ayase / YOASOBI"),
+        ("p04", "Mrs. GREEN APPLE - 僕のこと", "Mrs. GREEN APPLE"),
+        ("p05", "Mrs. GREEN APPLE「ダーリン」Official Music Video", "Mrs. GREEN APPLE"),
+        ("p06", "Mrs. GREEN APPLE「ライラック」Official Music Video", "Mrs. GREEN APPLE"),
+        ("p07", "米津玄師 Kenshi Yonezu - Lemon", "Kenshi Yonezu 米津玄師"),
+        ("p08", "Vaundy - 怪獣の花唄 (Official Music Video)", "Vaundy"),
+        ("p09", "踊り子 / Vaundy：MUSIC VIDEO", "Vaundy"),
+        ("p10", "Aimer「残響散歌」MUSIC VIDEO", "Aimer Official YouTube Channel"),
+        ("p11", "少女レイ / 初音ミク", "みきとP"),
+        ("p12", "[MV] IU(아이유) _ Through the Night(밤편지)", "1theK (원더케이)"),
+        ("p13", "윤하(YOUNHA) - 사건의 지평선 M/V", "YOUNHA OFFICIAL"),
+        ("p14", "정국 (Jung Kook) 'Standing Next to You' Official MV", "HYBE LABELS"),
+        ("p15", "BLACKPINK - ‘뚜두뚜두 (DDU-DU DDU-DU)’ M/V", "BLACKPINK"),
+        ("p16", "[MV] ABM - 'ヤラララ' (YARARARA) feat. 重音テト", "AnythingBecomeMoe"),
+        ("p17", "【東方】Bad Apple!! ＰＶ【影絵】", "kasidid2"),
+        ("p18", "Rick Astley - Never Gonna Give You Up (Official Video)", "Rick Astley"),
+        ("p19", "버스커 버스커 - 벚꽃 엔딩", "Busker Busker - Topic"),
+        ("p20", "신호등 - 이무진", "이무진 - Topic"),
+    ]
+    .iter()
+    .map(|(id, title, channel)| hit(id, title, channel, 240.0, 0, false).track)
+    .collect()
+}
+
+fn listening(query: &str) -> SongAsk {
+    let mut request = ask(query, &format!("{query} 틀어줘"));
+    request.listen(&played());
+    request
+}
+
+fn news() -> SearchHit {
+    hit("nw1", "[더뉴스] 수해복구 놓고 갈라진 정치권 / YTN", "YTN", 420.0, 941, true)
+}
+
+/// 2026-12-25 운영(vr-79d3…): 「보쿠노코토」 → 「복구 놓고 또」. 계획이 unclear/low 로 끝나 검색 한 번 없이 못 찾음이었다.
+/// 서버가 튼 곡이면 Claude 를 더 부르지 않고 바로 찾는다. 같은 때의 다른 깨진 표기도 같다.
+#[tokio::test]
+async fn garbled_bokunokoto_is_found_in_the_server_history() {
+    for heard in ["복구 놓고 또", "벽쿠노코 또", "복도코 또", "복구는 것도", "복구노코토"] {
+        let (infer, brain) = infer_with(unclear_brain());
+        let search = FakeSearch::with(&[(heard, vec![news()])]);
+        let report = infer.infer(&listening(heard), &search).await;
+        assert_eq!(picked_id(&report), Some(("p04", true)), "{heard}: {:?}", report.outcome);
+        assert_eq!(report.calls, 1, "{heard}: 추가 호출 없음");
+        assert_eq!(brain.guessed.load(Ordering::SeqCst), 0);
+        assert_eq!(report.rescue.as_ref().unwrap().from, "history");
+        // 받아쓴 말은 INFO 에도, 판정 이유에도 없다.
+        assert!(!report.summary_line().contains(heard));
+    }
+}
+
+/// 다른 일본어·한국어·영어 곡의 깨진 표기도 같은 규칙으로 찾는다. 빈 계획(검색어 0개)도 같다.
+#[tokio::test]
+async fn garbled_titles_of_other_songs_are_found() {
+    let cases = [
+        ("아이 돌으", "p01"),
+        ("요아소비 아이 도루", "p01"),
+        ("요르니카게로", "p02"),
+        ("여론이 가 깨루", "p02"),
+        ("라이락구", "p06"),
+        ("래먼", "p07"),
+        ("가이쥬노 하나 우타", "p08"),
+        ("괴주노 하나우따", "p08"),
+        ("오도리 꼬", "p09"),
+        ("쇼죠 레이", "p11"),
+        ("밤 편질", "p12"),
+        ("사건에 지평성", "p13"),
+        ("스탠딩 넥스트 투유", "p14"),
+        ("야라 랄라", "p16"),
+        ("벗꼬 센딩", "p19"),
+        ("신호 등", "p20"),
+    ];
+    let mut missed = Vec::new();
+    for (heard, id) in cases {
+        let (infer, _) = infer_with(FakeBrain::new(song_plan("", "", &[], Confidence::Low)));
+        let search = FakeSearch::default();
+        let request = listening(heard);
+        let report = infer.infer(&request, &search).await;
+        if picked_id(&report).map(|p| p.0) != Some(id) {
+            let near: Vec<_> = request.near.iter().take(3).map(|m| (m.part.clone(), m.distance)).collect();
+            missed.push(format!("{heard} → {id}: {near:?}"));
+        }
+    }
+    assert!(missed.is_empty(), "{missed:#?}");
+    // 짧은 말은 우연히 맞기 쉬워 덜 비슷하면 바로 담지 않는다 — Claude 에게 힌트로만 준다.
+    let short = listening("구운 죠우");
+    assert!(short.sure.is_empty());
+    assert_eq!(short.near[0].track.content_id, "p03");
+}
+
+/// 잡담·뜻 없는 소리·막연한 말은 서버 기록과 맞지 않고, 아무것도 담기지 않는다.
+#[tokio::test]
+async fn chatter_and_noise_queue_nothing() {
+    for heard in [
+        "오늘 저녁 뭐 먹지",
+        "내일 몇 시에 만나",
+        "그거 있잖아 뭐더라 그",
+        "저기 문 좀 닫아",
+        "게임 한 판 더 하자",
+        "아 죽었다 부활해 줘",
+        "으으으 어어어",
+        "가나다라 마바사",
+        "도로로로 두두두두",
+        "푸르르르 푸하하",
+        "수해 복구 작업",
+        "복구 작업 좀 도와",
+        "보고 싶은 거",
+        "학교 숙제 다 했어",
+        "컴퓨터가 또 멈췄어",
+        "고양이가 귀엽네",
+        "신나는 노래",
+        "비 오는 날 듣기 좋은 거",
+        "하나 둘 셋 넷",
+        "아 야 어 여",
+    ] {
+        let request = listening(heard);
+        assert!(request.sure.is_empty(), "{heard}: {:?}", request.sure);
+        let (infer, _) = infer_with(unclear_brain());
+        // 받아쓴 말로 찾은 「노래처럼 생긴」 딴 영상 — 예전에는 이런 것이 담겼다(2026-12-17 踊り子).
+        let unrelated = hit("x1", "Some Band - Unrelated Song (Official MV)", "Some Band", 200.0, 9_000_000, true);
+        let search = FakeSearch::with(&[(heard, vec![news(), unrelated])]);
+        let report = infer.infer(&request, &search).await;
+        assert!(matches!(report.outcome, Outcome::NoMatch { .. }), "{heard}: {:?}", report.outcome);
+        assert_eq!(report.rescue.as_ref().unwrap().from, "none");
+        assert!(report.calls <= 2);
+    }
+}
+
+fn guess(title: &str, artist: &str, reading: &str) -> Guess {
+    Guess {
+        title: title.into(),
+        artist: artist.into(),
+        reading: reading.into(),
+        query: format!("{title} {artist}"),
+    }
+}
+
+/// 서버 기록에 없으면 Claude 에게 소리로 한 번 더 묻고, 찾은 곡은 원곡·조회수 규칙으로 고른다(커버·라이브 빼기).
+#[tokio::test]
+async fn a_song_never_played_here_is_guessed_by_sound() {
+    let mut brain = unclear_brain();
+    brain.guesses = vec![
+        guess("복숭아", "아이유", "복숭아"),
+        guess("僕のこと", "Mrs. GREEN APPLE", "보쿠노코토"),
+    ];
+    let (infer, brain) = infer_with(brain);
+    let search = FakeSearch::with(&[
+        ("복구 놓고 또", vec![news()]),
+        ("僕のこと Mrs. GREEN APPLE", boku_hits()),
+    ]);
+    let report = infer.infer(&ask("복구 놓고 또", "복구 놓고 또 틀어줘"), &search).await;
+    assert_eq!(picked_id(&report), Some(("bk1", true)), "{:?}", report.outcome);
+    assert_eq!(report.calls, 2);
+    assert_eq!(brain.guessed.load(Ordering::SeqCst), 1);
+    assert_eq!(report.rescue.as_ref().unwrap().from, "guess");
+    // 소리가 다른 추측(복숭아)은 검색도 하지 않는다.
+    assert!(!search.calls.lock().unwrap().iter().any(|(query, _)| query.contains("복숭아")));
+    let trace = report.trace_json();
+    assert_eq!(trace["rescue"]["from"], "guess");
+}
+
+/// 추측을 그대로 믿지 않는다 — 딴 소리, 들은 말에 맞춰 지어낸 읽기, 검색에 없는 제목은 담지 않는다.
+#[tokio::test]
+async fn unbelievable_guesses_are_dropped() {
+    for wrong in [
+        guess("Lemon", "米津玄師", "레몬"),
+        guess("僕のこと", "Mrs. GREEN APPLE", "보쿠노코토"),
+        guess("夜に駆ける", "YOASOBI", "오늘 저녁 뭐 먹지"),
+        guess("밤편지", "아이유", "오늘 저녁 뭐 먹지"),
+        guess("", "", "오늘 저녁 뭐 먹지"),
+        // 읽을 수 없는 제목 — 읽기를 확인할 길이 없다.
+        guess("Привет мир", "", "오늘 저녁 뭐 먹지"),
+    ] {
+        let mut brain = unclear_brain();
+        brain.guesses = vec![wrong.clone()];
+        let (infer, _) = infer_with(brain);
+        let search = FakeSearch::with(&[(&wrong.query, boku_hits())]);
+        let report = infer.infer(&ask("오늘 저녁 뭐 먹지", ""), &search).await;
+        assert!(matches!(report.outcome, Outcome::NoMatch { .. }), "{wrong:?}: {:?}", report.outcome);
+    }
+    // 소리는 맞는데 그 제목의 영상이 없다.
+    let mut brain = unclear_brain();
+    brain.guesses = vec![guess("僕のこと", "Mrs. GREEN APPLE", "보쿠노코토")];
+    let (infer, _) = infer_with(brain);
+    let search = FakeSearch::with(&[("僕のこと Mrs. GREEN APPLE", yoru_hits())]);
+    let report = infer.infer(&ask("복구 놓고 또", ""), &search).await;
+    assert!(matches!(report.outcome, Outcome::NoMatch { .. }), "{:?}", report.outcome);
+}
+
+/// 고르기가 후보를 다 물렸을 때도 소리로 다시 찾는다. 추천 요청(곡명 없음)은 다시 찾지 않는다.
+#[tokio::test]
+async fn rejected_candidates_also_go_to_the_sound_search() {
+    let mut brain = FakeBrain::new(song_plan("복구", "", &["복구 노래"], Confidence::Low));
+    brain.pick = 0;
+    let (infer, _) = infer_with(brain);
+    let search = FakeSearch::with(&[("복구 노래", yarara_hits())]);
+    let report = infer.infer(&listening("복구 놓고 또"), &search).await;
+    assert_eq!(picked_id(&report), Some(("p04", true)), "{:?}", report.outcome);
+
+    // 받아쓴 말 그대로의 검색에 그 곡이 있으면 담는다. 고르기가 이미 물린 영상은 도로 올리지 않는다.
+    for (shown, expected) in [(yarara_hits(), true), (bampyeonji_hits(), false)] {
+        let mut brain = FakeBrain::new(song_plan("다른 곡", "", &["딴 검색어"], Confidence::Low));
+        brain.pick = 0;
+        let (infer, _) = infer_with(brain);
+        let search = FakeSearch::with(&[("딴 검색어", shown), ("밤편지", bampyeonji_hits())]);
+        let report = infer.infer(&ask("밤편지", ""), &search).await;
+        let found = matches!(&report.outcome, Outcome::Fallback { baseline: PlainPick::Track(t), .. } if t.content_id == "bp1");
+        assert_eq!(found, expected, "{:?}", report.outcome);
+    }
+
+    let mut plan = song_plan("복구", "", &["복구 노래"], Confidence::Low);
+    plan.kind = PlanKind::Recommend;
+    let mut brain = FakeBrain::new(plan);
+    brain.pick = 0;
+    let (infer, brain) = infer_with(brain);
+    let report = infer.infer(&listening("복구 놓고 또"), &search).await;
+    assert!(matches!(report.outcome, Outcome::NoMatch { .. }));
+    assert_eq!(brain.guessed.load(Ordering::SeqCst), 0);
+}
+
+/// 계획도 고르기도 자신 없고 소리까지 딴판이면 담지 않는다. 하나라도 자신 있으면 예전처럼 담는다.
+#[tokio::test]
+async fn an_unsure_pick_that_sounds_different_is_not_queued() {
+    for (heard, sure, expected) in [
+        ("파란 하늘 아래서", false, None),
+        ("파란 하늘 아래서", true, Some("bk1")),
+        // 너무 짧아 소리를 견줄 수 없는 말.
+        ("또또", false, None),
+    ] {
+        let mut brain = FakeBrain::new(song_plan("다른 곡", "", &["아무 검색어"], Confidence::Low));
+        brain.confident = sure;
+        let (infer, _) = infer_with(brain);
+        let search = FakeSearch::with(&[("아무 검색어", boku_hits())]);
+        let report = infer.infer(&ask(heard, ""), &search).await;
+        assert_eq!(picked_id(&report).map(|p| p.0), expected, "{:?}", report.outcome);
+    }
+}
+
+/// 기록에 가사 영상만 있으면 그 제목으로 원곡을 찾고, 검색이 비면 기록의 영상을 쓴다. 커버만 있으면 그건 담지 않는다.
+#[tokio::test]
+async fn history_with_only_a_reupload_leads_to_the_original() {
+    let lyric = hit("ly1", "나라는 것(僕のこと) [가사/발음/해석]", "가사 채널", 329.0, 0, false).track;
+    let cover = hit("cv1", "僕のこと 歌ってみた", "うたいて", 329.0, 0, false).track;
+    for (history, results, expected) in [
+        (lyric.clone(), boku_hits(), Some("bk1")),
+        (lyric, Vec::new(), Some("ly1")),
+        (cover, Vec::new(), None),
+    ] {
+        let mut request = ask("복구 놓고 또", "");
+        request.listen(&[history]);
+        let (infer, _) = infer_with(unclear_brain());
+        let search = FakeSearch::with(&[("僕のこと", results)]);
+        let report = infer.infer(&request, &search).await;
+        assert_eq!(picked_id(&report).map(|p| p.0), expected, "{:?}", report.outcome);
+    }
+}
+
+/// 버린 다시 받아쓰기는 처음 받아쓴 말이 뒷받침할 때만 단서가 된다.
+#[test]
+fn a_rejected_second_transcription_needs_backing() {
+    let mut request = ask("복무 토토록", "");
+    request.listen(&played());
+    assert!(request.sure.is_empty(), "{:?}", request.near);
+    request.title_weak = Some("보꾸노 고또".into());
+    request.listen(&played());
+    assert_eq!(request.sure[0].track.content_id, "p04");
+    // 처음 말과 전혀 다르면(환각) 쓰지 않는다.
+    let mut request = ask("오늘 저녁 뭐 먹지", "");
+    request.title_weak = Some("보꾸노 고또".into());
+    request.listen(&played());
+    assert!(request.sure.is_empty());
+}
+
+/// 다시 찾기를 해도 전체 시간 상한(상한 + 꼬리 4초)은 그대로다. 상한만 줄여서 본다.
+#[tokio::test]
+async fn sound_search_never_exceeds_the_old_ceiling() {
+    let mut brain = unclear_brain();
+    brain.guess_delay = Duration::from_secs(60);
+    let cap = Duration::from_millis(100);
+    let infer = SongInfer::with_brain(Arc::new(brain), cap, cap);
+    let started = Instant::now();
+    let report = infer.infer(&ask("복구 놓고 또", ""), &FakeSearch::default()).await;
+    assert!(matches!(report.outcome, Outcome::NoMatch { .. }));
+    assert!(started.elapsed() <= cap + BASELINE_TAIL + Duration::from_secs(1), "{:?}", started.elapsed());
+}
+
+/// AI 가 늦거나 실패해도 서버 기록에 똑같이 들린 곡이 있으면 그 곡으로.
+#[tokio::test]
+async fn late_or_failed_brain_still_uses_the_history() {
+    let mut slow = unclear_brain();
+    slow.plan_delay = Duration::from_secs(60);
+    let short = Duration::from_millis(100);
+    for brain in [slow, FakeBrain::failing()] {
+        let infer = SongInfer::with_brain(Arc::new(brain), short, short);
+        let search = FakeSearch::with(&[("복구 놓고 또", vec![news()])]);
+        let report = infer.infer(&listening("복구 놓고 또"), &search).await;
+        assert_eq!(picked_id(&report), Some(("p04", true)), "{:?}", report.outcome);
+    }
+}
+
+/// 최근 곡 문맥은 최신 곡부터다(`recent_tracks` 는 최신이 앞 — 예전에는 가장 오래된 8곡을 보냈다).
+#[test]
+fn context_starts_with_the_newest_track() {
+    let state = crate::models::GuildPlayerState {
+        recent_tracks: (0..25)
+            .map(|n| hit(&format!("{n}"), &format!("곡{n}"), "", 200.0, 1, false).track)
+            .collect(),
+        ..Default::default()
+    };
+    let (recent, _) = guild_context(&state);
+    assert_eq!(recent.len(), CONTEXT_RECENT);
+    assert_eq!(recent[0], "곡0");
+}
+
+#[test]
+fn guess_request_and_reply_shapes() {
+    let mut request = listening("복구 놓고 또");
+    request.title_weak = Some("복무토토록".into());
+    let body = build_guess_request(&request);
+    let data: Value = serde_json::from_str(body["messages"][0]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(data["heard"], "복구 놓고 또");
+    assert_eq!(data["heard_again"], "복무토토록");
+    assert_eq!(data["played_here"][0], "Mrs. GREEN APPLE - 僕のこと", "비슷하게 들리는 곡이 앞");
+    let plan = build_plan_request(&request);
+    assert!(plan["messages"][0]["content"].as_str().unwrap().contains("similar_sounding_played_here"));
+    let reply = json!({
+        "stop_reason": "end_turn",
+        "usage": { "input_tokens": 10, "output_tokens": 5 },
+        "content": [{ "type": "text", "text": "{\"guesses\":[{\"title\":\"僕のこと\",\"artist\":\"\",\"reading\":\"보쿠노코토\",\"query\":\"僕のこと\"}]}" }]
+    })
+    .to_string();
+    let (guesses, usage) = parse_guess_response(&reply).unwrap();
+    assert_eq!(guesses[0].reading, "보쿠노코토");
+    assert_eq!(usage, Usage { input: 10, output: 5 });
+}
+
+/// 실제 유튜브 검색 + 가짜 Claude — 소리로 다시 찾기가 실제 검색 결과에서도 원곡을 고르는지와 검색 시간을 본다.
+/// Claude 는 부르지 않는다(추측 답은 정해 둔 값).
+///
+/// ```text
+/// cargo test -p mc-app live_sound_search -- --ignored --nocapture
+/// ```
+#[tokio::test]
+#[ignore]
+async fn live_sound_search() {
+    let ytdlp = crate::media::ytdlp::YtDlp {
+        exe: std::env::var("YTDLP").unwrap_or_else(|_| "yt-dlp".into()),
+        browser_profile: String::new(),
+        cookie_file: None,
+        retry_rounds: 1,
+    };
+    for (heard, answer) in [
+        ("복구 놓고 또", Some(guess("僕のこと", "Mrs. GREEN APPLE", "보쿠노코토"))),
+        ("여론이 가 깨루", Some(guess("夜に駆ける", "YOASOBI", "요루니카케루"))),
+        ("사건에 지평성", Some(guess("사건의 지평선", "윤하", "사건의 지평선"))),
+        ("배드 에플", Some(guess("Bad Apple!!", "", "배드 애플"))),
+        ("복구 놓고 또", None),
+        ("오늘 저녁 뭐 먹지", None),
+        ("으으으 어어어", None),
+    ] {
+        let mut brain = unclear_brain();
+        brain.guesses = answer.into_iter().collect();
+        let infer = SongInfer::with_brain(Arc::new(brain), DEFAULT_EXTRA, HARD_CAP);
+        let report = infer.infer(&ask(heard, ""), &ytdlp).await;
+        println!("{heard} → {} | {:?}", report.summary_line(), report.rescue);
+    }
 }

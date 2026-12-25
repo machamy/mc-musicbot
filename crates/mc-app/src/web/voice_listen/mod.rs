@@ -857,15 +857,15 @@ impl Hub {
             // AI 곡 추론에는 호출어 뒤 요청 부분만 넘긴다 — 호출어 앞 대화는 밖으로 안 나간다
             intent::Intent::Play(query) => {
                 let heard = decision.rest.unwrap_or_default();
-                let alt = match decision.span {
+                let (alt, weak) = match decision.span {
                     Some((head, tail)) => self.retitle(&meta, &pcm, head, tail).await,
-                    None => None,
+                    None => (None, None),
                 };
                 drop(pcm);
                 // 다시 받아쓰기는 AI 에 힌트(title_alt)로만 준다 — 검색어는 첫 받아쓰기 그대로.
                 // 곡명 자리를 잘못 잘라 호출어까지 일본어로 읽으면(「えーうまっこーって僕のことと」, 2026-12-17)
                 // 그 글이 검색어가 되어 엉뚱한 곡을 담았다.
-                self.play(&session, &meta, query, &heard, alt).await
+                self.play(&session, &meta, query, &heard, alt, weak).await
             }
             intent::Intent::AskTitle => {
                 let wake = session
@@ -961,8 +961,9 @@ impl Hub {
     /// `heard` 는 받아쓴 말 중 **호출어 뒤** 요청 부분 — AI 곡 추론 입력으로만 쓰고 로그에는 남기지 않는다(`direct`).
     /// 곡명 다시 받아쓰기 — 음성 비서와 같은 사이드카 `/stt-title`(언어 자동 감지). 일본어·영어로 확신할 때만
     /// 그 곡명을 쓴다([`intent::pick_title`]). 실패·시간 초과면 `None`(처음 받아쓴 곡명으로).
+    /// 두 번째 값은 확신이 낮아 버렸지만 소리 단서로는 쓸 글([`intent::weak_title`]).
     /// 로그에는 걸린 시간·언어·씀/안 씀만 — 받아쓴 글은 남기지 않는다.
-    async fn retitle(&self, job: &JobMeta, pcm: &[i16], head: usize, tail: usize) -> Option<String> {
+    async fn retitle(&self, job: &JobMeta, pcm: &[i16], head: usize, tail: usize) -> (Option<String>, Option<String>) {
         let guild_id = job.guild_id;
         let result =
             stt::transcribe_title(&self.http, &self.stt_base, pcm, head, tail, RETITLE_TIMEOUT)
@@ -1008,21 +1009,26 @@ impl Hub {
                         "used": pick.is_some(),
                     }),
                 );
-                pick
+                let weak = if pick.is_none() {
+                    intent::weak_title(&pass.text, pass.no_speech)
+                } else {
+                    None
+                };
+                (pick, weak)
             }
             Ok((None, ms)) => {
                 job.set("retitle", serde_json::json!({ "ms": ms, "used": false, "why": "곡명 자리 못 찾음" }));
                 log(format!(
                     "Title re-transcription in guild {guild_id}: {ms} ms, no title span → kept first"
                 ));
-                None
+                (None, None)
             }
             Err(reason) => {
                 job.set("retitle", serde_json::json!({ "used": false, "why": "다시 받아쓰기 실패" }));
                 log(format!(
                     "Title re-transcription failed in guild {guild_id} ({reason}) → kept first"
                 ));
-                None
+                (None, None)
             }
         }
     }
@@ -1034,6 +1040,7 @@ impl Hub {
         query: String,
         heard: &str,
         title_alt: Option<String>,
+        title_weak: Option<String>,
     ) {
         // 받아쓰는 사이 끄기·권한 철회·퇴장·채널 이동이 있었으면 담지 않는다.
         // (검색·합류하는 사이 바뀐 것은 `handle_request_live` 가 담기 직전 잠금 안에서 이 세션의
@@ -1066,6 +1073,7 @@ impl Hub {
             transcript: Some(heard.trim().chars().take(500).collect::<String>())
                 .filter(|t| !t.is_empty()),
             title_alt,
+            title_weak,
             // 직접 듣기는 되물어 줄 목소리가 없다 — 확신이 낮아도 고른 곡을 담는다(「맞는 후보 없음」이면 못 찾음).
             can_ask: false,
             exact: false,
