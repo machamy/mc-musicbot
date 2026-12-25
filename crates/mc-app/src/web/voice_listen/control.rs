@@ -13,6 +13,7 @@ impl Hub {
         if !self.still_valid(session, job) {
             session.inner.lock().unwrap().counters.dropped_cancelled += 1;
             job.set("result", json!({ "kind": "dropped", "why": "받아쓰는 사이 끄기·퇴장·채널 이동" }));
+            self.answer_chat(job, MOVED).await;
             return;
         }
         let canonical = match kind {
@@ -23,7 +24,7 @@ impl Hub {
             Intent::NextUp => "queue",
             _ => return,
         };
-        let host = AppVoiceHost { state: self.state.clone() };
+        let host = AppVoiceHost { state: self.state.clone(), mention: job.chat.is_some() };
         if let Err(error) = host.control_access(job.guild_id, job.user_id, canonical) {
             return self.refuse(session, job, &error.message()).await;
         }
@@ -116,13 +117,16 @@ impl Hub {
             );
             crate::web::remote::broadcast_playback(&self.state, guild_id, false).await;
         }
-        self.say(guild_id, job.channel_id, &said.unwrap_or_else(|| text.clone()));
+        self.say_to(job, &said.unwrap_or_else(|| text.clone()));
         self.reply(job, result, icon, &text).await;
     }
 
     /// 답 한 줄 — 음성 요청 알림과 같은 채널. 물은 것마다 답하므로 30초 제한이 없다(사람당 분당 12번 제한은 있다).
     pub(super) async fn reply(&self, job: &JobMeta, result: Value, icon: &str, text: &str) {
         job.set("result", result);
+        if job.chat.is_some() {
+            return self.answer_chat(job, &format!("{icon} {text}")).await;
+        }
         let sent = notice(
             &self.state.app,
             job.guild_id,

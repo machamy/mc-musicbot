@@ -443,6 +443,16 @@ pub const ALL: &[CommandDef] = &[
         canonical: "remote",
     },
     CommandDef {
+        name: "voice",
+        description: "「헤이 음악봇」 듣기와 목소리 대답을 켜고 꺼요 (관리자).",
+        canonical: "voice",
+    },
+    CommandDef {
+        name: "보이스",
+        description: "「헤이 음악봇」 듣기와 목소리 대답을 켜고 꺼요 (관리자).",
+        canonical: "voice",
+    },
+    CommandDef {
         name: "status",
         description: "봇 버전과 지금 재생·전역 설정을 보여줘요.",
         canonical: "status",
@@ -494,8 +504,8 @@ pub const GROUPS: &[CommandGroup] = &[
     CommandGroup {
         key: "voice",
         label: "음성 연결",
-        description: "봇을 음성 채널로 부르고 내보내는 명령이에요.",
-        commands: &["join", "leave"],
+        description: "봇을 음성 채널로 부르고 내보내고, 듣기와 목소리 대답을 켜고 끄는 명령이에요.",
+        commands: &["join", "leave", "voice"],
     },
     CommandGroup {
         key: "enqueue",

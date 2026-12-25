@@ -289,15 +289,24 @@ pub struct Coordinator {
     speaking: std::sync::Mutex<std::collections::HashSet<u64>>,
 }
 
-/// 말하는 동안의 노래 소리(원래의 몇 배).
-const DUCK: f32 = 0.25;
+/// 말하는 동안의 노래 소리(원래의 몇 배, 약 -15 dB).
+const DUCK: f32 = 0.18;
+/// 말소리를 맞출 크기(말하는 구간의 RMS, dBFS). `dynaudnorm` 을 거친 노래가 이 근처라 볼륨이 같으면 노래만큼 들린다.
+/// 목소리마다 만들어지는 크기가 8 dB 넘게 달라서(supertonic 은 작다) 재서 맞춘다.
+const SPEECH_LEVEL_DB: f32 = -14.0;
+/// 아무리 작아도 이보다 더 키우지 않는다(잡음만 커진다).
+const SPEECH_MAX_BOOST_DB: f32 = 20.0;
+/// 이보다 작은 소리는 말이 없는 것으로 본다.
+const SPEECH_FLOOR_DB: f32 = -60.0;
+/// 이 위로는 둥글게 눌러 찢어지지 않게 한다.
+const SPEECH_KNEE: f32 = 0.7;
 /// 말소리가 끝났다는 신호가 안 와도 이만큼 더 기다린 뒤에는 되돌린다.
 const SPEECH_SLACK: Duration = Duration::from_secs(2);
 
-/// 노래 핸들에 줄 소리 크기.
+/// 노래 핸들에 줄 소리 크기. 말하는 동안은 100% 를 넘게 튼 서버도 100% 로 보고 낮춘다 — 말소리는 더 키울 수 없다.
 fn song_gain(volume_percent: i32, speaking: bool) -> f32 {
     let gain = (volume_percent.clamp(0, 200) as f32) / 100.0;
-    if speaking { gain * DUCK } else { gain }
+    if speaking { gain.min(1.0) * DUCK } else { gain }
 }
 
 /// 말소리 크기 — 노래 볼륨을 따르되 들릴 만큼은 남기고, 크게 튼 서버에서도 원래보다 키우지 않는다.
@@ -305,21 +314,84 @@ fn speech_gain(volume_percent: i32) -> f32 {
     ((volume_percent as f32) / 100.0).clamp(0.35, 1.0)
 }
 
-/// 말소리 트랙을 얹고 끝날 때까지 기다린다.
-async fn mix_speech(call: Arc<Mutex<songbird::Call>>, pcm: Vec<u8>, length: Duration, gain: f32) {
+fn to_db(level: f32) -> f32 {
+    20.0 * level.max(1e-6).log10()
+}
+
+/// 말하는 구간의 크기(RMS, dBFS). 100ms 토막 중 가장 큰 것보다 20 dB 넘게 작은 토막(쉼·앞뒤 무음)은 빼고 잰다.
+/// 소리가 없으면 `None`.
+fn speech_level(samples: &[f32]) -> Option<f32> {
+    let powers: Vec<f32> = samples
+        .chunks(48_000 * 2 / 10)
+        .map(|part| part.iter().map(|x| x * x).sum::<f32>() / part.len() as f32)
+        .collect();
+    let loudest = powers.iter().copied().fold(0.0, f32::max);
+    if to_db(loudest.sqrt()) < SPEECH_FLOOR_DB {
+        return None;
+    }
+    let voiced: Vec<f32> = powers.into_iter().filter(|power| *power >= loudest / 100.0).collect();
+    Some(to_db((voiced.iter().sum::<f32>() / voiced.len() as f32).sqrt()))
+}
+
+/// 말소리(48 kHz f32 스테레오)를 [`SPEECH_LEVEL_DB`] 에 맞춘다. (바이트, 만들어진 크기, 맞춘 크기).
+fn level_speech(pcm: &[u8]) -> Option<(Vec<u8>, f32, f32)> {
+    let mut samples: Vec<f32> =
+        pcm.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+    let before = speech_level(&samples)?;
+    let gain = 10f32.powf((SPEECH_LEVEL_DB - before).min(SPEECH_MAX_BOOST_DB) / 20.0);
+    for x in &mut samples {
+        let loud = (*x * gain).abs();
+        let soft = if loud <= SPEECH_KNEE {
+            loud
+        } else {
+            SPEECH_KNEE + (1.0 - SPEECH_KNEE) * ((loud - SPEECH_KNEE) / (1.0 - SPEECH_KNEE)).tanh()
+        };
+        *x = soft.copysign(*x);
+    }
+    let after = speech_level(&samples)?;
+    Some((samples.iter().flat_map(|x| x.to_le_bytes()).collect(), before, after))
+}
+
+/// 말소리가 실제로 어떻게 나갔나 — 기록용.
+#[derive(Debug, Clone, Copy)]
+pub struct Spoken {
+    /// 믹서가 실제로 섞어 보낸 말소리 길이.
+    pub played: Duration,
+    pub length: Duration,
+    /// 만들어진 크기 / 볼륨까지 먹여 내보낸 크기(dBFS).
+    pub made_db: f32,
+    pub sent_db: f32,
+    /// 말하는 동안의 노래 배율.
+    pub song_gain: f32,
+}
+
+/// 말소리 트랙.
+fn speech_track(pcm: Vec<u8>, gain: f32) -> songbird::tracks::Track {
     let adapter = RawAdapter::new(std::io::Cursor::new(pcm), 48000, 2);
     let stream = AudioStream {
         input: Box::new(adapter) as Box<dyn songbird::input::core::io::MediaSource>,
     };
     let input = Input::Live(LiveInput::Raw(stream), None);
-    let track = songbird::tracks::Track::new(input).volume(gain);
+    songbird::tracks::Track::new(input).volume(gain)
+}
+
+/// 말소리 트랙을 얹고 끝날 때까지 기다린다. 돌려주는 것은 믹서가 **실제로 섞은** 길이.
+async fn mix_speech(call: Arc<Mutex<songbird::Call>>, pcm: Vec<u8>, length: Duration, gain: f32) -> Duration {
+    let track = speech_track(pcm, gain);
+    let played = Arc::new(std::sync::Mutex::new(Duration::ZERO));
     let done = Arc::new(tokio::sync::Notify::new());
     let handle = call.lock().await.play(track);
     for event in [TrackEvent::End, TrackEvent::Error] {
-        let _ = handle.add_event(Event::Track(event), SpeechDone(done.clone()));
+        let _ = handle.add_event(Event::Track(event), SpeechDone(done.clone(), played.clone()));
     }
-    let _ = tokio::time::timeout(length + SPEECH_SLACK, done.notified()).await;
+    if tokio::time::timeout(length + SPEECH_SLACK, done.notified()).await.is_err()
+        && let TrackProbe::Alive(info) = probe_track(&handle).await
+    {
+        *played.lock().unwrap() = info.play_time;
+    }
     let _ = handle.stop();
+    let played = *played.lock().unwrap();
+    played
 }
 
 /// 말하기가 어떻게 끝나든(중간에 죽어도) 「말하는 중」 표시를 지운다.
@@ -332,11 +404,14 @@ impl Drop for Speaking<'_> {
 }
 
 /// 말소리가 끝나면(오류 포함) 깨운다.
-struct SpeechDone(Arc<tokio::sync::Notify>);
+struct SpeechDone(Arc<tokio::sync::Notify>, Arc<std::sync::Mutex<Duration>>);
 
 #[serenity::async_trait]
 impl VoiceEventHandler for SpeechDone {
-    async fn act(&self, _: &EventContext<'_>) -> Option<Event> {
+    async fn act(&self, context: &EventContext<'_>) -> Option<Event> {
+        if let EventContext::Track([(state, _), ..]) = context {
+            *self.1.lock().unwrap() = state.play_time;
+        }
         self.0.notify_one();
         None
     }
@@ -581,15 +656,27 @@ impl Coordinator {
         call: Arc<Mutex<songbird::Call>>,
         pcm: Vec<u8>,
         length: Duration,
-    ) {
-        {
+    ) -> Result<Spoken, String> {
+        let (pcm, made_db, level) = level_speech(&pcm).ok_or("소리가 비어 있음")?;
+        let (played, volume) = {
             self.speaking.lock().unwrap().insert(guild_id);
             let _speaking = Speaking(self, guild_id);
             let volume = self.settle_volume(app, guild_id).await;
             // 따로 돌린다 — 얹다가 죽어도 아래에서 노래 소리를 되돌린다.
-            let _ = tokio::spawn(mix_speech(call, pcm, length, speech_gain(volume))).await;
-        }
+            let played = tokio::spawn(mix_speech(call, pcm, length, speech_gain(volume))).await;
+            (played.unwrap_or_default(), volume)
+        };
         self.settle_volume(app, guild_id).await;
+        if played.is_zero() {
+            return Err("말소리가 나가지 않음".into());
+        }
+        Ok(Spoken {
+            played,
+            length,
+            made_db,
+            sent_db: level + to_db(speech_gain(volume)),
+            song_gain: song_gain(volume, true),
+        })
     }
 
     /// 노래 소리를 지금 볼륨 설정에 맞춘다. 읽고 맞추는 사이 볼륨이 바뀌었으면 다시 맞춘다 —
@@ -2028,12 +2115,162 @@ mod lock_discipline_tests {
 #[cfg(test)]
 mod speech_tests {
     use super::*;
+    use songbird::packet::Packet;
+
+    /// 100% 볼륨 노래의 RMS — 실제로 나가던 곡(`dynaudnorm` 뒤)을 잰 값(2026-12-26).
+    const SONG_DB: f32 = -9.4;
+    /// 음성 비서 supertonic 목소리가 만들어 준 크기를 잰 값(같은 날). edge-tts 는 -15 쯤.
+    const QUIET_VOICE_DB: f32 = -23.0;
+    /// 말하는 동안 말소리가 노래보다 이만큼은 커야 알아듣는다.
+    const CLEAR_DB: f32 = 6.0;
+
+    /// 디스코드로 나갈 소리를 그대로 뽑는다 — songbird 의 진짜 믹서에 트랙을 얹고, 만들어진 음성 패킷을 풀어
+    /// Opus 를 디코드한다. 보내기만 하지 않는다(소켓에 아무것도 안 쓴다).
+    fn final_mix(tracks: Vec<(Vec<u8>, f32)>, frames: usize) -> Vec<f32> {
+        use songbird::driver::bench_internals::{mixer::Mixer, track_context};
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (mut mixer, _listeners) = Mixer::mock(runtime.handle().clone(), true);
+        for (pcm, gain) in tracks {
+            mixer.add_track(track_context(speech_track(pcm, gain)).1).ok().unwrap();
+        }
+        let cipher = mixer.conn_active.as_ref().unwrap().cipher.clone();
+        let mut decoder = opus2::Decoder::new(48_000, opus2::Channels::Stereo).unwrap();
+        let mut packet = [0u8; 1460];
+        // 첫 번은 트랙을 읽을 준비만 시킨다.
+        let _ = mixer.mix_and_build_packet(&mut packet);
+        std::thread::sleep(Duration::from_millis(300));
+        let mut out = Vec::new();
+        for _ in 0..frames {
+            packet.fill(0);
+            let size = mixer.mix_and_build_packet(&mut packet).ok().unwrap();
+            assert!(size > 32, "보낼 패킷이 없음");
+            let mut rtp = songbird::packet::rtp::MutableRtpPacket::new(&mut packet).unwrap();
+            // AES-GCM 은 같은 열쇠 흐름을 한 번 더 겹치면 풀린다. 뒤의 20바이트는 꼬리표와 번호.
+            cipher.encrypt_pkt_in_place(&mut rtp, size - 12).ok().unwrap();
+            let mut frame = [0f32; 1920];
+            let got = decoder.decode_float(&rtp.payload()[..size - 32], &mut frame, false).unwrap();
+            assert_eq!(got, 960);
+            out.extend_from_slice(&frame);
+        }
+        out
+    }
+
+    fn bytes(samples: &[f32]) -> Vec<u8> {
+        samples.iter().flat_map(|x| x.to_le_bytes()).collect()
+    }
+
+    fn rms_db(samples: &[f32]) -> f32 {
+        to_db((samples.iter().map(|x| x * x).sum::<f32>() / samples.len() as f32).sqrt())
+    }
+
+    fn at_level(mono: Vec<f32>, db: f32) -> Vec<f32> {
+        let gain = 10f32.powf((db - rms_db(&mono)) / 20.0);
+        mono.iter().flat_map(|x| [x * gain, x * gain]).collect()
+    }
+
+    /// 화음에 박자를 준 노래 비슷한 소리(스테레오).
+    fn song(seconds: usize) -> Vec<f32> {
+        let mono = (0..48_000 * seconds).map(|i| {
+            let t = i as f32 / 48_000.0;
+            let beat = 0.7 + 0.3 * (t * 2.0 * 6.283).sin();
+            [98.0, 247.0, 392.0, 523.0, 880.0, 1760.0, 3520.0]
+                .iter()
+                .map(|f| (t * f * 6.283).sin() * beat / (f / 98.0f32).sqrt())
+                .sum()
+        });
+        at_level(mono.collect(), SONG_DB)
+    }
+
+    /// 음절마다 커졌다 작아지는 목소리 비슷한 소리(스테레오).
+    fn voice(seconds: usize, db: f32) -> Vec<f32> {
+        let mono = (0..48_000 * seconds).map(|i| {
+            let t = i as f32 / 48_000.0;
+            let syllable = 0.6 + 0.4 * (t * 4.0 * 6.283).sin();
+            (1..16).map(|n| (t * 210.0 * n as f32 * 6.283).sin() * syllable / n as f32).sum()
+        });
+        at_level(mono.collect(), db)
+    }
+
+    /// 최종 믹스에서 (말소리가 노래보다 몇 dB 큰가, 말소리 크기 dBFS). 같은 노래만 나간 것과 견줘 말소리 몫을 뗀다.
+    fn heard(song: &[f32], voice: Vec<u8>, voice_gain: f32, song_gain: f32) -> (f32, f32, Vec<f32>) {
+        let frames = (voice.len() / 8 / 960).min(song.len() / 1920) - 5;
+        let alone = final_mix(vec![(bytes(song), song_gain)], frames);
+        let mixed = final_mix(vec![(bytes(song), song_gain), (voice, voice_gain)], frames);
+        let power = |x: &[f32]| x.iter().map(|x| x * x).sum::<f32>() / x.len() as f32;
+        let (song, both) = (power(&alone), power(&mixed));
+        let speech = (both - song).max(1e-12);
+        (10.0 * (speech / song).log10(), 10.0 * speech.log10(), mixed)
+    }
+
+    /// 2026-12-26 새벽 「Spoke」라고 남았는데 안 들린 대답 — 작게 만들어진 말소리가 낮춘 노래보다도 작았다.
+    #[test]
+    fn replies_are_clearly_louder_than_the_song_in_the_final_mix() {
+        let song = song(3);
+        let quiet = bytes(&voice(3, QUIET_VOICE_DB));
+        let (before, _, _) = heard(&song, quiet.clone(), 1.0, 0.25);
+        assert!(before < CLEAR_DB, "예전 방식은 묻힌다: {before:.1} dB");
+
+        for made in [QUIET_VOICE_DB, -15.0, -6.0] {
+            for volume in [200, 100, 60, 20] {
+                let (leveled, _, _) = level_speech(&bytes(&voice(3, made))).unwrap();
+                let (margin, level, _) =
+                    heard(&song, leveled, speech_gain(volume), song_gain(volume, true));
+                assert!(margin >= CLEAR_DB, "볼륨 {volume}%, 만든 크기 {made}: {margin:.1} dB");
+                let song_before = SONG_DB + to_db(song_gain(volume.min(100), false));
+                assert!(level > song_before - 8.0, "평소 노래보다 너무 작다: {level:.1} / {song_before:.1}");
+            }
+        }
+    }
+
+    #[test]
+    fn speech_is_measured_and_leveled() {
+        // 앞뒤 무음은 크기에 넣지 않는다.
+        let mut padded = vec![0.0; 96_000];
+        padded.extend(voice(1, QUIET_VOICE_DB));
+        padded.extend(vec![0.0; 96_000]);
+        let (out, made, level) = level_speech(&bytes(&padded)).unwrap();
+        assert!((made - QUIET_VOICE_DB).abs() < 1.0, "{made}");
+        assert!((level - SPEECH_LEVEL_DB).abs() < 1.5, "{level}");
+        assert_eq!(out.len(), padded.len() * 4);
+        let peak = out.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap()).abs()).fold(0.0, f32::max);
+        assert!(peak <= 1.0);
+        assert!(level_speech(&bytes(&[0.0; 9_600])).is_none(), "무음은 말한 것으로 치지 않는다");
+        assert!(level_speech(&[]).is_none());
+    }
+
+    /// 실제 곡·실제 말소리로 최종 믹스를 파일(f32le 48k 스테레오)로 뽑는다.
+    /// `MIX_SONG`(파일) `MIX_AT`(초) `MIX_SPEECH`(WAV) `MIX_OUT`(폴더)를 주고 `--ignored` 로.
+    #[test]
+    #[ignore = "실제 파일이 필요하다"]
+    fn final_mix_of_real_files() {
+        use std::io::Read;
+        let var = |name: &str| std::env::var(name).unwrap();
+        let read = |file: &str, normalize: bool| {
+            let mut child = spawn_ffmpeg("ffmpeg", file, Duration::ZERO, normalize, false, false).unwrap();
+            let mut pcm = Vec::new();
+            child.stdout.take().unwrap().read_to_end(&mut pcm).unwrap();
+            let _ = child.wait();
+            pcm.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect::<Vec<f32>>()
+        };
+        let at = (var("MIX_AT").parse::<f32>().unwrap() * 48_000.0) as usize * 2;
+        let song = read(&var("MIX_SONG"), true)[at..].to_vec();
+        // ffmpeg 의 모노→스테레오는 3 dB 줄인다 — 봇(`to_stereo_f32`)은 그대로 두 쪽에 넣으므로 되돌린다.
+        let speech: Vec<f32> = read(&var("MIX_SPEECH"), false).iter().map(|x| x * std::f32::consts::SQRT_2).collect();
+        let raw = bytes(&speech);
+        let (leveled, made, sent) = level_speech(&raw).unwrap();
+        for (name, voice, duck) in [("before", raw, 0.25), ("after", leveled, DUCK)] {
+            let (margin, level, mixed) = heard(&song, voice, 1.0, duck);
+            println!("{name}: 말소리가 노래보다 {margin:+.1} dB, 말소리 {level:.1} dBFS (만든 {made:.1}, 맞춘 {sent:.1})");
+            std::fs::write(std::path::Path::new(&var("MIX_OUT")).join(format!("{name}.f32")), bytes(&mixed)).unwrap();
+        }
+    }
 
     #[test]
     fn songs_duck_only_while_speaking() {
         assert_eq!(song_gain(100, false), 1.0);
         assert_eq!(song_gain(100, true), DUCK);
         assert_eq!(song_gain(40, true), 0.4 * DUCK);
+        assert_eq!(song_gain(200, true), DUCK);
         assert_eq!(song_gain(500, false), 2.0);
         assert_eq!((speech_gain(10), speech_gain(60), speech_gain(200)), (0.35, 0.6, 1.0));
     }

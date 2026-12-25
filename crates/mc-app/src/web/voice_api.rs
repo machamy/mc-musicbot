@@ -172,6 +172,8 @@ pub struct PlayRequest {
     pub direct: bool,
     /// 「바로 틀어줘」(직접 듣기만) — 찾은 곡을 지금 곡 자리에 넣는다. 대기열은 그대로. 본문으로는 받지 않는다.
     pub now: bool,
+    /// 글로 쓴 요청(봇 멘션) — 잘못 들은 말이 아니니 적힌 곡명을 우선한다. 본문으로는 받지 않는다.
+    pub typed: bool,
 }
 
 /// 요청이 들어온 길. 판정은 같고, 「기다리는 사이 바뀐 것」을 볼 때만 다르다
@@ -182,6 +184,9 @@ pub enum Origin {
     Relay,
     /// 음악봇 직접 듣기(`voice_listen`).
     Direct,
+    /// 채팅에서 봇을 멘션한 글(`voice_listen::mention`). 듣기가 아니라서 듣기 켜기·끄기와 상관없고,
+    /// 봇이 음성에 없으면 `/재생` 처럼 요청자 채널로 들어간다.
+    Mention,
 }
 
 /// 서명된 본문이 공통으로 가져야 하는 두 칸.
@@ -361,6 +366,7 @@ fn parse_request(body: &[u8]) -> Result<PlayRequest, VoiceError> {
         exact: flag("exact"),
         direct: false,
         now: false,
+        typed: false,
     })
 }
 
@@ -654,7 +660,13 @@ impl VoicePolicy {
         let claims = recent.entry((guild_id, user_id)).or_default();
         if claims
             .iter()
-            .any(|claim| claim.origin != origin || claim.key == key)
+            // 글로 쓴 요청은 같은 말을 두 번 받아쓴 것이 아니다 — 같은 곡일 때만 막는다.
+            .any(|claim| {
+                let two_ears = claim.origin != origin
+                    && claim.origin != Origin::Mention
+                    && origin != Origin::Mention;
+                two_ears || claim.key == key
+            })
         {
             return Err(VoiceError::RecentDuplicate);
         }
@@ -1045,6 +1057,7 @@ fn still_wanted(
     let enabled = match origin {
         Origin::Relay => host.relay_enabled(request.guild_id),
         Origin::Direct => host.direct_enabled(request.guild_id),
+        Origin::Mention => true,
     };
     if !enabled {
         return Err(VoiceError::Disabled);
@@ -1196,7 +1209,7 @@ fn control_rule(
 ) -> Result<(), String> {
     if let Some(group) = crate::commands::handlers::command_group_block(settings, canonical) {
         return Err(format!(
-            "이 서버는 「{}」 명령을 꺼 뒀어요. 음성으로도 할 수 없어요.",
+            "이 서버는 「{}」 명령을 꺼 뒀어요. 음성이나 멘션으로도 할 수 없어요.",
             group.label
         ));
     }
@@ -1250,6 +1263,8 @@ const CACHE_SETTLE: Duration = Duration::from_secs(5);
 /// 실제 봇에 붙는 판.
 pub struct AppVoiceHost {
     pub state: Arc<WebState>,
+    /// 채팅 멘션으로 온 요청인가 — 활동 기록에 그렇게 남기고, 답은 부른 글에 다니 알림 채널에는 따로 알리지 않는다.
+    pub mention: bool,
 }
 
 impl AppVoiceHost {
@@ -1361,7 +1376,7 @@ impl AppVoiceHost {
         Ok(())
     }
 
-    fn check_approved(&self, guild_id: u64, user_id: u64) -> Result<(), VoiceError> {
+    pub(super) fn check_approved(&self, guild_id: u64, user_id: u64) -> Result<(), VoiceError> {
         if !super::remote::bot_in_guild(&self.state, guild_id) {
             return Err(VoiceError::GuildUnavailable("봇이 이 Discord 서버에 없어요.".into()));
         }
@@ -1562,6 +1577,7 @@ impl VoiceHost for AppVoiceHost {
                 title_weak: request.title_weak.clone(),
                 deadline: request.deadline,
                 exact: request.exact,
+                typed: request.typed,
                 quiet: request.direct,
                 trace_id: request.direct.then(|| request.request_id.clone()),
             };
@@ -1723,7 +1739,7 @@ impl VoiceHost for AppVoiceHost {
                 &name,
                 if now { "playback.now" } else { "queue.add" },
                 Some(&title),
-                Some("voice"),
+                Some(if self.mention { "mention" } else { "voice" }),
             );
             Ok(Queued {
                 queue_position: queued
@@ -1745,6 +1761,7 @@ impl VoiceHost for AppVoiceHost {
         let state = self.state.clone();
         let title = queued.title.clone();
         let now = queued.now;
+        let mention = self.mention;
         tokio::spawn(async move {
             let app = state.app.clone();
             if now {
@@ -1754,7 +1771,9 @@ impl VoiceHost for AppVoiceHost {
                 return;
             }
             super::remote::broadcast_queue(&state, guild_id).await;
-            announce(&app, guild_id, user_id, &title).await;
+            if !mention {
+                announce(&app, guild_id, user_id, &title).await;
+            }
             // 곡을 받는 동안(최대 수 분) 걸릴 수 있다. 응답은 이미 나갔다.
             app.coordinator.sync_guild(&app, guild_id).await;
         });
@@ -1859,7 +1878,7 @@ pub fn spawn(state: Arc<WebState>) {
             allow_file,
             VoicePolicy::shared(),
         )),
-        host: Arc::new(AppVoiceHost { state }),
+        host: Arc::new(AppVoiceHost { state, mention: false }),
     };
     let router = Router::new()
         .route(PLAY_PATH, post(play_route))
@@ -2870,6 +2889,7 @@ mod tests {
             exact: false,
             direct: true,
             now: false,
+            typed: false,
         };
         let legacy = legacy_users_in(&path, GUILD);
         assert!(
@@ -3001,6 +3021,7 @@ mod tests {
             ("playback", vec!["pause", "resume", "skip", "volume"]),
             ("enqueue", vec!["playnow"]),
             ("info", vec!["nowplaying", "queue"]),
+            ("voice", vec!["voice"]),
         ] {
             settings.disabled_command_groups = vec![group.into()];
             for command in commands {
@@ -3036,6 +3057,7 @@ mod tests {
             exact: false,
             direct: true,
             now: false,
+            typed: false,
         }
     }
 
@@ -3055,6 +3077,7 @@ mod tests {
             let request = PlayRequest {
                 direct: false,
         now: false,
+                typed: false,
                 ..direct_request("아이유 밤편지", "j1")
             };
             let result =
@@ -3084,6 +3107,30 @@ mod tests {
         .await;
         assert_eq!(result, Err(VoiceError::Cancelled));
         assert_eq!(host.commits.load(Ordering::SeqCst), 0);
+    }
+
+    /// 멘션: 봇이 없으면 요청자 채널로 들어가 담고, 다른 채널에 있으면 옮기지 않고, 권한 없는 사람은 막는다.
+    #[tokio::test]
+    async fn mention_follows_the_same_gates() {
+        let typed = || PlayRequest { typed: true, ..direct_request("아이유 밤편지", "m1") };
+        let run = async |host: &FakeHost, legacy: &[u64]| {
+            handle_request(&VoicePolicy::default(), host, legacy, typed(), Origin::Mention, Instant::now()).await
+        };
+        let host = FakeHost::new(Some(CHANNEL), None);
+        assert!(run(&host, &[USER]).await.unwrap().joined);
+        assert_eq!(run(&FakeHost::new(Some(CHANNEL), Some(CHANNEL + 1)), &[USER]).await, Err(VoiceError::OtherChannel));
+        assert_eq!(run(&FakeHost::new(None, None), &[USER]).await, Err(VoiceError::NotInVoice));
+        assert_eq!(run(&FakeHost::new(Some(CHANNEL), None), &[]).await, Err(VoiceError::NotAllowed));
+    }
+
+    /// 말로 부르고 곧이어 글로 다른 곡을 부탁하면 둘 다 받는다. 같은 곡이면 한 번만.
+    #[test]
+    fn a_mention_is_not_a_second_transcription() {
+        let policy = VoicePolicy::default();
+        let now = Instant::now();
+        policy.claim_recent(GUILD, USER, Origin::Direct, "밤편지", now).unwrap();
+        assert!(policy.claim_recent(GUILD, USER, Origin::Mention, "밤편지", now).is_err());
+        assert!(policy.claim_recent(GUILD, USER, Origin::Mention, "멜트", now).is_ok());
     }
 
     /// 직접 듣기 세대가 검색 중에 바뀌면(콘솔 저장·채널 이동) 담기 직전에 걸러진다.
@@ -3118,6 +3165,7 @@ mod tests {
         let relay = PlayRequest {
             direct: false,
         now: false,
+            typed: false,
             can_ask: true,
             ..direct_request("애매한 곡", "a1")
         };
@@ -3237,6 +3285,7 @@ mod tests {
                 can_ask: false,
                 exact: false,
                 direct: origin == Origin::Direct,
+                typed: false,
                 now: false,
             };
             let result =
@@ -3265,6 +3314,7 @@ mod tests {
             exact: false,
             direct: false,
         now: false,
+            typed: false,
         };
         let host = FakeHost::new(Some(CHANNEL), None);
         let direct = handle_request(

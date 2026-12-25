@@ -2202,3 +2202,39 @@ fn listening_to_a_long_history_is_quick() {
     println!("1,800곡: {:?}", started.elapsed());
     assert!(started.elapsed() < Duration::from_secs(8), "{:?}", started.elapsed());
 }
+
+// ── 글로 쓴 요청(멘션) ──
+
+/// 적힌 이름 그대로의 곡이 있으면 AI 가 다른 곡을 골라도 그 곡이다. 말로 한 요청의 판단은 그대로다.
+#[tokio::test]
+async fn a_written_title_beats_the_guess() {
+    let plan = || song_plan("メルトダウン", "", &["メルトダウン"], Confidence::High);
+    let search = || {
+        FakeSearch::with(&[
+            ("멜트", vec![hit("written", "멜트 - 아카네 리제", "아카네 리제", 250.0, 1_000, false)]),
+            ("리제 멜트", vec![hit("written", "멜트 - 아카네 리제", "아카네 리제", 250.0, 1_000, false)]),
+            ("メルトダウン", vec![hit("guess", "炉心融解 (メルトダウン)", "iroha", 320.0, 9_000_000, true)]),
+        ])
+    };
+    let (infer, _) = infer_with(FakeBrain::new(plan()));
+    let typed = SongAsk { typed: true, ..ask("리제 멜트", "리제 멜트 틀어줘") };
+    let report = infer.infer(&typed, &search()).await;
+    assert_eq!(picked_id(&report).map(|(id, _)| id), Some("written"));
+}
+
+#[test]
+fn written_words_must_all_be_there() {
+    let track = hit("a", "Melt (メルト) ㅣ아카네 리제 【Cover】", "아카네 리제", 250.0, 1, false).track;
+    let written = |query: &str| SongAsk { typed: true, ..ask(query, query) }.written_in(&track);
+    assert!(written("리제 melt") && written("아카네 리제 メルト 노래"));
+    assert!(!written("리제 밤편지") && !written("노래"));
+}
+
+/// 글로 쓴 요청에만 「받아쓰기 오류가 없다」는 규칙이 붙는다.
+#[test]
+fn typed_requests_tell_the_model_so() {
+    let spoken = ask("멜트", "멜트 틀어줘");
+    let typed = SongAsk { typed: true, ..ask("멜트", "멜트 틀어줘") };
+    assert!(!build_plan_request(&spoken).to_string().contains("typed in chat"));
+    assert!(build_plan_request(&typed).to_string().contains("typed in chat"));
+}

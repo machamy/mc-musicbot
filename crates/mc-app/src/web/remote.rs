@@ -12288,6 +12288,64 @@ fn attempted_locked_keys(
         .collect()
 }
 
+/// 디스코드(`/보이스`·멘션)에서 바꾸는 음성 스위치.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum VoiceSwitch {
+    /// 「헤이 음악봇」 듣기
+    Listen(bool),
+    /// 목소리로 대답
+    Reply(bool),
+}
+
+impl VoiceSwitch {
+    fn apply(self, settings: &mut RemoteGuildSettings) {
+        match self {
+            Self::Reply(on) => settings.voice_reply = on,
+            Self::Listen(on) => {
+                let mut listen = settings.voice_listen.clone().unwrap_or_default();
+                listen.enabled = on;
+                // 켜기는 음악봇이 **직접** 듣는 것까지다. 끌 때 호출어 등은 그대로 둔다.
+                listen.direct |= on;
+                settings.voice_listen = Some(listen);
+            }
+        }
+    }
+}
+
+/// 관리 콘솔 「권한」 저장([`admin_settings_put`])과 같은 값·같은 순서로 저장한다. 권한은 부르는 쪽이 먼저 본다.
+pub(super) fn save_voice_switch(
+    state: &WebState,
+    guild_id: u64,
+    user_id: u64,
+    name: &str,
+    switch: VoiceSwitch,
+) -> Result<(), String> {
+    let mut settings = state.app.remote.load_guild_settings(guild_id);
+    let before = serde_json::to_string(&settings).unwrap_or_default();
+    switch.apply(&mut settings);
+    let mut body = serde_json::Map::new();
+    match switch {
+        VoiceSwitch::Reply(on) => body.insert("voiceReply".into(), json!(on)),
+        VoiceSwitch::Listen(_) => body.insert(
+            "voiceListen".into(),
+            settings.voice_listen.as_ref().map(crate::remote::voice_acl::listen_to_json).unwrap_or_default(),
+        ),
+    };
+    if !attempted_locked_keys(&state.app.remote.load_global_overrides(), &body).is_empty() {
+        return Err(crate::remote::OVERRIDE_LOCK_REASON.to_string());
+    }
+    settings.sanitize();
+    state.app.remote.save_guild_settings(&settings).map_err(|_| "설정을 저장하지 못했어요. 잠시 뒤 다시 해 주세요.".to_string())?;
+    state.app.player.invalidate_settings(guild_id);
+    super::voice_listen::invalidate(guild_id);
+    let after = serde_json::to_string(&settings).unwrap_or_default();
+    let _ = state.app.remote.add_audit(
+        guild_id, user_id, name, "settings.perms", None, Some(&before), Some(&after), true, None,
+    );
+    emit_bare(state, guild_id, "settings");
+    Ok(())
+}
+
 /// 잠긴 항목을 건드렸으면 403. 아니면 `None`.
 ///
 /// **조용히 무시하지 않는다.** 저장된 척하면 화면은 바뀐 값을 보여 주다가 새로고침하면

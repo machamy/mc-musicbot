@@ -119,6 +119,14 @@ impl EventHandler for Handler {
         }
     }
 
+    /// 봇을 **직접 멘션한 글**만 받는다. 나머지는 여기서 바로 버린다 — 저장도 기록도 하지 않는다.
+    async fn message(&self, ctx: Context, message: serenity::all::Message) {
+        let bot = ctx.cache.current_user().id.get();
+        if let Some(call) = crate::web::voice_listen::mention::direct_call(&message, bot) {
+            tokio::spawn(crate::web::voice_listen::mention::handle(call));
+        }
+    }
+
     async fn guild_create(&self, _ctx: Context, guild: Guild, _is_new: Option<bool>) {
         sync_guild_metadata(&self.app, &guild);
         // 새 서버는 대기로 들어온다 (§26). 초대 자체는 Discord 쪽이라 막을 수 없으니

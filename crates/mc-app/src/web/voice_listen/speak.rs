@@ -9,6 +9,7 @@
 //! 말한 글은 로그에 남기지 않는다(공급자·시간·글자 수만).
 
 use super::*;
+use crate::player::coordinator::Spoken;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 
@@ -99,7 +100,7 @@ impl Hub {
             && !assistant_in_channel(app, guild_id, channel)
     }
 
-    async fn speak(&self, guild_id: u64, line: Line) -> Result<Option<(String, u64)>, String> {
+    async fn speak(&self, guild_id: u64, line: Line) -> Result<Option<(String, u64, Spoken)>, String> {
         let left = STALE_AFTER.saturating_sub(line.made.elapsed());
         if left.is_zero() || !self.may_speak(guild_id, line.channel) {
             return Ok(None);
@@ -127,8 +128,8 @@ impl Hub {
             .lock()
             .unwrap()
             .insert(guild_id, (line.text, Instant::now() + length + ECHO_TAIL));
-        app.coordinator.speak_over(app, guild_id, call, pcm, length).await;
-        Ok(Some((provider, took)))
+        let spoken = app.coordinator.speak_over(app, guild_id, call, pcm, length).await?;
+        Ok(Some((provider, took, spoken)))
     }
 
     /// 말하기 서버에 맡긴다. (WAV, 실제로 쓴 공급자).
@@ -160,9 +161,17 @@ async fn speak_in_turn(hub: Arc<Hub>, guild_id: u64, mut lines: mpsc::Receiver<L
         let chars = line.text.chars().count();
         let log = &hub.state.app.log;
         match hub.speak(guild_id, line).await {
-            Ok(Some((provider, ms))) => log.info(
+            // 실제로 섞어 보낸 길이와 크기 — 「말했다」는데 안 들렸다면 여기서 드러난다.
+            Ok(Some((provider, ms, spoken))) => log.info(
                 "VoiceReply",
-                &format!("Spoke a reply in guild {guild_id} ({provider}, synth {ms} ms, {chars} chars)."),
+                &format!(
+                    "Spoke a reply in guild {guild_id} ({provider}, synth {ms} ms, {chars} chars, played {:.1}/{:.1} s, level {:.1} dBFS as made → {:.1} dBFS sent, song at {:.0}%).",
+                    spoken.played.as_secs_f32(),
+                    spoken.length.as_secs_f32(),
+                    spoken.made_db,
+                    spoken.sent_db,
+                    spoken.song_gain * 100.0,
+                ),
             ),
             Ok(None) => {}
             Err(reason) => log.warn("VoiceReply", &format!("Voice reply skipped in guild {guild_id} ({reason}).")),

@@ -1984,6 +1984,7 @@ dependencies = [
  "dotenvy",
  "futures-util",
  "mc-assets",
+ "opus2",
  "rand 0.10.1",
  "regex",
  "reqwest",

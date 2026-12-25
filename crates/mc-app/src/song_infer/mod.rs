@@ -120,6 +120,8 @@ pub struct SongAsk {
     pub max_minutes: u32,
     /// 이때까지는 답해야 한다(말이 끝난 때부터 잰 전체 상한). 없으면 [`HARD_CAP`] 만 본다.
     pub deadline: Option<Instant>,
+    /// 채팅에 글로 쓴 요청 — 잘못 들은 말이 아니니 적힌 이름 그대로의 곡이 먼저고, 소리로 추측하지 않는다.
+    pub typed: bool,
 }
 
 impl Default for SongAsk {
@@ -137,6 +139,7 @@ impl Default for SongAsk {
             queue: Vec::new(),
             max_minutes: rank::DEFAULT_MAX_MINUTES,
             deadline: None,
+            typed: false,
         }
     }
 }
@@ -188,6 +191,24 @@ impl SongAsk {
             .collect();
         self.near = near;
         self.sure = sure;
+        if self.typed {
+            // 「비슷하게 들리는 것」은 받아쓰기 오류를 고치는 단서다 — 글로 쓴 요청에는 주지 않는다.
+            self.near.clear();
+            self.singers.clear();
+        }
+    }
+
+    /// 적은 낱말이 **모두** 이 영상의 제목·채널에 글자 그대로 있나.
+    fn written_in(&self, track: &TrackRef) -> bool {
+        let shown = normalize(&format!("{} {}", track.display_title(), track.artist.as_deref().unwrap_or("")));
+        let words: Vec<String> = self
+            .query
+            .split_whitespace()
+            .map(normalize)
+            .filter(|word| !word.is_empty() && !["노래", "곡", "음악", "좀", "원곡"].contains(&word.as_str()))
+            .collect();
+        words.iter().map(|word| word.chars().count()).sum::<usize>() >= 2
+            && words.iter().all(|word| shown.contains(word))
     }
 
     /// 이 곡이 들은 말처럼 들리나(제목·가수에 그 말이 글자로 들어 있어도 된다).
@@ -789,6 +810,7 @@ impl SongInfer {
         let hard = tokio::time::sleep_until(stop.into());
         tokio::pin!(hard);
         let mut baseline: Option<(PlainPick, PlainPick)> = None;
+        let planned = progress.lock().unwrap().planned.clone();
         let report = |outcome: Outcome| {
             let progress = std::mem::take(&mut *progress.lock().unwrap());
             Report {
@@ -809,10 +831,30 @@ impl SongInfer {
         let outcome = loop {
             tokio::select! {
                 found = &mut baseline_fut, if baseline.is_none() => {
+                    let written = written_pick(ask, &found.1, &progress);
                     baseline = Some(found);
+                    if let Some(outcome) = written {
+                        break outcome;
+                    }
+                }
+                // 글로 쓴 요청은 계획(곡인지 추천인지)이 나오는 대로 적힌 이름 그대로의 곡이 있는지 본다.
+                _ = planned.notified(), if ask.typed => {
+                    if let Some(outcome) = baseline.as_ref().and_then(|(_, song)| written_pick(ask, song, &progress)) {
+                        break outcome;
+                    }
                 }
                 done = &mut smart_fut => {
                     break match done {
+                        Ok(outcome) if ask.typed => {
+                            if baseline.is_none() {
+                                let until = deadline.min(tokio::time::Instant::now() + WRITTEN_WAIT);
+                                baseline = tokio::time::timeout_at(until, &mut baseline_fut).await.ok();
+                            }
+                            baseline
+                                .as_ref()
+                                .and_then(|(_, song)| written_pick(ask, song, &progress))
+                                .unwrap_or(outcome)
+                        }
                         Ok(outcome) => outcome,
                         Err(Trouble::Unsure(reason)) => {
                             // 모델이 무슨 곡인지 모르겠다고 했다 — 소리로 다시 찾는다.
@@ -926,6 +968,24 @@ struct Progress {
     rejected: Vec<String>,
     /// 검색이 끝난 AI 후보 — 고르기 전에 시간이 넘으면 이 중 맞는 것을 쓴다.
     found: Option<Found>,
+    /// 계획이 나왔다는 신호(글로 쓴 요청만 기다린다).
+    planned: Arc<tokio::sync::Notify>,
+}
+
+/// AI 가 먼저 끝났을 때, 적힌 말 그대로의 검색을 이만큼은 더 기다린다.
+const WRITTEN_WAIT: Duration = Duration::from_secs(3);
+
+/// 글로 쓴 요청 — 적힌 말 그대로 찾은 노래에 그 낱말이 모두 적혀 있으면 AI 의 추측보다 그 곡이다.
+/// 곡을 말하지 않은 요청(「신나는 노래」)은 AI 의 추천을 따른다.
+fn written_pick(ask: &SongAsk, song: &PlainPick, progress: &std::sync::Mutex<Progress>) -> Option<Outcome> {
+    let PlainPick::Track(track) = song else { return None };
+    let is_song = progress.lock().unwrap().plan.as_ref().is_some_and(|plan| plan.kind == "song");
+    (ask.typed && is_song && ask.written_in(track)).then(|| Outcome::Picked {
+        track: track.clone(),
+        confident: true,
+        reason: "적은 이름 그대로의 곡".into(),
+        note: None,
+    })
 }
 
 /// 고르기 직전까지 온 AI 쪽 결과.
@@ -1042,6 +1102,10 @@ async fn by_sound(
         if let Some(track) = original.or(played.map(|(track, _)| track)) {
             return Some(played_outcome(ask, track, progress));
         }
+    }
+    // 글로 쓴 이름은 잘못 들은 말이 아니다 — 비슷하게 들리는 다른 곡을 추측하지 않는다.
+    if ask.typed {
+        return None;
     }
     let step = Instant::now();
     progress.lock().unwrap().calls += 1;
@@ -1181,6 +1245,7 @@ async fn smart(
                 Confidence::Low => "low",
             },
         });
+        progress.planned.notify_one();
     }
     if plan.kind == PlanKind::Unclear && !is_pointer(&ask.query) {
         // 「이거」·「아까 그거」처럼 가리키는 말이 아니면 되묻지 않는다(오너 규칙: 막연한 말은 추천,
@@ -1642,6 +1707,15 @@ fn choose_schema() -> Value {
 }
 
 /// 받아쓴 원문을 프롬프트에 넣을 때의 상한(문자).
+/// 글로 쓴 요청에 덧붙이는 규칙 — 받아쓰기 오류를 고치려 들지 않게.
+const TYPED_RULE: &str = " This request was typed in chat, not spoken, so there are no recognition errors: take the \
+written title and artist literally and never swap in a different song that merely sounds similar. A foreign title may \
+still be typed in Hangul (멜트 = メルト, 보쿠노코토 = 僕のこと); resolve only such transliterations and common abbreviations.";
+
+fn system_for(base: &str, ask: &SongAsk) -> String {
+    if ask.typed { format!("{base}{TYPED_RULE}") } else { base.to_string() }
+}
+
 const TRANSCRIPT_CHARS: usize = 200;
 
 fn clip_to(text: &str, limit: usize) -> String {
@@ -1761,12 +1835,12 @@ fn request_body(system: &str, user: String, schema: Value) -> Value {
 }
 
 pub fn build_plan_request(ask: &SongAsk) -> Value {
-    request_body(PLAN_SYSTEM, build_plan_prompt(ask), plan_schema())
+    request_body(&system_for(PLAN_SYSTEM, ask), build_plan_prompt(ask), plan_schema())
 }
 
 pub fn build_choose_request(ask: &SongAsk, plan: &Plan, candidates: &[String]) -> Value {
     request_body(
-        CHOOSE_SYSTEM,
+        &system_for(CHOOSE_SYSTEM, ask),
         build_choose_prompt(ask, plan, candidates),
         choose_schema(),
     )
@@ -1980,6 +2054,8 @@ pub struct Spoken {
     pub title_weak: Option<String>,
     /// 확인된 곡명(「응, 맞아」 뒤 다시 보낸 요청 등) — 추론하지 않고 원래 검색만 한다.
     pub exact: bool,
+    /// 채팅에 글로 쓴 요청([`SongAsk::typed`]).
+    pub typed: bool,
     /// 이때까지는 답해야 한다. 없으면 부른 때부터 [`WHOLE_LIMIT`].
     pub deadline: Option<Instant>,
     /// 받아쓴 말·검색어를 로그에 남기지 않는다(음악봇 직접 듣기).
@@ -2139,11 +2215,13 @@ pub async fn resolve_spoken(
         transcript: spoken
             .transcript
             .as_deref()
-            .and_then(|t| request_only(t, &wake)),
+            // 멘션 글은 이미 요청 부분뿐이다.
+            .and_then(|t| if spoken.typed { Some(t.to_string()) } else { request_only(t, &wake) }),
         title_alt: spoken.title_alt.clone(),
         title_weak: spoken.title_weak.clone(),
         max_minutes: settings.voice_max_minutes,
         deadline: Some(deadline),
+        typed: spoken.typed,
         ..SongAsk::default()
     };
     let smart = app.song_infer.is_enabled() && !spoken.exact && settings.voice_smart_search;

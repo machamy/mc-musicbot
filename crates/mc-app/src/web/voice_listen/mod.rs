@@ -25,9 +25,11 @@ mod control;
 mod debug_log;
 pub mod history;
 pub mod intent;
+pub mod mention;
 pub mod segmenter;
 mod speak;
 pub mod stt;
+pub mod switches;
 
 use super::WebState;
 use super::voice_api::{AppVoiceHost, Origin, PlayRequest, VoiceError, VoiceHost, VoicePolicy};
@@ -214,8 +216,6 @@ struct Inner {
     wake_words: Vec<String>,
     user_hits: HashMap<u64, VecDeque<Instant>>,
     notices: HashMap<u64, Instant>,
-    /// 마지막 음성 넘기기 — 같은 말을 두 사람이 해도 한 곡만 넘긴다.
-    last_skip: Option<Instant>,
     /// 받아쓰기 디버그 기록(서버 설정, 기본 꺼짐) — [`debug_log`].
     debug: bool,
     counters: Counters,
@@ -265,7 +265,6 @@ impl Session {
                 wake_words: Vec::new(),
                 user_hits: HashMap::new(),
                 notices: HashMap::new(),
-                last_skip: None,
                 debug: false,
                 counters: Counters::default(),
             }),
@@ -314,6 +313,10 @@ pub struct Hub {
     next_epoch: AtomicU64,
     jobs: mpsc::Sender<Job>,
     finding: Finding,
+    /// 서버마다 마지막 넘기기(음성·멘션) — 두 사람이 같이 말해도 한 곡만 넘긴다.
+    skips: Mutex<HashMap<u64, Instant>>,
+    /// (서버, 사람)마다 최근 1분 멘션.
+    mentions: Mutex<HashMap<(u64, u64), VecDeque<Instant>>>,
     speaker: speak::Speaker,
     wake_up: Notify,
 }
@@ -333,6 +336,8 @@ pub fn spawn(state: Arc<WebState>) {
         next_epoch: AtomicU64::new(1),
         jobs: tx,
         finding: Finding::default(),
+        skips: Mutex::default(),
+        mentions: Mutex::default(),
         speaker: speak::Speaker::default(),
         wake_up: Notify::new(),
     });
@@ -628,7 +633,7 @@ impl Hub {
                         &format!(
                             "🎙 이 음성 채널에서 「헤이 {wake}」를 듣고 있어요. 허용된 사람의 말만 이 PC 에서 받아쓰고, \
                              녹음과 받아쓴 글은 저장하지 않아요. 예: 「헤이 {wake} 아이유 밤편지 틀어줘」 · \
-                             끄기·권한: 서버 관리 콘솔 → 권한 → 🎙 음성으로 곡 담기"
+                             끄기: /보이스 · 권한: 서버 관리 콘솔 → 권한 → 🎙 음성으로 곡 담기"
                         ),
                     )
                     .await;
@@ -745,9 +750,7 @@ impl Hub {
             &super::voice_api::legacy_allow_path(&state.app.config.data_root),
             guild_id,
         );
-        let host = AppVoiceHost {
-            state: state.clone(),
-        };
+        let host = AppVoiceHost { state: state.clone(), mention: false };
         // 승인·정지·곡 담기 권한도 받아쓰기 **전에** 본다 — 어차피 못 담을 사람의 소리로 GPU 를 쓰지 않게.
         host.direct_enabled(guild_id)
             && host.voice_allowed(guild_id, user_id, &legacy).is_ok()
@@ -756,7 +759,12 @@ impl Hub {
 
     /// 이 발화를 **지금** 처리해도 되나 — 받아쓰기 직전과 곡 담기 직전에 본다(캐시 아님).
     /// 듣기 중, 같은 세대, 같은 채널, 요청자가 아직 그 채널에 있고 권한이 있어야 한다.
+    /// 멘션은 듣기와 상관없다 — 요청자가 그 음성 채널에 그대로 있나만 본다(권한은 부르기 전과 담기 직전에 따로 본다).
     fn still_valid(&self, session: &Session, job: &JobMeta) -> bool {
+        if job.chat.is_some() {
+            return job.channel_id == 0
+                || user_voice_channel(&self.state.app, job.guild_id, job.user_id) == Some(job.channel_id);
+        }
         session.active.load(Ordering::SeqCst)
             && session.generation.load(Ordering::SeqCst) == job.generation
             && session.channel.load(Ordering::SeqCst) == job.channel_id
@@ -897,7 +905,7 @@ impl Hub {
                     meta.set("result", serde_json::json!({ "kind": "hint", "why": "찾는 곡이 많아요" }));
                     self.notice_user(&session, &meta, "먼저 말한 곡들을 아직 찾고 있어요. 잠시 뒤에 다시 말해 주세요.")
                         .await;
-                    self.say(meta.guild_id, meta.channel_id, "먼저 말한 곡들을 아직 찾고 있어요.");
+                    self.say_to(&meta, "먼저 말한 곡들을 아직 찾고 있어요.");
                     self.keep_record(&meta, handled);
                     return;
                 };
@@ -963,20 +971,22 @@ impl Hub {
     async fn skip(self: &Arc<Self>, session: &Arc<Session>, job: &JobMeta) {
         if !self.still_valid(session, job) {
             session.inner.lock().unwrap().counters.dropped_cancelled += 1;
+            self.answer_chat(job, MOVED).await;
             return;
         }
         // 막 넘어간 곡을 겨냥한 말일 수 있다. 투표만 한 것은 넘긴 게 아니라 여기 걸리지 않는다.
-        if session
-            .inner
+        if self
+            .skips
             .lock()
             .unwrap()
-            .last_skip
+            .get(&job.guild_id)
             .is_some_and(|at| at.elapsed() < SKIP_COOLDOWN)
         {
             job.set("result", serde_json::json!({ "kind": "dropped", "why": "방금 다른 넘기기가 있었어요" }));
+            self.answer_chat(job, "방금 다른 넘기기가 있어서 이번에는 넘기지 않았어요.").await;
             return;
         }
-        let host = AppVoiceHost { state: self.state.clone() };
+        let host = AppVoiceHost { state: self.state.clone(), mention: job.chat.is_some() };
         if let Err(error) = host.control_access(job.guild_id, job.user_id, "skip") {
             return self.refuse(session, job, &error.message()).await;
         }
@@ -994,7 +1004,7 @@ impl Hub {
         );
         let Some(current) = before.current_item else {
             job.set("result", serde_json::json!({ "kind": "hint", "why": "넘길 곡이 없어요" }));
-            self.say(job.guild_id, job.channel_id, "지금 넘길 곡이 없어요.");
+            self.say_to(job, "지금 넘길 곡이 없어요.");
             self.notice_user(session, job, "지금 넘길 곡이 없어요.").await;
             return;
         };
@@ -1002,17 +1012,18 @@ impl Hub {
             super::remote::SkipVote::Now { by_votes } => by_votes,
             super::remote::SkipVote::Waiting { vote, .. } => {
                 let text = format!("넘기기에 한 표 — {}/{}표예요.", vote["have"], vote["need"]);
-                self.say(job.guild_id, job.channel_id, &format!("한 표 넣었어요. {}표 중에 {}표예요.", vote["need"], vote["have"]));
+                self.say_to(job, &format!("한 표 넣었어요. {}표 중에 {}표예요.", vote["need"], vote["have"]));
                 return self.reply(job, serde_json::json!({ "kind": "done", "why": text }), "🗳", &text).await;
             }
         };
         // 판정한 그 곡만 넘긴다 — 그사이 끝났거나 누가 넘겼으면 다음 곡은 건드리지 않는다.
         if !app.player.skip_item(job.guild_id, &current.id).await {
             job.set("result", serde_json::json!({ "kind": "dropped", "why": "그 곡은 이미 지나갔어요" }));
+            self.answer_chat(job, "그 곡은 이미 지나갔어요.").await;
             return;
         }
-        session.inner.lock().unwrap().last_skip = Some(Instant::now());
-        self.say(job.guild_id, job.channel_id, "넘겼어요.");
+        self.skips.lock().unwrap().insert(job.guild_id, Instant::now());
+        self.say_to(job, "넘겼어요.");
         job.set("result", track_result("skipped", &current.track));
         crate::commands::handlers::settle_manual_skip(app, job.guild_id).await;
         let name = host.display_name_of(job.guild_id, job.user_id);
@@ -1021,7 +1032,7 @@ impl Hub {
                 super::remote::audit_vote_skip(&self.state, job.guild_id, job.user_id, &name, agreed)
             }
             None => super::remote::audit_ok_as(
-                &self.state, job.guild_id, job.user_id, &name, "playback.skip", None, Some("voice"),
+                &self.state, job.guild_id, job.user_id, &name, "playback.skip", None, Some(if job.chat.is_some() { "mention" } else { "voice" }),
             ),
         }
         super::remote::broadcast_playback(&self.state, job.guild_id, true).await;
@@ -1029,6 +1040,9 @@ impl Hub {
             "VoiceListen",
             &format!("Direct voice skip in guild {}.", job.guild_id),
         );
+        if job.chat.is_some() {
+            return self.answer_chat(job, &format!("⏭ 넘겼어요: {}", current.track.display_title())).await;
+        }
         let sent = notice(
             app,
             job.guild_id,
@@ -1138,6 +1152,7 @@ impl Hub {
         if !self.still_valid(session, job) {
             session.inner.lock().unwrap().counters.dropped_cancelled += 1;
             job.set("result", serde_json::json!({ "kind": "dropped", "why": "받아쓰는 사이 끄기·퇴장·채널 이동" }));
+            self.answer_chat(job, MOVED).await;
             return;
         }
         let state = &self.state;
@@ -1145,9 +1160,7 @@ impl Hub {
             &super::voice_api::legacy_allow_path(&state.app.config.data_root),
             job.guild_id,
         );
-        let host = AppVoiceHost {
-            state: state.clone(),
-        };
+        let host = AppVoiceHost { state: state.clone(), mention: job.chat.is_some() };
         let live = {
             let hub = self.clone();
             let session = session.clone();
@@ -1190,13 +1203,14 @@ impl Hub {
                 exact: false,
                 direct: true,
                 now,
+                typed: job.chat.is_some(),
             };
             let result = super::voice_api::handle_request_live(
                 &policy,
                 &host,
                 &legacy,
                 request,
-                Origin::Direct,
+                if job.chat.is_some() { Origin::Mention } else { Origin::Direct },
                 Instant::now(),
                 &live,
             )
@@ -1204,7 +1218,10 @@ impl Hub {
             (result, said)
         };
         let (result, said) = with_late_notice(work, began + FINDING_NOTICE_AFTER, async {
-            let _ = notice(&state.app, job.guild_id, job.channel_id, &finding).await;
+            // 멘션은 「입력 중」 표시가 이미 떠 있다.
+            if job.chat.is_none() {
+                let _ = notice(&state.app, job.guild_id, job.channel_id, &finding).await;
+            }
         })
         .await;
         job.set(
@@ -1214,6 +1231,14 @@ impl Hub {
         match result {
             Ok(queued) => {
                 session.inner.lock().unwrap().counters.queued += 1;
+                if job.chat.is_some() {
+                    let note = queued.note.as_deref().map(|n| format!(" ({})", clip_said(n))).unwrap_or_default();
+                    let done = if queued.now { "⏯ 바로 틀어요" } else { "🎵 담았어요" };
+                    if queued.now {
+                        self.skips.lock().unwrap().insert(job.guild_id, Instant::now());
+                    }
+                    return self.answer_chat(job, &format!("{done}: **{}**{note}", queued.title)).await;
+                }
                 self.debug_record(
                     job.guild_id,
                     serde_json::json!({ "id": job.id, "kind": "queued", "said": said, "title": queued.title, "note": queued.note }),
@@ -1231,7 +1256,7 @@ impl Hub {
                 if queued.now {
                     queued_json["now"] = serde_json::json!(true);
                     // 거의 같이 들린 「넘겨줘」가 방금 튼 곡을 넘기지 않게
-                    session.inner.lock().unwrap().last_skip = Some(Instant::now());
+                    self.skips.lock().unwrap().insert(job.guild_id, Instant::now());
                 }
                 queued_json["note"] = serde_json::json!(queued.note);
                 queued_json["position"] = serde_json::json!(queued.queue_position);
@@ -1241,7 +1266,7 @@ impl Hub {
                     &format!("Direct voice request queued '{}'.", queued.title),
                 );
                 // 무엇을 담았는지 **늘** 채팅에 남긴다(넘기기 ⏭ 처럼, 30초 제한 없이). 2026-12-17 오너 요청.
-                self.say(job.guild_id, job.channel_id, &queued_line(&queued.title, queued.now));
+                self.say_to(job, &queued_line(&queued.title, queued.now));
                 let sent = notice(
                     &state.app,
                     job.guild_id,
@@ -1250,6 +1275,11 @@ impl Hub {
                 )
                 .await;
                 job.note_notice(sent);
+            }
+            // 부른 글에는 어떤 결과든 답한다.
+            Err(error) if job.chat.is_some() => {
+                state.app.log.info("Mention", &format!("Mention request rejected: {}.", error.code()));
+                self.answer_chat(job, &mention::reason(&error)).await;
             }
             // 음성 비서가 같은 말을 방금 담았거나, 기다리는 사이 끄기·퇴장 — 조용히 끝낸다.
             Err(error @ (VoiceError::RecentDuplicate | VoiceError::Cancelled)) => {
@@ -1270,7 +1300,7 @@ impl Hub {
                     serde_json::json!({ "id": job.id, "kind": "not_found", "said": said, "why": error.message() }),
                 );
                 job.set("result", serde_json::json!({ "kind": "not_found", "why": error.message() }));
-                self.say(job.guild_id, job.channel_id, "그 곡은 못 찾았어요.");
+                self.say_to(job, "그 곡은 못 찾았어요.");
                 let sent = notice(
                     &state.app,
                     job.guild_id,
@@ -1286,14 +1316,31 @@ impl Hub {
                     &format!("Direct voice request rejected: {}.", error.code()),
                 );
                 job.set("result", serde_json::json!({ "kind": "error", "why": error.message() }));
-                self.say(job.guild_id, job.channel_id, &error.message());
+                self.say_to(job, &error.message());
                 self.notice_user(session, job, &error.message()).await;
             }
         }
     }
 
+    /// 말로도 답한다 — 멘션에는 글로만 답한다.
+    fn say_to(self: &Arc<Self>, job: &JobMeta, text: &str) {
+        if job.chat.is_none() {
+            self.say(job.guild_id, job.channel_id, text);
+        }
+    }
+
+    /// 멘션이면 그 글에 답장한다. 음성 요청이면 아무것도 하지 않는다.
+    async fn answer_chat(&self, job: &JobMeta, text: &str) {
+        if let Some((channel, message)) = job.chat {
+            mention::answer(&self.state.app, channel, message, text).await;
+        }
+    }
+
     /// 한 사람에게 짧게 알린다(30초에 한 번까지 — 채팅을 도배하지 않게).
     async fn notice_user(&self, session: &Arc<Session>, job: &JobMeta, text: &str) {
+        if job.chat.is_some() {
+            return self.answer_chat(job, text).await;
+        }
         let user_id = job.user_id;
         {
             let mut inner = session.inner.lock().unwrap();
@@ -1342,7 +1389,12 @@ struct JobMeta {
     id: String,
     /// 처리하면서 채우는 기록 — `handle_job` 끝에서 한 줄로 남긴다([`history`]).
     rec: Arc<Mutex<serde_json::Map<String, serde_json::Value>>>,
+    /// 멘션으로 온 요청이면 답장할 (채널, 글). 음성으로 말하지 않고 「최근 음성 요청」에도 남기지 않는다.
+    chat: Option<(u64, u64)>,
 }
+
+/// 요청을 처리하는 사이 음성 채널을 떠났거나 옮겼다.
+const MOVED: &str = "그사이 음성 채널에서 나갔거나 옮겨서 그만뒀어요.";
 
 impl JobMeta {
     fn set(&self, key: &str, value: serde_json::Value) {
@@ -1370,6 +1422,7 @@ fn job_meta(job: &Job) -> JobMeta {
         channel_id: job.channel_id,
         id: format!("vr-{:x}", rand::random::<u64>()),
         rec: Arc::new(Mutex::new(serde_json::Map::new())),
+        chat: None,
     }
 }
 

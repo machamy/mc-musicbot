@@ -966,6 +966,91 @@ fn parse_play_why(rest: &str) -> (Intent, &'static str) {
     (Intent::Play(q), "곡 담기")
 }
 
+/// 글(멘션)로 쓴 요청의 뜻.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Typed {
+    Command(Intent),
+    /// 목소리 대답 켜기·끄기
+    VoiceReply(bool),
+    VoiceReplyStatus,
+    /// 담을 수 없는 주소(유튜브·사운드클라우드가 아님)
+    BadLink,
+}
+
+/// 멘션 뒤 글 → 뜻. 음성과 **같은 판정**([`parse_play_why`])을 쓰고, 글에만 있는 것(링크·목소리 대답 켜고 끄기)만 더 본다.
+pub fn decide_typed(text: &str) -> Typed {
+    if let Some(found) = parse_voice_reply(text) {
+        return found;
+    }
+    let mut link = None;
+    let mut rest: Vec<&str> = Vec::new();
+    for word in text.split_whitespace() {
+        match as_link(word) {
+            Some(url) if link.is_none() => link = Some(url),
+            Some(_) => {}
+            None => rest.push(word),
+        }
+    }
+    let Some(url) = link else {
+        return Typed::Command(parse_play_why(text).0);
+    };
+    if !crate::media::resolver::can_resolve(&url) {
+        return Typed::BadLink;
+    }
+    // 주소는 곡 이름 자리에 놓고 나머지 말을 읽는다 — 「틀어줘 <주소>」도 「<주소> 바로 틀어줘」도 같다.
+    let only_link = rest.iter().all(|word| {
+        let word: String = word.chars().filter(|c| c.is_alphanumeric()).collect();
+        word.is_empty() || GENERIC.contains(&word.as_str()) || ["이것도", "이거도", "부탁해", "부탁"].contains(&word.as_str())
+    });
+    if only_link {
+        return Typed::Command(Intent::Play(url));
+    }
+    Typed::Command(match parse_play_why(&format!("링크곡 {}", rest.join(" "))).0 {
+        Intent::PlayNow(_) => Intent::PlayNow(url),
+        Intent::Play(_) => Intent::Play(url),
+        other => other,
+    })
+}
+
+/// 주소처럼 생긴 낱말이면 그 주소(`<…>`·끝 문장부호를 뗀다). 스킴 없는 `youtu.be/…` 도.
+fn as_link(word: &str) -> Option<String> {
+    let word = word
+        .trim_matches(|c: char| matches!(c, '<' | '>' | '(' | ')' | '"' | '\'' | ',' | '!'))
+        .trim_end_matches('.');
+    let lower = word.to_lowercase();
+    let schemed = lower.starts_with("http://") || lower.starts_with("https://");
+    (word.is_ascii() && (schemed || (word.contains('/') && crate::media::resolver::can_resolve(word))))
+        .then(|| word.to_string())
+}
+
+/// 「목소리 꺼줘」·「목소리로 대답 켜줘」·「목소리 대답 켜져 있어?」. 앞에 다른 말이 붙으면(「너의 목소리 …」) 곡 이름으로 남긴다.
+fn parse_voice_reply(text: &str) -> Option<Typed> {
+    static RE: std::sync::OnceLock<(Regex, Regex, Regex)> = std::sync::OnceLock::new();
+    let (on, off, status) = RE.get_or_init(|| {
+        let voice = "^(?:이제|다시|그냥|좀|음성|봇)*목소리(?:로)?(?:대답|답장|답변|답|응답|말)?(?:하는거|하는것|하기|기능)?(?:을|를|은|는|이|가|도|좀|이제|다시)*";
+        let end = "(?:줘|줘요|주세요|주라|봐|라|요)?$";
+        let re = |p: String| Regex::new(&p).expect("목소리 대답 정규식");
+        (
+            re(format!("{voice}(?:켜|켜기|켜자|키|켜놔|(?:대답|답|말)?해){end}")),
+            re(format!("{voice}(?:꺼|끄기|끄|끄자|꺼놔|그만(?:해)?|(?:대답|답|말)?하지(?:마|말아|말고)){end}")),
+            re(format!("{voice}(?:켜져있|꺼져있|켜있|꺼있|켜졌|꺼졌|켰|껐|상태|설정)[가-힣]{{0,6}}$")),
+        )
+    });
+    let joined: String = text.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
+    // 「목소리로 켜줘」처럼 대답이라는 말 없이 「해줘」만 붙으면 무엇을 하라는지 모른다.
+    if status.is_match(&joined) {
+        return Some(Typed::VoiceReplyStatus);
+    }
+    let question = text.trim_end().ends_with(['?', '？']);
+    if question || matches!(joined.as_str(), "목소리해줘" | "목소리해") {
+        return None;
+    }
+    if off.is_match(&joined) {
+        return Some(Typed::VoiceReply(false));
+    }
+    on.is_match(&joined).then_some(Typed::VoiceReply(true))
+}
+
 /// 동사가 대기열에 담으라는 말인가("넣어 줘"·"담아 줘"·"추가해 줘")
 fn queues_only(rest: &str) -> bool {
     static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
@@ -1027,6 +1112,64 @@ pub fn weak_title(text: &str, no_speech: f64) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 멘션 글 — 음성과 같은 명령, 그리고 링크.
+    #[test]
+    fn typed_commands() {
+        let play = |q: &str| Typed::Command(Intent::Play(q.into()));
+        for (text, want) in [
+            ("리제 멜트 틀어줘", play("리제 멜트")),
+            ("리제 멜트 바로 틀어줘", Typed::Command(Intent::PlayNow("리제 멜트".into()))),
+            ("지금 노래 뭐야", Typed::Command(Intent::NowPlaying)),
+            ("지금 노래 뭐야?", Typed::Command(Intent::NowPlaying)),
+            ("다음 곡 뭐야", Typed::Command(Intent::NextUp)),
+            ("멈춰", Typed::Command(Intent::Stop)),
+            ("다시 틀어줘", Typed::Command(Intent::Resume)),
+            ("볼륨 40", Typed::Command(Intent::Volume(VolumeAsk::Set(40)))),
+            ("넘겨줘", Typed::Command(Intent::Skip)),
+            ("", Typed::Command(Intent::AskTitle)),
+            ("오늘 날씨 좋다", Typed::Command(Intent::NotCommand)),
+            ("https://youtu.be/dQw4w9WgXcQ", play("https://youtu.be/dQw4w9WgXcQ")),
+            ("<https://www.youtube.com/watch?v=dQw4w9WgXcQ> 틀어줘", play("https://www.youtube.com/watch?v=dQw4w9WgXcQ")),
+            ("틀어줘 https://youtu.be/dQw4w9WgXcQ", play("https://youtu.be/dQw4w9WgXcQ")),
+            ("이 노래 틀어줘 youtu.be/dQw4w9WgXcQ", play("youtu.be/dQw4w9WgXcQ")),
+            ("https://youtu.be/dQw4w9WgXcQ 바로 틀어줘", Typed::Command(Intent::PlayNow("https://youtu.be/dQw4w9WgXcQ".into()))),
+            ("https://youtu.be/dQw4w9WgXcQ 틀지마", Typed::Command(Intent::NotCommand)),
+            ("https://youtu.be/dQw4w9WgXcQ 이거 진짜 웃기다", Typed::Command(Intent::NotCommand)),
+            ("https://example.com/a.mp3 틀어줘", Typed::BadLink),
+            ("AC/DC Thunderstruck 틀어줘", play("AC/DC Thunderstruck")),
+        ] {
+            assert_eq!(decide_typed(text), want, "{text}");
+        }
+    }
+
+    /// 목소리 대답 켜고 끄기는 곡 이름·음악 끄기·볼륨과 섞이지 않는다.
+    #[test]
+    fn typed_voice_reply_switch() {
+        for text in ["목소리 꺼줘", "목소리로 대답하지 마", "목소리 대답 꺼 줘", "목소리로 대답 그만해", "목소리 좀 꺼주세요"] {
+            assert_eq!(decide_typed(text), Typed::VoiceReply(false), "{text}");
+        }
+        for text in ["목소리로 대답 켜줘", "목소리 켜줘", "목소리로 대답해줘", "목소리 다시 켜줘", "목소리로 말해줘"] {
+            assert_eq!(decide_typed(text), Typed::VoiceReply(true), "{text}");
+        }
+        for text in ["목소리 대답 켜져 있어?", "목소리 켜져있어", "목소리 꺼져 있나?", "목소리 대답 상태"] {
+            assert_eq!(decide_typed(text), Typed::VoiceReplyStatus, "{text}");
+        }
+        for text in ["너의 목소리 틀어줘", "너의 목소리가 들려 틀어줘", "목소리 꺼줘 틀어줘"] {
+            assert!(matches!(decide_typed(text), Typed::Command(Intent::Play(_) | Intent::AskTitle)), "{text}");
+        }
+        for text in ["너의 목소리 꺼줘", "목소리 틀어줘", "내 목소리 들려?", "목소리 좋다", "목소리 켜줄래?"] {
+            assert!(!matches!(decide_typed(text), Typed::VoiceReply(_) | Typed::VoiceReplyStatus), "{text}");
+        }
+        for (text, want) in [
+            ("꺼줘", Intent::Stop),
+            ("노래 꺼줘", Intent::Stop),
+            ("소리 꺼줘", Intent::Stop),
+            ("소리 줄여줘", Intent::Volume(VolumeAsk::By(-VOLUME_STEP))),
+        ] {
+            assert_eq!(decide_typed(text), Typed::Command(want), "{text}");
+        }
+    }
 
     fn d() -> Vec<String> {
         vec![DEFAULT_WAKE.into()]

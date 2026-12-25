@@ -45,6 +45,18 @@ fn is_intent_rejection(error: &serenity::Error) -> bool {
 /// songbird/serenity 내부 tracing 이벤트를 웹 로그 뷰어로 포워딩.
 /// 무음/DAVE 협상 문제는 우리 코드가 아니라 드라이버가 안다 — 이게 없으면
 /// "초록불인데 무음" 류 장애의 원인이 허공으로 버려진다 (2026-06-11 실측).
+/// 게이트웨이가 못 읽은 이벤트의 **원문**은 기록에서 뺀다 — 채팅 글이 들어 있을 수 있다.
+fn without_payload(message: &str) -> &str {
+    message.split_once("; text:").map_or(message, |(reason, _)| reason)
+}
+
+#[cfg(test)]
+#[test]
+fn gateway_payloads_are_not_logged() {
+    assert_eq!(without_payload("Err deserializing text: 까닭; text: {\"content\":\"비밀\"}"), "Err deserializing text: 까닭");
+    assert_eq!(without_payload("평범한 줄"), "평범한 줄");
+}
+
 struct DriverLogLayer {
     log: Arc<logging::LogService>,
 }
@@ -78,7 +90,7 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for DriverLogLayer {
         }
         let mut v = V(String::new());
         event.record(&mut v);
-        let msg = format!("[{target}] {}", v.0);
+        let msg = format!("[{target}] {}", without_payload(&v.0));
         match level {
             tracing::Level::ERROR => self.log.error("Driver", &msg),
             tracing::Level::WARN => self.log.warn("Driver", &msg),
@@ -235,7 +247,10 @@ pub async fn run() {
     // 특권 인텐트(GUILD_MEMBERS/GUILD_PRESENCES)는 멤버 목록·온라인 상태 표시에 필요하지만,
     // 개발자 포털에서 꺼져 있으면 게이트웨이가 IDENTIFY 를 거부해 봇이 아예 뜨지 않는다.
     // 그래서 거부로 판단되면 특권 인텐트를 빼고 **즉시** 재접속하고, 그 사실을 상태에 남긴다.
-    let base_intents = GatewayIntents::GUILDS | GatewayIntents::GUILD_VOICE_STATES;
+    let base_intents = GatewayIntents::GUILDS
+        | GatewayIntents::GUILD_VOICE_STATES
+        // 봇을 멘션한 글만 읽는다. 특권 인텐트가 아니고, MESSAGE_CONTENT 가 없어 멘션이 아닌 글은 본문이 비어서 온다.
+        | GatewayIntents::GUILD_MESSAGES;
     let privileged_intents = GatewayIntents::GUILD_MEMBERS | GatewayIntents::GUILD_PRESENCES;
     let mut privileged = true;
     loop {

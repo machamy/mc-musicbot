@@ -10,8 +10,8 @@ use crate::player::side_effects;
 use crate::remote::{PermissionRule, RemoteGuildSettings};
 use crate::web::remote::{MemberContext, permission_allowed};
 use serenity::all::{
-    CommandInteraction, CommandOptionType, ComponentInteraction, ComponentInteractionDataKind,
-    Context, CreateCommand, CreateCommandOption, CreateEmbed, CreateEmbedFooter,
+    ButtonStyle, CommandInteraction, CommandOptionType, ComponentInteraction, ComponentInteractionDataKind,
+    Context, CreateActionRow, CreateButton, CreateCommand, CreateCommandOption, CreateEmbed, CreateEmbedFooter,
     CreateInteractionResponse, CreateInteractionResponseFollowup, CreateInteractionResponseMessage,
     GuildId, Permissions,
 };
@@ -903,7 +903,7 @@ pub async fn handle_command(app: Arc<App>, ctx: Context, cmd: CommandInteraction
 
     // 3초 내 defer (다운로드 등 긴 작업 대비).
     // `/리모컨` 은 응답 전체가 "나만 보임"이어야 하므로 대기 표시부터 ephemeral 로 연다.
-    let deferred = if canonical == "remote" {
+    let deferred = if matches!(canonical, "remote" | "voice") {
         cmd.defer_ephemeral(&ctx.http).await
     } else {
         cmd.defer(&ctx.http).await
@@ -1337,6 +1337,19 @@ async fn dispatch(
         }
         "playlist" => handle_playlist(app, ctx, cmd, guild_id).await,
         "remote" => handle_remote(app, ctx, cmd, guild_id).await,
+        "voice" => {
+            let panel = crate::web::voice_listen::switches::panel(guild_id, cmd.user.id.get())?;
+            let _ = cmd
+                .create_followup(
+                    &ctx.http,
+                    CreateInteractionResponseFollowup::new()
+                        .content(&panel.text)
+                        .components(voice_buttons(&panel))
+                        .ephemeral(true),
+                )
+                .await;
+            Ok(())
+        }
         other => Err(format!("이건 없는 명령이에요: {other}")),
     }
 }
@@ -2007,11 +2020,45 @@ async fn handle_search_select(
     });
 }
 
+/// `/보이스` 아래 버튼 — 지금과 반대로 바꾸는 것만.
+fn voice_buttons(panel: &crate::web::voice_listen::switches::Panel) -> Vec<CreateActionRow> {
+    let button = |key: &str, label: &str, on: bool| {
+        CreateButton::new(format!("mbv:{key}:{}", u8::from(!on)))
+            .label(format!("{label} {}", if on { "끄기" } else { "켜기" }))
+            .style(if on { ButtonStyle::Secondary } else { ButtonStyle::Success })
+    };
+    vec![CreateActionRow::Buttons(vec![
+        button("listen", "듣기", panel.listen),
+        button("reply", "목소리 대답", panel.reply),
+    ])]
+}
+
 pub async fn handle_button(app: Arc<App>, ctx: Context, comp: ComponentInteraction) {
     let id = comp.data.custom_id.clone();
     let Some(guild_id) = comp.guild_id.map(|g| g.get()) else {
         return;
     };
+
+    // `/보이스` 켜기·끄기. 누를 때마다 권한과 명령 그룹을 다시 본다.
+    if let Some(ask) = id.strip_prefix("mbv:") {
+        use crate::web::voice_listen::switches;
+        match switches::flip(guild_id, comp.user.id.get(), ask) {
+            Ok(panel) => {
+                let _ = comp
+                    .create_response(
+                        &ctx.http,
+                        CreateInteractionResponse::UpdateMessage(
+                            CreateInteractionResponseMessage::new()
+                                .content(&panel.text)
+                                .components(voice_buttons(&panel)),
+                        ),
+                    )
+                    .await;
+            }
+            Err(why) => comp_reject(&ctx, &comp, &why).await,
+        }
+        return;
+    }
 
     // 검색 후보 선택.
     if let Some(token) = id.strip_prefix("mbsel:") {
