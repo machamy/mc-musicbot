@@ -9,6 +9,8 @@
 //! **원본에 없는 것(v4.98)**: 바로 틀기·지금/다음 곡 묻기·일시정지·이어 틀기·볼륨([`parse_question`]·[`parse_control`]).
 //! 넘기기처럼 음악봇이 직접 들을 때만 처리한다. 원본에는 아직 없으니 통째로 다시 옮길 때 지우지 않게 주의한다.
 //!
+//! **원본에 없는 것(v5.01)**: 끝소리만 다른 호출어([`find_wake_vowel`]).
+//!
 //! 순수 함수만 있다(디스코드·HTTP·두뇌 없음).
 
 use regex::Regex;
@@ -299,6 +301,48 @@ fn find_wake_loose(text: &str, words: &[String]) -> Option<(String, String, bool
     None
 }
 
+/// 헤이 바로 뒤 낱말이 **끝 글자의 모음까지만** 호출어와 같은 꼴("음악도·음악고·음악돌" ↔ "음악봇") — (들린 낱말, 뒤 말).
+/// 짧은 "봇"은 첫소리가 자주 바뀌어 적힌다(2026-12-25 운영 "음악도"). 조사일 수도 있어 [`decide`]가 끝에 명령 동사와
+/// 곡명이 다 있을 때만 곡 담기로 받는다. 앞 글자는 모두 같은 소리, 글자 수도 같고, 한 낱말로 붙어 있어야 한다.
+/// (원본 music.rs 에는 없다 — v5.01)
+fn find_wake_vowel(text: &str, words: &[String]) -> Option<(String, String)> {
+    for m in hey_regex().find_iter(text) {
+        // "에이 음악도 별로네" — 투덜대는 말과 가릴 수 없다
+        if m.as_str().ends_with("에이") {
+            continue;
+        }
+        let tail = text[m.end()..].trim_start_matches(|c: char| !c.is_alphanumeric());
+        let word: String = tail.chars().take_while(|c| c.is_alphanumeric()).collect();
+        let heard: Vec<char> = word.chars().collect();
+        let near = words.iter().any(|w| {
+            let w: Vec<char> = w.chars().filter(|c| !c.is_whitespace()).collect();
+            w.len() >= 3
+                && heard.len() == w.len()
+                && heard[..w.len() - 1].iter().zip(&w).all(|(a, b)| same_sound(*a, *b))
+                && matches!((jamo(heard[w.len() - 1]), jamo(w[w.len() - 1])), (Some(a), Some(b)) if a.1 == b.1)
+        });
+        if near && !word.ends_with('좀') {
+            return Some((word.clone(), tail[word.len()..].trim().to_string()));
+        }
+    }
+    None
+}
+
+/// 「음악도 ○○ 틀어줘」의 ○○ 가 곡명이 아니라 꾸미는 말뿐인가 — 이때 "음악도"는 조사가 붙은 말이다.
+fn only_manner(q: &str) -> bool {
+    const MANNER: [&str; 33] = [
+        "같이", "함께", "하나", "하나만", "한번", "한", "번", "크게", "작게", "조용히", "빨리", "얼른", "계속", "그냥", "제발", "좀",
+        "다", "더", "또", "다시", "이제", "지금", "먼저", "나중에", "이따가", "잔잔하게", "신나게", "알아서", "나한테", "우리", "너도",
+        "여기", "거기",
+    ];
+    let words: Vec<String> = q.split_whitespace().map(key).filter(|w| !w.is_empty()).collect();
+    let thing = words.last().is_some_and(|w| {
+        ["거", "걸", "것", "걸로", "거로", "소리로"].contains(&w.as_str())
+            || (w.chars().count() > 2 && ["거", "것", "걸로", "으로", "기로", "하게", "나게"].iter().any(|t| w.ends_with(t)))
+    });
+    thing || words.iter().all(|w| MANNER.contains(&w.as_str()) || GENERIC.contains(&w.as_str()))
+}
+
 /// 헤이 없이 말 맨 앞에서 부른 호출어("음악봇 밤편지 틀어줘", 받아쓰기 변형 "음악법 …"도) — 받아쓰기가 짧은 "헤이"를 자주 빠뜨린다.
 /// 곡 담기(동사+곡명)일 때만, 약한 꼴(조사·붙여 씀)은 안 받는다([`decide`]). (들린 호출어 — 정확하면 None, 뒤 말)
 fn find_wake_start(text: &str, words: &[String]) -> Option<(Option<String>, String)> {
@@ -395,6 +439,14 @@ pub fn decide(text: &str, words: &[String]) -> Decision {
                 None => ("헤이 없이 맨 앞 호출어".to_string(), r, true),
                 Some(w) => (format!("헤이 없이 맨 앞 비슷한 호출어 '{w}'"), r, true),
             })
+        })
+        .or_else(|| {
+            find_wake_vowel(text, words)
+                .filter(|(_, r)| match parse_play_why(r).0 {
+                    Intent::Play(q) | Intent::PlayNow(q) => !only_manner(&q),
+                    _ => false,
+                })
+                .map(|(w, r)| (format!("헤이+끝소리만 다른 호출어 '{w}'"), r, true))
         });
     if let Some((via, rest, play_only)) = found {
         let (intent, why) = parse_play_why(&rest);
@@ -1350,13 +1402,18 @@ mod tests {
             matches!(intent, Some(Intent::Stop | Intent::Resume | Intent::Volume(_) | Intent::PlayNow(_)))
         };
         let answers = |intent: &Option<Intent>| matches!(intent, Some(Intent::NowPlaying | Intent::NextUp));
+        let mut near_plays = 0;
         for text in chatter {
             let bare = decide(text, &d()).intent;
             assert_eq!(bare, None, "{text}");
+            // 끝소리만 다른 꼴 뒤에서는 곡 담기 말고 아무것도 하지 않는다.
+            let near = decide(&format!("헤이 음악도 {text}"), &d()).intent;
+            assert!(matches!(near, None | Some(Intent::Play(_))), "{text}: {near:?}");
+            near_plays += usize::from(near.is_some());
             let called = decide(&format!("헤이 음악봇 {text}"), &d()).intent;
             assert!(!changes(&called) && !answers(&called), "{text}: {called:?}");
         }
-        println!("잡담·잡음 {}개: 호출어 없이 0, 호출어 뒤 0", chatter.len());
+        println!("잡담·잡음 {}개: 호출어 없이 0, 호출어 뒤 0, 「헤이 음악도」 뒤 곡 담기 {near_plays}", chatter.len());
     }
 
     /// 헤이가 빠졌거나 호출어에 붙은 꼴은 조작도 묻기도 받지 않는다
@@ -1605,6 +1662,54 @@ mod tests {
             Some((5, 3))
         );
         assert_eq!(decide("헤이 음악봇 밤편지 틀어줘", &d()).span, Some((5, 3)));
+    }
+
+    /// 끝소리만 다르게 적힌 호출어("음악도", 2026-12-25 운영) — 헤이·곡명·끝 명령 동사가 모두 있을 때만 곡 담기.
+    #[test]
+    fn last_sound_variants_need_hey_title_and_verb() {
+        let play = |t: &str| match decide(t, &d()).intent {
+            Some(Intent::Play(q)) => Some(q),
+            _ => None,
+        };
+        let mut added = 0;
+        for last in ["도", "돌", "독", "또", "고", "곡", "꼭", "못", "목", "옷", "홉", "톱", "놋", "덧", "것"] {
+            let t = format!("헤이 음악{last} 이제 멜트 틀어줘");
+            assert_eq!(play(&t).as_deref(), Some("이제 멜트"), "{t}: {:?}", decide(&t, &d()));
+            added += usize::from(decide(&t, &d()).note.unwrap().contains("끝소리만"));
+        }
+        for (t, q) in [
+            ("헤이, 음악도, 아이유 좋은 날 틀어줘.", "아이유 좋은 날"),
+            ("해이 음악도 밤편지 재생해줘", "밤편지"),
+            ("헤이 음악도 밤편지 바로 틀어줘", "밤편지"),
+            ("헤이 음악도 오마이걸 틀어줘", "오마이걸"),
+            ("헤이 음악도 너에게 틀어줘", "너에게"),
+            ("헤이 음악도 권진아 위로 틀어줘", "권진아 위로"),
+        ] {
+            assert_eq!(play(t).as_deref(), Some(q), "{t}: {:?}", decide(t, &d()));
+        }
+        let w = vec!["뮤직봇".to_string()];
+        assert_eq!(decide("헤이 뮤직도 밤편지 틀어줘", &w).intent, Some(Intent::Play("밤편지".into())));
+        assert_eq!(decide("헤이 음악도 밤편지 틀어줘", &w).intent, None);
+
+        // 조사로 쓴 "음악도"와, 비슷하지만 부른 말이 아닌 것
+        let plain = [
+            "음악도 틀어줘", "헤이 음악도 틀어줘", "헤이 음악도 좀 틀어줘", "헤이 음악도 좋더라", "헤이 음악도 같이 틀어줘",
+            "헤이 음악도 하나 틀어줘", "헤이 음악도 크게 틀어줘", "헤이 음악도 신나는 거 틀어줘", "헤이 음악도 다른 걸로 틀어줘",
+            "헤이 음악도 잔잔한 걸로 틀어줘", "헤이 음악도 계속 틀어줘", "헤이 음악도 적당한 크기로 틀어줘", "헤이 음악도 작은 소리로 틀어줘", "헤이 음악도 낮은 볼륨으로 틀어줘",
+            "헤이 음악도 아주 조용하게 틀어줘", "헤이 음악도 좀 신나게 틀어줘", "헤이 음악도 다시 틀어줘", "헤이 음악도 들으면서 하자",
+            "헤이 음악도 노래도 다 별로야", "헤이 음악도 밤편지 틀었어", "헤이 음악도 밤편지 틀어 줄래?", "헤이 음악도 밤편지 틀지 마",
+            "헤이 음악도 꺼줘", "헤이 음악도 멈춰", "헤이 음악도 볼륨 50", "헤이 음악도 넘겨줘", "헤이 음악도 지금 노래 뭐야",
+            "헤이 음악도", "음악도 밤편지 틀어줘", "그 음악도 밤편지 틀어줘", "헤이 클짱 음악도 밤편지 틀어줘", "헤이 이 음악도 밤편지 틀어줘",
+            "에이 음악도 별로다 다른 노래 틀어줘", "에이 음악도 밤편지 틀어줘", "헤이 음악은 밤편지 틀어줘", "헤이 음악을 밤편지 틀어줘",
+            "헤이 음악이 밤편지 틀어줘", "헤이 음악만 밤편지 틀어줘", "헤이 음악에 밤편지 넣어줘", "헤이 음악좀 밤편지 틀어줘",
+            "헤이 음악 도 밤편지 틀어줘", "헤이 음악소리 밤편지 틀어줘", "헤이 음악도시 밤편지 틀어줘",
+            "헤이 노래도 밤편지 틀어줘", "테이 음악도 밤편지 틀어줘",
+        ];
+        // 붙여 쓴 "음악보+다"로 예전 규칙이 받는 말 — 새 규칙이 늘린 것이 아님을 남겨 둔다.
+        assert!(decide("헤이 음악보다 영화 틀어줘", &d()).note.unwrap().contains("비슷한 호출어 '음악보'"));
+        let wrong: Vec<_> = plain.iter().filter(|t| decide(t, &d()).intent.is_some()).collect();
+        assert!(wrong.is_empty(), "{wrong:?}");
+        println!("깨진 호출어 15가지: 예전 {}, 지금 15 / 평범한 말 {}개 중 잘못 받음 {}", 15 - added, plain.len(), wrong.len());
     }
 
     #[test]

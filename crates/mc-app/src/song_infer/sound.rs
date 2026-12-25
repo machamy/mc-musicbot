@@ -577,6 +577,29 @@ pub fn singers(heard: &[&str], history: &[TrackRef], limit: usize) -> Vec<String
     out.into_iter().take(limit).map(|(_, name)| name).collect()
 }
 
+/// 검색어에 적힌 말 중 `names`(비슷하게 들린 가수 이름) 하나와 같은 이름 — 검색어에 적힌 꼴 그대로, 긴 것부터.
+/// 곡 제목(`title`)의 낱말은 이름으로 보지 않는다.
+pub fn singer_in_query(query: &str, names: &[String], title: &str) -> Option<String> {
+    let words: Vec<&str> = query.split_whitespace().collect();
+    // 글자가 달라도 같은 소리면 제목이다(「メルト」 ↔ 「Melt」).
+    let titles: Vec<&str> = title.split_whitespace().chain([title]).collect();
+    let titled = |span: &str| {
+        titles.iter().any(|word| key(span) == key(word) || name_distance(span, word).is_some_and(|d| d <= NEAR))
+    };
+    (1..=3.min(words.len())).rev().find_map(|take| {
+        words.windows(take).map(|span| span.join(" ")).find(|span| {
+            !titled(span)
+                && names.iter().any(|name| {
+                    // 이름 전체, 또는 그중 이어진 낱말(「아카네 리제 AKANE LIZE」의 「아카네 리제」).
+                    let parts: Vec<&str> = name.split_whitespace().collect();
+                    (1..=parts.len()).any(|size| {
+                        parts.windows(size).any(|part| name_distance(span, &part.join(" ")).is_some_and(|d| d <= SAME_TITLE))
+                    })
+                })
+        })
+    })
+}
+
 /// 이 영상에 그 가수가 적혀 있나(제목·채널). 글자로 들어 있거나, 같은 소리의 다른 표기(「리제」·「Lize」).
 pub fn credits(track: &TrackRef, singer: &str) -> bool {
     let wanted = key(singer);

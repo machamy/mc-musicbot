@@ -2091,6 +2091,64 @@ fn similar_singers_are_sent_as_hints() {
     assert!(!request.singers.iter().any(|s| s.contains("踊り子")), "{:?}", request.singers);
 }
 
+/// AI 가 가수를 검색어에만 적고 singer 를 비워도, 비슷하게 들린 가수 힌트와 같은 이름이면 그 가수가 부른 판을 고른다.
+/// 힌트에 없는 이름이면 원곡 우선 그대로다.
+#[tokio::test]
+async fn a_singer_named_only_in_the_query_counts_when_it_was_heard() {
+    let golden = |id: &str| hit(id, "Golden - HUNTR/X (KPop Demon Hunters)ㅣAkane Lize x Aokumo Rin", "Aokumo Rin", 198.0, 0, false).track;
+    for (heard, history, expected) in [
+        ("이제 멜트", vec![golden("g1")], "ml2"),
+        ("리제 멜트", vec![golden("g1")], "ml2"),
+        ("이제 멜트", vec![], "ml1"),
+        ("그냥 멜트", vec![golden("g1")], "ml1"),
+    ] {
+        let mut request = ask(heard, "");
+        request.listen(&history);
+        let plan = song_plan("メルト", "ryo (supercell)", &["メルト ryo supercell", "Melt 아카네 리제"], Confidence::Medium);
+        let (infer, _) = infer_with(FakeBrain::new(plan));
+        let search = FakeSearch::with(&[("メルト ryo supercell", melt_hits()), ("Melt 아카네 리제", melt_hits())]);
+        let report = infer.infer(&request, &search).await;
+        assert_eq!(picked_id(&report).map(|p| p.0), Some(expected), "{heard}: {:?} {:?}", report.outcome, request.singers);
+    }
+}
+
+/// 다른 글자로 적힌 곡 제목(「Melt」 ↔ 「メルト」)은 같은 이름의 가수가 힌트에 있어도 가수로 보지 않는다.
+#[test]
+fn a_title_in_another_script_is_not_a_singer() {
+    let names = ["Melt".to_string(), "아카네 리제 AKANE LIZE".to_string()];
+    for title in ["メルト", "Melt", "멜트"] {
+        assert_eq!(sound::singer_in_query("Melt", &names, title), None, "{title}");
+        assert_eq!(sound::singer_in_query("メルト ryo", &names, title), None, "{title}");
+        assert_eq!(sound::singer_in_query("Melt 아카네 리제", &names, title).as_deref(), Some("아카네 리제"), "{title}");
+    }
+}
+
+/// 실제 유튜브 검색 + 정해 둔 AI 답으로 가수+곡을 본다. `cargo test live_singer_search -- --ignored --nocapture`
+#[tokio::test]
+#[ignore]
+async fn live_singer_search() {
+    let ytdlp = crate::media::ytdlp::YtDlp {
+        exe: std::env::var("YTDLP").unwrap_or_else(|_| "yt-dlp".into()),
+        browser_profile: String::new(),
+        cookie_file: None,
+        retry_rounds: 1,
+    };
+    let history = vec![
+        hit("JarYu85ctNY", "Golden - HUNTR/X (KPop Demon Hunters)ㅣAkane Lize x Aokumo Rin x Hanako Nana", "아오쿠모 린", 198.0, 0, false).track,
+    ];
+    for (label, plan) in [
+        ("가수를 나눠 답함", sung("아카네 리제", song_plan("メルト", "supercell", &["아카네 리제 メルト"], Confidence::Medium))),
+        ("21:03 요청의 답 그대로", song_plan("Melt", "", &["メルト ryo supercell", "Melt 아카네 리제"], Confidence::Medium)),
+        ("원곡으로만 답함", song_plan("メルト", "ryo (supercell)", &["メルト ryo supercell"], Confidence::Medium)),
+    ] {
+        let mut request = ask("이제 멜트", "이제 멜트 틀어줘");
+        request.listen(&history);
+        let infer = SongInfer::with_brain(Arc::new(FakeBrain::new(plan)), HARD_CAP);
+        let report = infer.infer(&request, &ytdlp).await;
+        println!("{label} (힌트 {:?})\n  → {} {:?}\n  후보 {:#?}", request.singers, report.summary_line(), picked_id(&report), report.candidates);
+    }
+}
+
 /// 서버 기록에 없는 가수+곡 — 소리 추측이 가수를 나눠 답하면 이어서 견주고, 그 가수의 영상을 고른다.
 #[tokio::test]
 async fn a_guess_with_a_singer_is_compared_together() {

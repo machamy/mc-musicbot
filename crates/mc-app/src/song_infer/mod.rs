@@ -1151,13 +1151,19 @@ async fn smart(
     let unsure = |reason: &str| Trouble::Unsure(reason.into());
     let step = Instant::now();
     progress.lock().unwrap().calls = 1;
-    let (plan, usage) = brain
+    let (mut plan, usage) = brain
         .plan(ask)
         .await
         .map_err(|error| {
             let reason = format!("계획 실패: {error}");
             if error.contains(TIMED_OUT) { Trouble::Late(reason) } else { Trouble::Failed(reason) }
         })?;
+    // 비슷하게 들린 가수를 검색어에만 쓰고 singer 를 비워 답하기도 한다(2026-12-25 운영) — 들은 말과 AI 가
+    // 같은 이름을 가리키니 그 가수를 부른 것으로 본다.
+    if plan.kind == PlanKind::Song && plan.singer.trim().is_empty() {
+        let used = plan.queries.iter().find_map(|query| sound::singer_in_query(query, &ask.singers, &plan.title));
+        plan.singer = used.unwrap_or_default();
+    }
     {
         let mut progress = progress.lock().unwrap();
         progress.usage.add(usage);
