@@ -9606,6 +9606,7 @@ async fn admin_settings_snapshot(state: &Arc<WebState>, guild_id: u64) -> Value 
         .unwrap_or_else(|| crate::remote::voice_acl::from_legacy(&legacy));
     snapshot["voiceRequest"] = crate::remote::voice_acl::to_json(&acl);
     snapshot["voiceSmartSearch"] = json!(settings.voice_smart_search);
+    snapshot["voiceReply"] = json!(settings.voice_reply);
     snapshot["voiceMaxMinutes"] = json!(settings.voice_max_minutes);
     snapshot["voiceRequestInfo"] = json!({
         "configured": settings.voice_request.is_some(),
@@ -10140,6 +10141,13 @@ async fn admin_settings_put(
                     return json_error(StatusCode::BAD_REQUEST, "voiceSmartSearch 는 true/false 여야 해요.");
                 };
                 settings.voice_smart_search = value;
+            }
+            // ── 음성 요청의 답을 목소리로도 말하기 ──
+            if let Some(value) = body.get("voiceReply") {
+                let Some(value) = value.as_bool() else {
+                    return json_error(StatusCode::BAD_REQUEST, "voiceReply 는 true/false 여야 해요.");
+                };
+                settings.voice_reply = value;
             }
             if let Some(value) = body.get("voiceMaxMinutes") {
                 use crate::song_infer::rank::{MAX_MAX_MINUTES, MIN_MAX_MINUTES};

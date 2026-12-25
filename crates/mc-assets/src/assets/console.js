@@ -346,7 +346,7 @@ const SECTION_KEYS = {
     // 재생 동작 (§31 · §36)
     'requireVoiceForPlayback', 'webPlayerMode', 'publicNowPlaying', 'webSyncOffsetMs', 'skipLeadMs', 'seekLockoutMs',
   ],
-  perms:  PERM_FIELDS.map((field) => field.key).concat(['ruleRoleIds', 'managerRoleIds', 'disabledCommandGroups', 'voiceRequest', 'voiceListen', 'voiceSmartSearch', 'voiceMaxMinutes']),
+  perms:  PERM_FIELDS.map((field) => field.key).concat(['ruleRoleIds', 'managerRoleIds', 'disabledCommandGroups', 'voiceRequest', 'voiceListen', 'voiceSmartSearch', 'voiceReply', 'voiceMaxMinutes']),
   limits: ['minVolume', 'maxVolume', 'maxQueuePerUser', 'maxQueuePerGuild', 'maxTrackSeconds', 'bulkEnqueueLimit', 'auditRetentionDays', 'chatRetentionDays'],
   chat:   ['chatEnabled', 'suggestionEnabled'],
 };
@@ -363,7 +363,7 @@ const SETTING_DEFAULTS = {
   // 빈 배열이 "전부 켜져 있다" 이다. 설정을 안 만진 서버는 늘 이 상태고,
   // 그때 봇은 이 기능이 생기기 전과 똑같이 동작한다.
   disabledCommandGroups: [],
-  voiceSmartSearch: false, voiceMaxMinutes: 10,
+  voiceSmartSearch: false, voiceReply: true, voiceMaxMinutes: 10,
 };
 
 /** 정지 범위 · 기간 (사양서 결정 #14). */
@@ -429,6 +429,7 @@ const FIELD_LABELS = {
   voiceRequest: '음성으로 곡 담기',
   voiceListen: '「헤이 음악봇」 켜기·호출어',
   voiceSmartSearch: '음성으로 곡 담기 — AI로 곡 알아듣기',
+  voiceReply: '음성으로 곡 담기 — 목소리로 대답',
   voiceMaxMinutes: '음성으로 곡 담기 — 긴 영상 상한',
   chatEnabled: '채팅 사용',
   suggestionEnabled: '제안 게시판 사용',
@@ -2839,13 +2840,18 @@ function voiceRequestCard() {
   card.append(fieldShell('voiceSmartSearch', 'AI로 곡 알아듣기',
     '받아쓴 말이 틀려도 Claude가 실제 곡을 추론해서 찾아요. 「보쿠노코토」를 僕のこと로, ' +
     '「일본 노래」처럼 곡명이 없으면 어울리는 곡을 골라 담아요. 원곡(공식 채널·Topic·Official MV)을 먼저 골라요. ' +
-    '요청 한 번에 Claude를 최대 2번 부르고(한 번에 약 0.3원), 3초 넘게 걸리면 그냥 검색 결과로 담아요. ' +
+    '요청 한 번에 Claude를 최대 3번 부르고(한 번에 약 0.3원), 답까지 길면 25초쯤 걸려요. 시간이 모자라면 들은 말과 맞는 곡만 담아요. ' +
     '켜면 「헤이 음악봇」 뒤에 한 말(곡 요청 부분)만 Anthropic(Claude)으로 보내요 — 그 앞의 대화는 보내지 않아요. ' +
     '기본은 꺼짐이고, 끄면 받아쓴 말 그대로 검색해요(원곡 우선·긴 모음 빼기는 그대로).',
     toggleControl('voiceSmartSearch', '추론해서 찾아요', '받아쓴 말 그대로 찾아요', 'AI로 곡 알아듣기'),
     info.smartAvailable === false
       ? h('p', { class: 'hint' }, '지금은 봇에 Anthropic API 키가 없어서 켜 둬도 받아쓴 말 그대로 찾아요.')
       : null));
+  card.append(fieldShell('voiceReply', '목소리로 대답',
+    '「헤이 음악봇」에 짧게 말로도 대답해요. 노래는 끊지 않고 말하는 동안만 소리를 낮춰요. 채팅 글은 그대로 남아요. ' +
+    '목소리는 음성 비서(클짱·아짱)의 것을 같이 써요. 음성 비서가 듣는 채널에서는 말하지 않아요. ' +
+    '채팅 명령이나 리모컨으로 한 일에는 말하지 않아요.',
+    toggleControl('voiceReply', '말로도 대답해요', '채팅 글로만 대답해요', '목소리로 대답')));
   card.append(numberField('voiceMaxMinutes'));
 
   // 서버 기본값 — 규칙에 안 걸린 사람. 무엇에 대한 선택인지 라벨과 설명을 바로 붙여 둔다.

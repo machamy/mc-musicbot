@@ -32,6 +32,8 @@ songbird = { version = "0.6.0", features = ["serenity", "driver", "rustls", "rec
 # ffmpeg raw 파이프(RawAdapter → CODEC_TYPE_PCM_F32LE)를 디코드하려면 "pcm" feature 필수 —
 # 없으면 모든 트랙이 "no compatible track found" 로 즉사한다 (2026-06-11 실측).
 symphonia = { version = "0.5.2", default-features = false, features = ["pcm"] }
+# 음성 비서 설정(목소리)을 읽기만 한다(`web::voice_listen::speak`).
+toml = "1.1"
 tokio = { version = "1.52.3", features = ["full"] }
 tower-cookies = "0.11.0"
 tracing = "0.1.44"

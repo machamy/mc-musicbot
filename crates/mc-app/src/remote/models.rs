@@ -2211,6 +2211,9 @@ pub struct RemoteGuildSettings {
     /// 외부 AI(Claude)로 나가므로 서버 주인이 콘솔에서 켜야만 돈다. API 키가 없으면 켜도 안 돈다.
     #[serde(default)]
     pub voice_smart_search: bool,
+    /// 「헤이 음악봇」 요청의 답을 목소리로도 말할까. 기본 켬 — 직접 듣기를 켠 서버에서만 뜻이 있다.
+    #[serde(default = "default_true")]
+    pub voice_reply: bool,
     /// 음성 곡 요청에서 사용자가 「모음」·「1시간」 등을 말하지 않으면 이보다 긴 영상은 빼는 상한(분).
     #[serde(default = "default_voice_max_minutes")]
     pub voice_max_minutes: u32,
@@ -2580,6 +2583,7 @@ impl Default for RemoteGuildSettings {
             voice_request: None,
             voice_listen: None,
             voice_smart_search: false,
+            voice_reply: true,
             voice_max_minutes: default_voice_max_minutes(),
         }
     }

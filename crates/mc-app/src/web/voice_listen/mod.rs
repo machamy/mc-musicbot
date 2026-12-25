@@ -26,6 +26,7 @@ mod debug_log;
 pub mod history;
 pub mod intent;
 pub mod segmenter;
+mod speak;
 pub mod stt;
 
 use super::WebState;
@@ -313,6 +314,7 @@ pub struct Hub {
     next_epoch: AtomicU64,
     jobs: mpsc::Sender<Job>,
     finding: Finding,
+    speaker: speak::Speaker,
     wake_up: Notify,
 }
 
@@ -331,6 +333,7 @@ pub fn spawn(state: Arc<WebState>) {
         next_epoch: AtomicU64::new(1),
         jobs: tx,
         finding: Finding::default(),
+        speaker: speak::Speaker::default(),
         wake_up: Notify::new(),
     });
     if HUB.set(hub.clone()).is_err() {
@@ -795,6 +798,11 @@ impl Hub {
         };
         session.inner.lock().unwrap().counters.transcribed += 1;
         let words = session.inner.lock().unwrap().wake_words.clone();
+        // 봇이 방금 한 말이 누군가의 스피커에서 마이크로 되돌아온 것 — 명령으로 보지 않고 기록(디버그 포함)에도 남기지 않는다.
+        if self.speaker.is_echo(job.guild_id, &result.text) {
+            session.inner.lock().unwrap().counters.dropped_cancelled += 1;
+            return;
+        }
         // 음성 비서와 같은 판정(헤이 + 호출어 → 비슷한 호출어 → 헤이 빠진 맨 앞 호출어는 곡 담기만).
         let decision = intent::decide(&result.text, &words);
         self.debug_record(
@@ -889,6 +897,7 @@ impl Hub {
                     meta.set("result", serde_json::json!({ "kind": "hint", "why": "찾는 곡이 많아요" }));
                     self.notice_user(&session, &meta, "먼저 말한 곡들을 아직 찾고 있어요. 잠시 뒤에 다시 말해 주세요.")
                         .await;
+                    self.say(meta.guild_id, meta.channel_id, "먼저 말한 곡들을 아직 찾고 있어요.");
                     self.keep_record(&meta, handled);
                     return;
                 };
@@ -985,6 +994,7 @@ impl Hub {
         );
         let Some(current) = before.current_item else {
             job.set("result", serde_json::json!({ "kind": "hint", "why": "넘길 곡이 없어요" }));
+            self.say(job.guild_id, job.channel_id, "지금 넘길 곡이 없어요.");
             self.notice_user(session, job, "지금 넘길 곡이 없어요.").await;
             return;
         };
@@ -992,6 +1002,7 @@ impl Hub {
             super::remote::SkipVote::Now { by_votes } => by_votes,
             super::remote::SkipVote::Waiting { vote, .. } => {
                 let text = format!("넘기기에 한 표 — {}/{}표예요.", vote["have"], vote["need"]);
+                self.say(job.guild_id, job.channel_id, &format!("한 표 넣었어요. {}표 중에 {}표예요.", vote["need"], vote["have"]));
                 return self.reply(job, serde_json::json!({ "kind": "done", "why": text }), "🗳", &text).await;
             }
         };
@@ -1001,6 +1012,7 @@ impl Hub {
             return;
         }
         session.inner.lock().unwrap().last_skip = Some(Instant::now());
+        self.say(job.guild_id, job.channel_id, "넘겼어요.");
         job.set("result", track_result("skipped", &current.track));
         crate::commands::handlers::settle_manual_skip(app, job.guild_id).await;
         let name = host.display_name_of(job.guild_id, job.user_id);
@@ -1229,6 +1241,7 @@ impl Hub {
                     &format!("Direct voice request queued '{}'.", queued.title),
                 );
                 // 무엇을 담았는지 **늘** 채팅에 남긴다(넘기기 ⏭ 처럼, 30초 제한 없이). 2026-12-17 오너 요청.
+                self.say(job.guild_id, job.channel_id, &queued_line(&queued.title, queued.now));
                 let sent = notice(
                     &state.app,
                     job.guild_id,
@@ -1257,6 +1270,7 @@ impl Hub {
                     serde_json::json!({ "id": job.id, "kind": "not_found", "said": said, "why": error.message() }),
                 );
                 job.set("result", serde_json::json!({ "kind": "not_found", "why": error.message() }));
+                self.say(job.guild_id, job.channel_id, "그 곡은 못 찾았어요.");
                 let sent = notice(
                     &state.app,
                     job.guild_id,
@@ -1272,6 +1286,7 @@ impl Hub {
                     &format!("Direct voice request rejected: {}.", error.code()),
                 );
                 job.set("result", serde_json::json!({ "kind": "error", "why": error.message() }));
+                self.say(job.guild_id, job.channel_id, &error.message());
                 self.notice_user(session, job, &error.message()).await;
             }
         }
@@ -1513,6 +1528,11 @@ fn queued_notice(user_id: u64, title: &str, said: &str, note: Option<&str>, now:
     let done = if now { "⏯ <@{id}> 음성으로 바로 틀어요" } else { "🎵 <@{id}> 음성으로 담았어요" }
         .replace("{id}", &user_id.to_string());
     format!("{done}: **{title}** (들은 말 「{said}」{note})")
+}
+
+/// 담은 곡을 말로 — 「밤편지, 담았어요.」
+fn queued_line(title: &str, now: bool) -> String {
+    format!("{}, {}", speak::spoken_title(title), if now { "바로 틀게요." } else { "담았어요." })
 }
 
 /// 「🔎 @사람 못 찾았어요: 「들은 말」 — 까닭」

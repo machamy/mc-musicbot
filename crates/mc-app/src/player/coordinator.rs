@@ -285,6 +285,61 @@ pub struct Coordinator {
     /// 지금 가상 재생 중인 길드. `PlayerManager` 와 같은 손잡이를 나눠 갖는다 —
     /// 통계가 재생을 `plays_virtual` 로 가를 때 이 값을 읽는다.
     virtual_guilds: Arc<std::sync::Mutex<std::collections::HashSet<u64>>>,
+    /// 지금 봇이 말하는 중인 길드 — 그동안 노래 소리를 낮춘다([`Self::speak_over`]).
+    speaking: std::sync::Mutex<std::collections::HashSet<u64>>,
+}
+
+/// 말하는 동안의 노래 소리(원래의 몇 배).
+const DUCK: f32 = 0.25;
+/// 말소리가 끝났다는 신호가 안 와도 이만큼 더 기다린 뒤에는 되돌린다.
+const SPEECH_SLACK: Duration = Duration::from_secs(2);
+
+/// 노래 핸들에 줄 소리 크기.
+fn song_gain(volume_percent: i32, speaking: bool) -> f32 {
+    let gain = (volume_percent.clamp(0, 200) as f32) / 100.0;
+    if speaking { gain * DUCK } else { gain }
+}
+
+/// 말소리 크기 — 노래 볼륨을 따르되 들릴 만큼은 남기고, 크게 튼 서버에서도 원래보다 키우지 않는다.
+fn speech_gain(volume_percent: i32) -> f32 {
+    ((volume_percent as f32) / 100.0).clamp(0.35, 1.0)
+}
+
+/// 말소리 트랙을 얹고 끝날 때까지 기다린다.
+async fn mix_speech(call: Arc<Mutex<songbird::Call>>, pcm: Vec<u8>, length: Duration, gain: f32) {
+    let adapter = RawAdapter::new(std::io::Cursor::new(pcm), 48000, 2);
+    let stream = AudioStream {
+        input: Box::new(adapter) as Box<dyn songbird::input::core::io::MediaSource>,
+    };
+    let input = Input::Live(LiveInput::Raw(stream), None);
+    let track = songbird::tracks::Track::new(input).volume(gain);
+    let done = Arc::new(tokio::sync::Notify::new());
+    let handle = call.lock().await.play(track);
+    for event in [TrackEvent::End, TrackEvent::Error] {
+        let _ = handle.add_event(Event::Track(event), SpeechDone(done.clone()));
+    }
+    let _ = tokio::time::timeout(length + SPEECH_SLACK, done.notified()).await;
+    let _ = handle.stop();
+}
+
+/// 말하기가 어떻게 끝나든(중간에 죽어도) 「말하는 중」 표시를 지운다.
+struct Speaking<'a>(&'a Coordinator, u64);
+
+impl Drop for Speaking<'_> {
+    fn drop(&mut self) {
+        self.0.speaking.lock().unwrap().remove(&self.1);
+    }
+}
+
+/// 말소리가 끝나면(오류 포함) 깨운다.
+struct SpeechDone(Arc<tokio::sync::Notify>);
+
+#[serenity::async_trait]
+impl VoiceEventHandler for SpeechDone {
+    async fn act(&self, _: &EventContext<'_>) -> Option<Event> {
+        self.0.notify_one();
+        None
+    }
 }
 
 const MAX_CONSECUTIVE_PLAY_FAILS: u32 = 5;
@@ -508,6 +563,46 @@ impl Coordinator {
             played_counted: Mutex::new(HashMap::new()),
             gen_counter: AtomicU64::new(1),
             play_fail: Mutex::new(HashMap::new()),
+            speaking: std::sync::Mutex::default(),
+        }
+    }
+
+    fn is_speaking(&self, guild_id: u64) -> bool {
+        self.speaking.lock().unwrap().contains(&guild_id)
+    }
+
+    /// 노래 위에 말소리를 겹친다 — 노래는 끊지 않고 말하는 동안만 낮춘다. 위치·대기열·일시정지는 건드리지 않는다
+    /// (말소리는 따로 도는 트랙이라 멈춰 있을 때도 들린다). 말이 끝나고 소리를 되돌린 뒤 돌아온다.
+    /// `pcm` 은 48 kHz f32 스테레오. 부르는 쪽이 길드마다 한 번에 하나만 부른다.
+    pub async fn speak_over(
+        &self,
+        app: &Arc<App>,
+        guild_id: u64,
+        call: Arc<Mutex<songbird::Call>>,
+        pcm: Vec<u8>,
+        length: Duration,
+    ) {
+        {
+            self.speaking.lock().unwrap().insert(guild_id);
+            let _speaking = Speaking(self, guild_id);
+            let volume = self.settle_volume(app, guild_id).await;
+            // 따로 돌린다 — 얹다가 죽어도 아래에서 노래 소리를 되돌린다.
+            let _ = tokio::spawn(mix_speech(call, pcm, length, speech_gain(volume))).await;
+        }
+        self.settle_volume(app, guild_id).await;
+    }
+
+    /// 노래 소리를 지금 볼륨 설정에 맞춘다. 읽고 맞추는 사이 볼륨이 바뀌었으면 다시 맞춘다 —
+    /// 방금 바꾼 볼륨을 옛 값으로 덮지 않게.
+    async fn settle_volume(&self, app: &Arc<App>, guild_id: u64) -> i32 {
+        let mut volume = app.player.get_state(guild_id).await.effective_volume;
+        loop {
+            self.apply_volume(guild_id, volume).await;
+            let now = app.player.get_state(guild_id).await.effective_volume;
+            if now == volume {
+                return volume;
+            }
+            volume = now;
         }
     }
 
@@ -569,7 +664,7 @@ impl Coordinator {
         if let Some(s) = sessions.get(&guild_id) {
             let _ = s
                 .handle
-                .set_volume((volume_percent.clamp(0, 200) as f32) / 100.0);
+                .set_volume(song_gain(volume_percent, self.is_speaking(guild_id)));
         }
     }
 
@@ -1476,7 +1571,15 @@ impl Coordinator {
             call_guard.set_bitrate(songbird::driver::Bitrate::Bits(
                 (global.voice_bitrate_kbps.clamp(32, 128) * 1000) as i32,
             ));
-            call_guard.play_only_input(input)
+            if self.is_speaking(guild_id) {
+                // 말하는 중이면 말소리까지 끊지 않게 앞 노래만 멈추고 새 노래를 얹는다.
+                if let Some(previous) = self.sessions.lock().await.get(&guild_id) {
+                    let _ = previous.handle.stop();
+                }
+                call_guard.play_input(input)
+            } else {
+                call_guard.play_only_input(input)
+            }
         };
         let generation = self.gen_counter.fetch_add(1, Ordering::Relaxed);
         // 다음 곡 다운로드(수 초)가 진행되는 동안 사용자가 누른 일시정지/볼륨이 stale 스냅샷에
@@ -1504,7 +1607,7 @@ impl Coordinator {
             return Ok(PlayOutcome::Stale);
         }
 
-        let _ = handle.set_volume((live.effective_volume.clamp(0, 200) as f32) / 100.0);
+        let _ = handle.set_volume(song_gain(live.effective_volume, self.is_speaking(guild_id)));
         if live.is_paused {
             let _ = handle.pause();
         }
@@ -1553,6 +1656,8 @@ impl Coordinator {
                         - chrono::Duration::from_std(offset).unwrap_or_default(),
                 },
             );
+            // 준비하는 사이 말이 시작됐거나 끝났을 수 있다 — 세션에 올린 뒤의 상태로 한 번 더 맞춘다.
+            let _ = handle.set_volume(song_gain(live.effective_volume, self.is_speaking(guild_id)));
         }
         self.spawn_stall_watchdog(app.clone(), guild_id, generation);
 
@@ -1917,5 +2022,33 @@ mod lock_discipline_tests {
              핸들을 복제해 락을 놓은 뒤 `probe_track` 으로 물어라.\n  {}",
             bad.join("\n  ")
         );
+    }
+}
+
+#[cfg(test)]
+mod speech_tests {
+    use super::*;
+
+    #[test]
+    fn songs_duck_only_while_speaking() {
+        assert_eq!(song_gain(100, false), 1.0);
+        assert_eq!(song_gain(100, true), DUCK);
+        assert_eq!(song_gain(40, true), 0.4 * DUCK);
+        assert_eq!(song_gain(500, false), 2.0);
+        assert_eq!((speech_gain(10), speech_gain(60), speech_gain(200)), (0.35, 0.6, 1.0));
+    }
+
+    /// 말하다 죽어도 노래가 낮은 채로 남지 않는다.
+    #[test]
+    fn the_speaking_mark_is_always_cleared() {
+        let coordinator = Coordinator::new(Arc::default());
+        let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            coordinator.speaking.lock().unwrap().insert(1);
+            let _speaking = Speaking(&coordinator, 1);
+            assert!(coordinator.is_speaking(1) && !coordinator.is_speaking(2));
+            panic!("말하다 죽음(시험)");
+        }));
+        assert!(died.is_err());
+        assert!(!coordinator.is_speaking(1));
     }
 }

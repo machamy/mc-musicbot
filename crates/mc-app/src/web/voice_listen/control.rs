@@ -33,14 +33,18 @@ impl Hub {
         let done = |why: &str| json!({ "kind": "done", "why": why });
         let hint = |why: &str| json!({ "kind": "hint", "why": why });
         // (기록, 알림 그림, 알림 글, 활동 기록에 남길 값)
+        // 채팅 글이 길면 말은 따로 짧게 한다(`said`). 없으면 채팅 글을 줄여 읽는다.
+        let mut said: Option<String> = None;
         let (result, icon, text, after): (Value, &str, String, Option<String>) = match kind {
             Intent::NowPlaying => {
                 let position = app.coordinator.current_position(guild_id).await;
                 let text = now_text(&state, position);
+                said = state.current_item.as_ref().map(|item| said_title("지금 곡은", item));
                 (answer(&text, state.current_item.as_ref()), "🎶", text, None)
             }
             Intent::NextUp => {
                 let (text, item) = next_text(&state);
+                said = item.map(|item| said_title("다음 곡은", item));
                 (answer(&text, item), "⏭", text, None)
             }
             Intent::Stop => match &state.current_item {
@@ -55,6 +59,7 @@ impl Hub {
                 Some(item) => {
                     app.player.pause(guild_id).await;
                     app.coordinator.apply_pause(guild_id, true).await;
+                    said = Some("멈췄어요.".into());
                     let text = format!(
                         "일시정지했어요: {} (대기열은 그대로예요. 「다시 틀어줘」로 이어 틀어요)",
                         item.track.display_title()
@@ -67,6 +72,7 @@ impl Hub {
                 Ok(()) => {
                     let now = app.player.resume(guild_id).await;
                     app.coordinator.apply_pause(guild_id, false).await;
+                    said = Some("이어서 틀게요.".into());
                     // 곡을 다시 받아야 하면 오래 걸릴 수 있다 — 다음 말을 막지 않게 따로 맞춘다.
                     let synced = app.clone();
                     tokio::spawn(async move {
@@ -87,6 +93,7 @@ impl Hub {
                     Ok(target) => {
                         let level = app.player.set_volume(guild_id, target).await.effective_volume;
                         app.coordinator.apply_volume(guild_id, level).await;
+                        said = Some(format!("볼륨 {level}퍼센트로 바꿨어요."));
                         let text = format!(
                             "볼륨 {}% → **{level}%** (모두에게 적용돼요)",
                             state.effective_volume
@@ -109,6 +116,7 @@ impl Hub {
             );
             crate::web::remote::broadcast_playback(&self.state, guild_id, false).await;
         }
+        self.say(guild_id, job.channel_id, &said.unwrap_or_else(|| text.clone()));
         self.reply(job, result, icon, &text).await;
     }
 
@@ -143,6 +151,11 @@ fn answer(text: &str, item: Option<&QueueItem>) -> Value {
     };
     value["why"] = json!(text.replace("**", ""));
     value
+}
+
+/// 물은 곡을 말로 — 「지금 곡은, 밤편지.」
+fn said_title(lead: &str, item: &QueueItem) -> String {
+    format!("{lead}, {}.", speak::spoken_title(item.track.display_title()))
 }
 
 /// 「이어 틀기」를 해도 되나. 이미 나오고 있으면 아무것도 바꾸지 않는다.
