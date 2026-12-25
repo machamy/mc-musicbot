@@ -21,6 +21,7 @@
 //! 길이·음량 VAD(`segmenter`) → 사람당 분당 12회·서버당 대기 2개·4초 지난 발화 버리기 →
 //! 받아쓰기는 한 번에 하나. 받아쓴 글·녹음은 저장하지 않는다(로그에는 길이·시간·결과 종류만).
 
+mod control;
 mod debug_log;
 pub mod history;
 pub mod intent;
@@ -814,8 +815,14 @@ impl Hub {
         session.inner.lock().unwrap().counters.woke += 1;
         let intent_name = match &kind {
             intent::Intent::Play(_) => "play",
+            intent::Intent::PlayNow(_) => "play_now",
             intent::Intent::AskTitle => "ask_title",
-            intent::Intent::Stop => "stop",
+            // 음성으로 멈추기는 늘 일시정지다. 예전 기록의 "stop"은 안내만 하던 때.
+            intent::Intent::Stop => "pause",
+            intent::Intent::Resume => "resume",
+            intent::Intent::NowPlaying => "now_playing",
+            intent::Intent::NextUp => "next_up",
+            intent::Intent::Volume(_) => "volume",
             intent::Intent::Skip => "skip",
             intent::Intent::NotCommand => "not_command",
         };
@@ -844,18 +851,13 @@ impl Hub {
                 result.engine(),
                 result.ms,
                 started.elapsed().as_millis(),
-                match &kind {
-                    intent::Intent::Play(_) => "play",
-                    intent::Intent::AskTitle => "ask_title",
-                    intent::Intent::Stop => "stop",
-                    intent::Intent::Skip => "skip",
-                    intent::Intent::NotCommand => "not_command",
-                }
+                intent_name,
             ),
         );
+        let now = matches!(kind, intent::Intent::PlayNow(_));
         match kind {
             // AI 곡 추론에는 호출어 뒤 요청 부분만 넘긴다 — 호출어 앞 대화는 밖으로 안 나간다
-            intent::Intent::Play(query) => {
+            intent::Intent::Play(query) | intent::Intent::PlayNow(query) => {
                 let heard = decision.rest.unwrap_or_default();
                 let (alt, weak) = match decision.span {
                     Some((head, tail)) => self.retitle(&meta, &pcm, head, tail).await,
@@ -865,7 +867,7 @@ impl Hub {
                 // 다시 받아쓰기는 AI 에 힌트(title_alt)로만 준다 — 검색어는 첫 받아쓰기 그대로.
                 // 곡명 자리를 잘못 잘라 호출어까지 일본어로 읽으면(「えーうまっこーって僕のことと」, 2026-12-17)
                 // 그 글이 검색어가 되어 엉뚱한 곡을 담았다.
-                self.play(&session, &meta, query, &heard, alt, weak).await
+                self.play(&session, &meta, query, &heard, alt, weak, now).await
             }
             intent::Intent::AskTitle => {
                 let wake = session
@@ -886,15 +888,11 @@ impl Hub {
                 )
                 .await;
             }
-            intent::Intent::Stop => {
-                meta.set("result", serde_json::json!({ "kind": "hint", "why": "멈추기는 음성으로 못 해요" }));
-                self.notice_user(
-                    &session,
-                    &meta,
-                    "멈추기는 아직 음성으로 못 해요. 리모컨이나 디스코드 명령을 써 주세요. (넘기기는 「헤이 음악봇 넘겨줘」)",
-                )
-                .await;
-            }
+            intent::Intent::Stop
+            | intent::Intent::Resume
+            | intent::Intent::NowPlaying
+            | intent::Intent::NextUp
+            | intent::Intent::Volume(_) => self.control(&session, &meta, kind).await,
             intent::Intent::Skip => self.skip(&session, &meta).await,
             intent::Intent::NotCommand => {}
         }
@@ -912,34 +910,71 @@ impl Hub {
     }
 
     /// 「헤이 음악봇 넘겨줘」 — 디스코드 `/스킵`과 같은 길(`player.skip` → `settle_manual_skip`).
-    /// 말한 사람은 이미 봇과 같은 채널에 있고 음성 곡 담기 권한이 있다(틱에서 거름) — `/스킵`이 보는 것과 같다.
+    /// 말한 사람은 이미 봇과 같은 채널에 있고 음성 곡 담기 권한이 있다(틱에서 거름). 거기에 명령 그룹 끄기·
+    /// 넘기기 권한 규칙을 보고, 투표로 넘기는 서버면 리모컨과 같은 투표에 한 표를 던진다.
     /// 두 사람이 동시에 말해 두 곡이 넘어가지 않게, 서버마다 [`SKIP_COOLDOWN`] 안의 두 번째 넘기기는 버린다.
     async fn skip(self: &Arc<Self>, session: &Arc<Session>, job: &JobMeta) {
         if !self.still_valid(session, job) {
             session.inner.lock().unwrap().counters.dropped_cancelled += 1;
             return;
         }
+        // 막 넘어간 곡을 겨냥한 말일 수 있다. 투표만 한 것은 넘긴 게 아니라 여기 걸리지 않는다.
+        if session
+            .inner
+            .lock()
+            .unwrap()
+            .last_skip
+            .is_some_and(|at| at.elapsed() < SKIP_COOLDOWN)
         {
-            let mut inner = session.inner.lock().unwrap();
-            if inner
-                .last_skip
-                .is_some_and(|at| at.elapsed() < SKIP_COOLDOWN)
-            {
-                job.set("result", serde_json::json!({ "kind": "dropped", "why": "방금 다른 넘기기가 있었어요" }));
-                return;
-            }
-            inner.last_skip = Some(Instant::now());
+            job.set("result", serde_json::json!({ "kind": "dropped", "why": "방금 다른 넘기기가 있었어요" }));
+            return;
+        }
+        let host = AppVoiceHost { state: self.state.clone() };
+        if let Err(error) = host.control_access(job.guild_id, job.user_id, "skip") {
+            return self.refuse(session, job, &error.message()).await;
         }
         let app = &self.state.app;
         let before = app.player.get_state(job.guild_id).await;
+        let settings = app.remote.load_guild_settings(job.guild_id);
+        let vote = super::remote::vote_to_skip(
+            &self.state,
+            job.guild_id,
+            job.user_id,
+            host.is_manager(job.guild_id, job.user_id),
+            &settings,
+            &before,
+            false,
+        );
         let Some(current) = before.current_item else {
             job.set("result", serde_json::json!({ "kind": "hint", "why": "넘길 곡이 없어요" }));
             self.notice_user(session, job, "지금 넘길 곡이 없어요.").await;
             return;
         };
+        let by_votes = match vote {
+            super::remote::SkipVote::Now { by_votes } => by_votes,
+            super::remote::SkipVote::Waiting { vote, .. } => {
+                let text = format!("넘기기에 한 표 — {}/{}표예요.", vote["have"], vote["need"]);
+                return self.reply(job, serde_json::json!({ "kind": "done", "why": text }), "🗳", &text).await;
+            }
+        };
+        // 판정한 그 곡만 넘긴다 — 그사이 끝났거나 누가 넘겼으면 다음 곡은 건드리지 않는다.
+        if !app.player.skip_item(job.guild_id, &current.id).await {
+            job.set("result", serde_json::json!({ "kind": "dropped", "why": "그 곡은 이미 지나갔어요" }));
+            return;
+        }
+        session.inner.lock().unwrap().last_skip = Some(Instant::now());
         job.set("result", track_result("skipped", &current.track));
-        app.player.skip(job.guild_id).await;
         crate::commands::handlers::settle_manual_skip(app, job.guild_id).await;
+        let name = host.display_name_of(job.guild_id, job.user_id);
+        match by_votes {
+            Some(agreed) => {
+                super::remote::audit_vote_skip(&self.state, job.guild_id, job.user_id, &name, agreed)
+            }
+            None => super::remote::audit_ok_as(
+                &self.state, job.guild_id, job.user_id, &name, "playback.skip", None, Some("voice"),
+            ),
+        }
+        super::remote::broadcast_playback(&self.state, job.guild_id, true).await;
         app.log.info(
             "VoiceListen",
             &format!("Direct voice skip in guild {}.", job.guild_id),
@@ -1041,6 +1076,7 @@ impl Hub {
         heard: &str,
         title_alt: Option<String>,
         title_weak: Option<String>,
+        now: bool,
     ) {
         // 받아쓰는 사이 끄기·권한 철회·퇴장·채널 이동이 있었으면 담지 않는다.
         // (검색·합류하는 사이 바뀐 것은 `handle_request_live` 가 담기 직전 잠금 안에서 이 세션의
@@ -1078,6 +1114,7 @@ impl Hub {
             can_ask: false,
             exact: false,
             direct: true,
+            now,
         };
         let live = {
             let hub = self.clone();
@@ -1116,6 +1153,11 @@ impl Hub {
                     Some(item) => track_result("queued", &item.track),
                     None => serde_json::json!({ "kind": "queued", "title": queued.title }),
                 };
+                if queued.now {
+                    queued_json["now"] = serde_json::json!(true);
+                    // 거의 같이 들린 「넘겨줘」가 방금 튼 곡을 넘기지 않게
+                    session.inner.lock().unwrap().last_skip = Some(Instant::now());
+                }
                 queued_json["note"] = serde_json::json!(queued.note);
                 queued_json["position"] = serde_json::json!(queued.queue_position);
                 job.set("result", queued_json);
@@ -1128,7 +1170,7 @@ impl Hub {
                     &state.app,
                     job.guild_id,
                     job.channel_id,
-                    &queued_notice(job.user_id, &queued.title, &said, queued.note.as_deref()),
+                    &queued_notice(job.user_id, &queued.title, &said, queued.note.as_deref(), queued.now),
                 )
                 .await;
                 job.note_notice(sent);
@@ -1368,11 +1410,13 @@ fn track_result(kind: &str, track: &crate::models::TrackRef) -> serde_json::Valu
 }
 
 /// 「🎵 @사람 음성으로 담았어요: 곡명 (들은 말 「…」)」 — 들은 말과 고른 곡을 나란히 본다.
-fn queued_notice(user_id: u64, title: &str, said: &str, note: Option<&str>) -> String {
+fn queued_notice(user_id: u64, title: &str, said: &str, note: Option<&str>, now: bool) -> String {
     let note = note
         .map(|n| format!(" · {}", clip_said(n)))
         .unwrap_or_default();
-    format!("🎵 <@{user_id}> 음성으로 담았어요: **{title}** (들은 말 「{said}」{note})")
+    let done = if now { "⏯ <@{id}> 음성으로 바로 틀어요" } else { "🎵 <@{id}> 음성으로 담았어요" }
+        .replace("{id}", &user_id.to_string());
+    format!("{done}: **{title}** (들은 말 「{said}」{note})")
 }
 
 /// 「🔎 @사람 못 찾았어요: 「들은 말」 — 까닭」
@@ -1497,11 +1541,15 @@ mod tests {
     #[test]
     fn chat_notices() {
         assert_eq!(
-            queued_notice(7, "僕のこと", "복구노코토", None),
+            queued_notice(7, "僕のこと", "복구노코토", None, false),
             "🎵 <@7> 음성으로 담았어요: **僕のこと** (들은 말 「복구노코토」)"
         );
-        assert!(queued_notice(7, "アイドル", "신나는 노래", Some("신나는 노래로 골랐어"))
+        assert!(queued_notice(7, "アイドル", "신나는 노래", Some("신나는 노래로 골랐어"), false)
             .ends_with("(들은 말 「신나는 노래」 · 신나는 노래로 골랐어)"));
+        assert_eq!(
+            queued_notice(7, "밤편지", "밤편지", None, true),
+            "⏯ <@7> 음성으로 바로 틀어요: **밤편지** (들은 말 「밤편지」)"
+        );
         assert_eq!(
             not_found_notice(7, "복구노코토", "그 곡을 못 찾았어요."),
             "🔎 <@7> 못 찾았어요: 「복구노코토」 — 그 곡을 못 찾았어요."

@@ -2833,7 +2833,7 @@ function voiceRequestCard() {
       }, S.voiceMigrating ? '옮기는 중…' : '지금 옮기기')));
   }
   card.append(h('div', { class: 'warnbox warnbox--info' }, h('span', null, 'ℹ'),
-    h('span', null, '음성으로 담아도 위의 「곡 검색·신청」 권한과 정지·대기열 한도는 똑같이 걸려요.')));
+    h('span', null, '음성으로 담아도 위의 「곡 검색·신청」 권한과 정지·대기열 한도는 똑같이 걸려요. 멈추기·넘기기·볼륨도 각각의 권한, 투표 넘기기, 디스코드 명령 끄기를 그대로 따라요.')));
 
   // AI 곡 알아듣기 — 받아쓰기가 깨져도(「보쿠노코토」 → 僕のこと) 실제 곡을 추론해 담는다.
   card.append(fieldShell('voiceSmartSearch', 'AI로 곡 알아듣기',
@@ -2993,7 +2993,7 @@ function voiceListenBlock(busy) {
     h('p', { class: 'vacl__label' }, '「헤이 음악봇」 받기'),
     voiceRadios('listen', '「헤이 음악봇」 받기', [
       { value: 'off', label: '끄기', tip: '음악봇도 음성 비서도 음성으로 곡을 담지 않아요' },
-      { value: 'on', label: '켜기', tip: '허용된 사람이 「헤이 음악봇 ○○ 틀어줘」로 곡을 담아요' },
+      { value: 'on', label: '켜기', tip: '허용된 사람이 「헤이 음악봇 ○○ 틀어줘」로 곡을 담고, 멈추기·넘기기·볼륨도 말로 해요' },
     ], draft.enabled ? 'on' : 'off',
     (value) => { const next = voiceListenDraft(); next.enabled = value === 'on'; setVoiceListen(next); }, off),
     h('p', { class: 'fld__desc vacl__desc' }, draft.enabled
@@ -5187,7 +5187,7 @@ const VREQ_FILTERS = [
   { value: 'skipped', label: '⏭ 넘김' },
   { value: 'near', label: '👂 안 잡힘' },
 ];
-const VREQ_INTENT = { play: '곡 담기', skip: '넘기기', stop: '멈추기', ask_title: '곡명 없이 부름', not_command: '명령 아님' };
+const VREQ_INTENT = { play: '곡 담기', play_now: '바로 틀기', skip: '넘기기', stop: '멈추기', pause: '일시정지', resume: '이어 틀기', volume: '볼륨', now_playing: '지금 곡 묻기', next_up: '다음 곡 묻기', ask_title: '곡명 없이 부름', not_command: '명령 아님' };
 const VREQ_PLAN_KIND = { song: '곡을 말함', recommend: '추천 요청', unclear: '무엇인지 모름' };
 const VREQ_CONF = { high: '확신 높음', medium: '확신 보통', low: '확신 낮음' };
 
@@ -5375,7 +5375,7 @@ function voiceThinking(entry) {
   const ai = entry.ai;
   if (ai) steps.push(...vreqAiSteps(ai));
   const took = vreqSecs((entry.sttMs || 0) + (entry.handleMs || 0));
-  const head = entry.intent === 'play' && ai && ai.mode === 'ai'
+  const head = (entry.intent === 'play' || entry.intent === 'play_now') && ai && ai.mode === 'ai'
     ? `생각했어요 · ${took}`
     : `처리 과정 · ${took}`;
   return vreqThink(entry, steps, head);
@@ -5451,7 +5451,7 @@ function vreqFmtLen(seconds) {
 
 function voiceReply(entry) {
   const result = entry.result || {};
-  if (result.kind === 'queued' || result.kind === 'skipped') {
+  if (result.kind === 'queued' || result.kind === 'skipped' || (result.kind === 'answer' && result.title)) {
     const thumb = result.youtubeId
       ? h('img', {
         class: 'vreq__thumb', loading: 'lazy', alt: '', src: `https://i.ytimg.com/vi/${encodeURIComponent(result.youtubeId)}/mqdefault.jpg`,
@@ -5462,16 +5462,20 @@ function voiceReply(entry) {
       ? h('a', { class: 'vreq__title', href: result.url, target: '_blank', rel: 'noopener noreferrer' }, result.title || '제목 없음')
       : h('span', { class: 'vreq__title' }, result.title || '제목 없음');
     const sub = [
-      result.kind === 'queued' ? (result.position ? `대기열 ${result.position}번째` : '대기열에 담음') : '이 곡을 넘겼어요',
-      vreqFmtLen(result.seconds),
+      result.kind === 'answer' ? result.why : result.now ? '대기열은 그대로 두고 이 곡으로 넘어갔어요' : result.kind === 'queued' ? (result.position ? `대기열 ${result.position}번째` : '대기열에 담음') : '이 곡을 넘겼어요',
+      result.kind === 'answer' ? null : vreqFmtLen(result.seconds),
       result.note || null,
     ].filter(Boolean).join(' · ');
     return h('div', null,
-      h('p', { class: 'vreq__lead' }, result.kind === 'queued' ? '🎵 담았어요' : '⏭ 넘겼어요'),
+      h('p', { class: 'vreq__lead' }, result.kind === 'answer' ? '💬 알려 줬어요' : result.now ? '⏯ 바로 틀었어요' : result.kind === 'queued' ? '🎵 담았어요' : '⏭ 넘겼어요'),
       h('div', { class: 'vreq__card' }, thumb, h('div', { class: 'vreq__cardtext' }, title, h('span', { class: 'vreq__sub' }, sub))));
   }
   if (result.kind === 'not_found') {
     return h('div', null, h('p', { class: 'vreq__lead' }, '🔎 못 찾았어요'), h('p', { class: 'vreq__why' }, result.why || ''));
+  }
+  if (result.kind === 'answer' || result.kind === 'done' || result.kind === 'denied') {
+    const lead = { answer: '💬 알려 줬어요', done: '🎛 했어요', denied: '🚫 할 수 없었어요' }[result.kind];
+    return h('div', null, h('p', { class: 'vreq__lead' }, lead), h('p', { class: 'vreq__why' }, result.why || ''));
   }
   if (result.kind === 'hint') {
     return h('div', null, h('p', { class: 'vreq__lead' }, '💡 안내했어요'), h('p', { class: 'vreq__why' }, result.why || ''));

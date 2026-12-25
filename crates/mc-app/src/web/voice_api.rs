@@ -168,6 +168,8 @@ pub struct PlayRequest {
     pub exact: bool,
     /// 음악봇 직접 듣기에서 온 요청 — 받아쓴 말을 로그에 남기지 않는다. 본문으로는 받지 않는다.
     pub direct: bool,
+    /// 「바로 틀어줘」(직접 듣기만) — 찾은 곡을 지금 곡 자리에 넣는다. 대기열은 그대로. 본문으로는 받지 않는다.
+    pub now: bool,
 }
 
 /// 요청이 들어온 길. 판정은 같고, 「기다리는 사이 바뀐 것」을 볼 때만 다르다
@@ -355,6 +357,7 @@ fn parse_request(body: &[u8]) -> Result<PlayRequest, VoiceError> {
         can_ask: flag("can_ask"),
         exact: flag("exact"),
         direct: false,
+        now: false,
     })
 }
 
@@ -529,6 +532,8 @@ pub struct Queued {
     pub joined: bool,
     /// AI 가 추천으로 골랐을 때 대답에 붙일 말(「신나는 노래로 골랐어」).
     pub note: Option<String>,
+    /// 지금 곡 자리에 바로 넣었다(「바로 틀어줘」).
+    pub now: bool,
 }
 
 // ───────────────────────── 문지기 ─────────────────────────
@@ -869,11 +874,17 @@ pub trait VoiceHost: Send + Sync {
     }
     /// 합류 **전에** 보는 판정 — 차단·길이와, 잠금 없이 읽은 대기열로 본 중복·한도.
     /// 담을 수 없는 곡 때문에 봇이 괜히 들어오는 일을 막는다. 확정은 [`Self::enqueue`] 가 한다.
+    /// 「바로 틀어줘」로 지금 곡을 끊어도 되나 — 명령 그룹·넘기기 권한·투표 규칙. 검색 전에 한 번,
+    /// 담기 직전에(`enqueue`) 한 번 더 본다.
+    fn may_cut(&self, _guild_id: u64, _user_id: u64) -> BoxFuture<'_, Result<(), VoiceError>> {
+        Box::pin(async { Ok(()) })
+    }
     fn precheck<'a>(
         &'a self,
         guild_id: u64,
         user_id: u64,
         track: &'a TrackRef,
+        now: bool,
     ) -> BoxFuture<'a, Result<(), VoiceError>>;
     /// 요청자 채널에 실제로 들어가고(시간 제한), 들어간 것을 확인한 뒤 그 채널로 묶는다.
     /// 확인하지 못하면 `JoinFailed` 이고 아무것도 남기지 않는다.
@@ -886,6 +897,7 @@ pub trait VoiceHost: Send + Sync {
         guild_id: u64,
         user_id: u64,
         track: TrackRef,
+        now: bool,
     ) -> BoxFuture<'_, Result<Queued, VoiceError>>;
     /// 재생 맞추기·대기열 방송·알림. **기다리지 않는다** — 다운로드가 응답을 붙잡지 않게.
     fn after_enqueue(&self, guild_id: u64, user_id: u64, queued: &Queued);
@@ -1004,7 +1016,9 @@ pub async fn handle_request_live(
         return Err(VoiceError::Cancelled);
     }
     // 다른 길이 방금 같은 말을 받았으면 여기서 끝(속도 제한보다 먼저 — 이쪽이 더 정확한 답이다).
-    let claim = policy.claim_recent(guild_id, user_id, origin, &request.query, now)?;
+    // 「밤편지 틀어줘」 뒤의 「밤편지 바로 틀어줘」는 다시 보낸 요청이 아니라 다른 부탁이다.
+    let claimed = if request.now { format!("바로 {}", request.query) } else { request.query.clone() };
+    let claim = policy.claim_recent(guild_id, user_id, origin, &claimed, now)?;
     let result = admit(policy, host, legacy, &request, origin, now, live).await;
     match &result {
         Ok(_) => {}
@@ -1094,6 +1108,9 @@ async fn admit(
     }
     plan_join(bot_before, request.voice_channel_id)?;
     host.check_access(guild_id, user_id)?;
+    if request.now {
+        host.may_cut(guild_id, user_id).await?;
+    }
     reject_collection(&request.query)?;
     let resolved = match host.resolve(request).await? {
         crate::song_infer::Resolved::LongOnly { track } if host.too_long(guild_id, &track) => {
@@ -1111,7 +1128,7 @@ async fn admit(
         policy.note_asked(guild_id, user_id, origin, now);
     }
     let (track, note) = settled?;
-    host.precheck(guild_id, user_id, &track).await?;
+    host.precheck(guild_id, user_id, &track, request.now).await?;
 
     let lock = policy.guild_lock(guild_id);
     let held = lock.lock().await;
@@ -1133,7 +1150,7 @@ async fn admit(
         }
         return Err(error);
     }
-    let mut queued = match host.enqueue(guild_id, user_id, track).await {
+    let mut queued = match host.enqueue(guild_id, user_id, track, request.now).await {
         Ok(queued) => queued,
         Err(error) => {
             // 들어오자마자 담을 곡이 없어졌다(잠금 밖에서 다른 길로 같은 곡이 들어온 경우).
@@ -1149,6 +1166,43 @@ async fn admit(
     queued.note = note;
     host.after_enqueue(guild_id, user_id, &queued);
     Ok(queued)
+}
+
+/// 담기 한도 판정. 「바로」면 이미 대기열에 있는 곡도 된다 — 새로 담지 않고 그 항목을 올린다.
+fn admission(
+    track: &TrackRef,
+    player: &crate::models::GuildPlayerState,
+    user_id: u64,
+    settings: &crate::remote::RemoteGuildSettings,
+    now: bool,
+) -> Result<(), VoiceError> {
+    let key = track.cache_key();
+    if now && player.upcoming.iter().any(|item| item.track.cache_key() == key) {
+        return Ok(());
+    }
+    super::remote::queue_admission(track, player, user_id, settings).map_err(queue_error)
+}
+
+/// 음성 조작 하나에 걸리는 서버 규칙 — 디스코드 명령 그룹(껐으면 그만)과 리모컨 권한 규칙.
+/// `rule` 이 `None` 이면 그룹만 본다(보여 주기만 하는 명령).
+fn control_rule(
+    settings: &crate::remote::RemoteGuildSettings,
+    member: &super::remote::MemberContext,
+    canonical: &str,
+    rule: Option<(&str, crate::remote::PermissionRule)>,
+) -> Result<(), String> {
+    if let Some(group) = crate::commands::handlers::command_group_block(settings, canonical) {
+        return Err(format!(
+            "이 서버는 「{}」 명령을 꺼 뒀어요. 음성으로도 할 수 없어요.",
+            group.label
+        ));
+    }
+    match rule {
+        Some((key, rule)) if !super::remote::permission_allowed(key, rule, settings, member) => {
+            Err("이 서버에서 그걸 할 권한이 없어요.".into())
+        }
+        _ => Ok(()),
+    }
 }
 
 /// `POST /internal/voice/config` 판정 — 서명 확인 뒤 비서 봇을 기억하고 서버별 설정을 돌려준다.
@@ -1232,6 +1286,121 @@ impl AppVoiceHost {
             Some(track.display_title()),
             reason,
         );
+    }
+
+    /// 음성 조작(멈추기·이어 틀기·볼륨·넘기기·묻기) 권한 — 같은 이름의 디스코드 명령 `canonical` 을 끈 서버,
+    /// 리모컨 권한 규칙, 승인·정지를 모두 본다. 설정은 부를 때마다 새로 읽는다.
+    pub(super) fn control_access(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        canonical: &str,
+    ) -> Result<(), VoiceError> {
+        let settings = self.state.app.remote.load_guild_settings(guild_id);
+        let rule = match canonical {
+            "pause" | "resume" => Some(("playback", settings.playback_rule)),
+            "skip" => Some(("skip", settings.skip_rule)),
+            "volume" => Some(("volume", settings.volume_rule)),
+            _ => None,
+        };
+        self.check_approved(guild_id, user_id)?;
+        if rule.is_some() {
+            self.check_not_suspended(guild_id, user_id)?;
+        }
+        let (member, _) = self.member_context(guild_id, user_id, &settings);
+        control_rule(&settings, &member, canonical, rule).map_err(VoiceError::Forbidden)
+    }
+
+    /// 관리자·봇 주인인가(투표 없이 넘긴다).
+    pub(super) fn is_manager(&self, guild_id: u64, user_id: u64) -> bool {
+        let settings = self.state.app.remote.load_guild_settings(guild_id);
+        self.member_context(guild_id, user_id, &settings).0.is_admin
+    }
+
+    /// 「바로 틀어줘」로 `player` 의 지금 곡을 끊어도 되나.
+    fn cut_check(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        player: &crate::models::GuildPlayerState,
+    ) -> Result<(), VoiceError> {
+        let settings = self.state.app.remote.load_guild_settings(guild_id);
+        let (member, _) = self.member_context(guild_id, user_id, &settings);
+        control_rule(&settings, &member, "playnow", None).map_err(VoiceError::Forbidden)?;
+        let Some(current) = player.current_item.as_ref() else {
+            return Ok(());
+        };
+        let denied = |_| {
+            VoiceError::Forbidden(
+                "지금 곡을 끊을 권한이 없어요. 「○○ 틀어줘」라고 하면 대기열에 담아요.".into(),
+            )
+        };
+        // 그룹은 위에서 `/바로재생` 으로 봤다. 여기서는 넘기기 규칙만(멈춰 둔 곡이면 재생 규칙도).
+        control_rule(&settings, &member, "playnow", Some(("skip", settings.skip_rule)))
+            .map_err(denied)?;
+        if player.is_paused {
+            control_rule(&settings, &member, "playnow", Some(("playback", settings.playback_rule)))
+                .map_err(denied)?;
+        }
+        if !super::remote::may_cut_alone(
+            &self.state,
+            guild_id,
+            user_id,
+            member.is_admin,
+            &settings,
+            Some(current),
+        ) {
+            return Err(VoiceError::Forbidden(
+                "이 서버는 투표로 곡을 넘겨서 지금 곡을 바로 끊을 수 없어요. 「○○ 틀어줘」라고 하면 대기열에 담아요."
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_approved(&self, guild_id: u64, user_id: u64) -> Result<(), VoiceError> {
+        if !super::remote::bot_in_guild(&self.state, guild_id) {
+            return Err(VoiceError::GuildUnavailable("봇이 이 Discord 서버에 없어요.".into()));
+        }
+        if !super::remote::is_owner_user(&self.state, user_id) {
+            let approval = self
+                .state
+                .app
+                .remote
+                .guild_approval(guild_id)
+                .map(|row| row.status)
+                .unwrap_or_default();
+            if !approval.is_usable() {
+                return Err(VoiceError::GuildUnavailable(approval.reason().into()));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_not_suspended(&self, guild_id: u64, user_id: u64) -> Result<(), VoiceError> {
+        use crate::remote::SuspensionScope;
+        match self
+            .state
+            .app
+            .remote
+            .active_suspensions(guild_id, user_id)
+            .into_iter()
+            .find(|item| matches!(item.scope, SuspensionScope::Queue | SuspensionScope::All))
+        {
+            Some(hit) => Err(VoiceError::Suspended(format!(
+                "{} 정지 중이에요.{}",
+                hit.scope.label(),
+                hit.reason
+                    .as_deref()
+                    .map(|reason| format!(" 사유: {reason}"))
+                    .unwrap_or_default()
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    pub(super) fn display_name_of(&self, guild_id: u64, user_id: u64) -> String {
+        self.display_name(guild_id, user_id)
     }
 
     /// 서버 관리자 판정 — 리모컨 멤버 목록과 같은 식(소유자·ADMINISTRATOR·MANAGE_GUILD·관리자 역할).
@@ -1354,36 +1523,9 @@ impl VoiceHost for AppVoiceHost {
     }
 
     fn check_access(&self, guild_id: u64, user_id: u64) -> Result<(), VoiceError> {
-        use crate::remote::SuspensionScope;
+        self.check_approved(guild_id, user_id)?;
+        self.check_not_suspended(guild_id, user_id)?;
         let app = &self.state.app;
-        if !super::remote::bot_in_guild(&self.state, guild_id) {
-            return Err(VoiceError::GuildUnavailable("봇이 이 Discord 서버에 없어요.".into()));
-        }
-        if !super::remote::is_owner_user(&self.state, user_id) {
-            let approval = app
-                .remote
-                .guild_approval(guild_id)
-                .map(|row| row.status)
-                .unwrap_or_default();
-            if !approval.is_usable() {
-                return Err(VoiceError::GuildUnavailable(approval.reason().into()));
-            }
-        }
-        if let Some(hit) = app
-            .remote
-            .active_suspensions(guild_id, user_id)
-            .into_iter()
-            .find(|item| matches!(item.scope, SuspensionScope::Queue | SuspensionScope::All))
-        {
-            return Err(VoiceError::Suspended(format!(
-                "{} 정지 중이에요.{}",
-                hit.scope.label(),
-                hit.reason
-                    .as_deref()
-                    .map(|reason| format!(" 사유: {reason}"))
-                    .unwrap_or_default()
-            )));
-        }
         let settings = app.remote.load_guild_settings(guild_id);
         let (member, roles_known) = self.member_context(guild_id, user_id, &settings);
         let rule = settings.search_rule;
@@ -1395,6 +1537,13 @@ impl VoiceHost for AppVoiceHost {
         } else {
             "이 서버에서 대기열에 곡을 담을 권한이 없어요.".into()
         }))
+    }
+
+    fn may_cut(&self, guild_id: u64, user_id: u64) -> BoxFuture<'_, Result<(), VoiceError>> {
+        Box::pin(async move {
+            let player = self.state.app.player.get_state(guild_id).await;
+            self.cut_check(guild_id, user_id, &player)
+        })
     }
 
     fn resolve<'a>(
@@ -1421,6 +1570,7 @@ impl VoiceHost for AppVoiceHost {
         guild_id: u64,
         user_id: u64,
         track: &'a TrackRef,
+        now: bool,
     ) -> BoxFuture<'a, Result<(), VoiceError>> {
         Box::pin(async move {
             let app = &self.state.app;
@@ -1436,8 +1586,7 @@ impl VoiceHost for AppVoiceHost {
                 })
             } else {
                 let player = app.player.get_state(guild_id).await;
-                super::remote::queue_admission(track, &player, user_id, &settings)
-                    .map_err(queue_error)
+                admission(track, &player, user_id, &settings, now)
             };
             if let Err(error) = &verdict {
                 self.audit_reject(guild_id, user_id, track, error);
@@ -1526,6 +1675,7 @@ impl VoiceHost for AppVoiceHost {
         guild_id: u64,
         user_id: u64,
         track: TrackRef,
+        now: bool,
     ) -> BoxFuture<'_, Result<Queued, VoiceError>> {
         Box::pin(async move {
             let app = &self.state.app;
@@ -1538,14 +1688,24 @@ impl VoiceHost for AppVoiceHost {
             let item = QueueItem::new_user(track.clone(), name.clone(), Some(user_id));
             let item_id = item.id.clone();
             let title = item.track.display_title().to_string();
-            let queued = app
-                .player
-                .enqueue_checked(guild_id, item, |player| {
-                    super::remote::queue_admission(&track, player, user_id, &settings)
-                })
-                .await
-                .map_err(queue_error);
-            let queued = match queued {
+            let queued = if now {
+                app.player
+                    .cut_in(guild_id, item, |player, _| {
+                        // 검색하는 사이 곡이 바뀌었을 수 있다 — 지금 나오는 곡으로 다시 판정한다.
+                        self.cut_check(guild_id, user_id, player)?;
+                        admission(&track, player, user_id, &settings, true)
+                    })
+                    .await
+            } else {
+                app.player
+                    .enqueue_checked(guild_id, item, |player| {
+                        super::remote::queue_admission(&track, player, user_id, &settings)
+                    })
+                    .await
+                    .map(|state| (state, item_id))
+                    .map_err(queue_error)
+            };
+            let (queued, item_id) = match queued {
                 Ok(queued) => queued,
                 Err(error) => {
                     self.audit_reject(guild_id, user_id, &track, &error);
@@ -1557,7 +1717,7 @@ impl VoiceHost for AppVoiceHost {
                 guild_id,
                 user_id,
                 &name,
-                "queue.add",
+                if now { "playback.now" } else { "queue.add" },
                 Some(&title),
                 Some("voice"),
             );
@@ -1572,6 +1732,7 @@ impl VoiceHost for AppVoiceHost {
                 duration_seconds,
                 joined: false,
                 note: None,
+                now,
             })
         })
     }
@@ -1579,8 +1740,15 @@ impl VoiceHost for AppVoiceHost {
     fn after_enqueue(&self, guild_id: u64, user_id: u64, queued: &Queued) {
         let state = self.state.clone();
         let title = queued.title.clone();
+        let now = queued.now;
         tokio::spawn(async move {
             let app = state.app.clone();
+            if now {
+                // 넘기기와 같은 뒤처리 — 옛 곡 소리를 끊고 새 곡으로 맞춘다. 무엇을 틀었는지는 직접 듣기가 알린다.
+                crate::commands::handlers::settle_manual_skip(&app, guild_id).await;
+                super::remote::broadcast_playback(&state, guild_id, true).await;
+                return;
+            }
             super::remote::broadcast_queue(&state, guild_id).await;
             announce(&app, guild_id, user_id, &title).await;
             // 곡을 받는 동안(최대 수 분) 걸릴 수 있다. 응답은 이미 나갔다.
@@ -1912,6 +2080,8 @@ mod tests {
         during_join: Mutex<DuringSearch>,
         /// 지금 다시 읽은 예전 파일(`None` = 처음 받은 목록 그대로).
         fresh: Mutex<Option<Vec<u64>>>,
+        /// 「바로 틀어줘」를 이 말로 거절한다(명령 그룹·권한·투표).
+        no_cut: Option<String>,
     }
 
     impl FakeHost {
@@ -1933,6 +2103,7 @@ mod tests {
                 global_default: false,
                 during_join: Mutex::new(DuringSearch::Nothing),
                 fresh: Mutex::new(None),
+                no_cut: None,
             }
         }
     }
@@ -1967,6 +2138,14 @@ mod tests {
         }
         fn check_access(&self, _: u64, _: u64) -> Result<(), VoiceError> {
             Ok(())
+        }
+        fn may_cut(&self, _: u64, _: u64) -> BoxFuture<'_, Result<(), VoiceError>> {
+            Box::pin(async move {
+                match &self.no_cut {
+                    Some(why) => Err(VoiceError::Forbidden(why.clone())),
+                    None => Ok(()),
+                }
+            })
         }
         fn resolve<'a>(
             &'a self,
@@ -2010,6 +2189,7 @@ mod tests {
             _: u64,
             _: u64,
             _: &'a TrackRef,
+            _: bool,
         ) -> BoxFuture<'a, Result<(), VoiceError>> {
             Box::pin(async { Ok(()) })
         }
@@ -2041,6 +2221,7 @@ mod tests {
             _: u64,
             _: u64,
             track: TrackRef,
+            now: bool,
         ) -> BoxFuture<'_, Result<Queued, VoiceError>> {
             Box::pin(async move {
                 if let Some(error) = &self.enqueue_fails {
@@ -2055,6 +2236,7 @@ mod tests {
                     queue_position: Some(1),
                     joined: false,
                     note: None,
+                    now,
                 })
             })
         }
@@ -2682,6 +2864,7 @@ mod tests {
             can_ask: false,
             exact: false,
             direct: true,
+            now: false,
         };
         let legacy = legacy_users_in(&path, GUILD);
         assert!(
@@ -2745,6 +2928,93 @@ mod tests {
         assert_eq!(host.commits.load(Ordering::SeqCst), 0);
     }
 
+    /// 「바로 틀어줘」 — 찾은 곡만 지금 곡을 밀어낸다. 못 찾거나 막히면 아무것도 바꾸지 않는다.
+    #[tokio::test]
+    async fn play_now_cuts_in_only_with_a_found_song() {
+        let send = async |policy: &VoicePolicy, host: &FakeHost, query: &str, now: bool, at: Instant| {
+            let request = PlayRequest { now, ..direct_request(query, "pn") };
+            handle_request(policy, host, &[USER], request, Origin::Direct, at).await
+        };
+        let start = Instant::now();
+        let policy = VoicePolicy::default();
+        let host = FakeHost::new(Some(CHANNEL), Some(CHANNEL));
+        assert!(!send(&policy, &host, "밤편지", false, start).await.unwrap().now);
+        // 방금 담은 곡을 「바로」 틀어 달라는 말은 중복이 아니다
+        let later = start + Duration::from_secs(11);
+        assert!(send(&policy, &host, "밤편지", true, later).await.unwrap().now);
+
+        let host = FakeHost::new(Some(CHANNEL), Some(CHANNEL));
+        let missed = send(&VoicePolicy::default(), &host, "없는 곡", true, start).await;
+        assert!(matches!(missed, Err(VoiceError::NotFound(_))));
+        assert_eq!(host.commits.load(Ordering::SeqCst), 0);
+
+        let mut host = FakeHost::new(Some(CHANNEL), Some(CHANNEL));
+        host.no_cut = Some("투표".into());
+        let denied = send(&VoicePolicy::default(), &host, "밤편지", true, start).await;
+        assert_eq!(denied, Err(VoiceError::Forbidden("투표".into())));
+        assert_eq!(host.commits.load(Ordering::SeqCst), 0);
+        assert!(send(&VoicePolicy::default(), &host, "밤편지", false, start).await.is_ok(), "그냥 담기는 된다");
+    }
+
+    #[test]
+    fn body_cannot_ask_for_play_now() {
+        let body = body_with("r", "밤편지", json!({ "now": true }));
+        assert!(!parse_request(&body).unwrap().now);
+    }
+
+    #[test]
+    fn play_now_lifts_a_waiting_song() {
+        let settings = crate::remote::RemoteGuildSettings { max_queue_per_user: 1, ..Default::default() };
+        let item = |id: &str| QueueItem::new_user(track(id, None), "me".into(), Some(USER));
+        let player = GuildPlayerState {
+            current_item: Some(item("now")),
+            upcoming: vec![item("wait")],
+            ..Default::default()
+        };
+        let ask = |id: &str, now: bool| admission(&track(id, None), &player, USER, &settings, now);
+        assert_eq!(ask("wait", true), Ok(()));
+        assert_eq!(ask("wait", false), Err(VoiceError::Duplicate));
+        assert_eq!(ask("now", true), Err(VoiceError::Duplicate), "지금 나오는 곡");
+        assert_eq!(ask("new", true).unwrap_err().code(), "queue_full", "한도는 담기와 같다");
+    }
+
+    /// 음성 조작은 디스코드 명령 그룹과 리모컨 권한 규칙을 우회하지 못한다.
+    #[test]
+    fn controls_follow_command_groups_and_rules() {
+        use super::super::remote::MemberContext;
+        use crate::remote::PermissionRule;
+        let member = |is_admin: bool| MemberContext {
+            is_admin,
+            same_voice_channel: true,
+            bot_in_voice: true,
+            role_ids: vec![],
+        };
+        let mut settings = crate::remote::RemoteGuildSettings::default();
+        let playback = |s: &crate::remote::RemoteGuildSettings| Some(("playback", s.playback_rule));
+        assert!(control_rule(&settings, &member(false), "pause", playback(&settings)).is_ok());
+        for (group, commands) in [
+            ("playback", vec!["pause", "resume", "skip", "volume"]),
+            ("enqueue", vec!["playnow"]),
+            ("info", vec!["nowplaying", "queue"]),
+        ] {
+            settings.disabled_command_groups = vec![group.into()];
+            for command in commands {
+                // 디스코드와 같이 관리자도 막힌다
+                assert!(control_rule(&settings, &member(true), command, None).is_err(), "{command}");
+            }
+        }
+        settings.disabled_command_groups.clear();
+        for (rule, normal, admin) in [
+            (PermissionRule::SameVoiceChannel, true, true),
+            (PermissionRule::ConfiguredRole, false, true),
+            (PermissionRule::Administrator, false, true),
+            (PermissionRule::Disabled, false, false),
+        ] {
+            let check = |who| control_rule(&settings, &member(who), "skip", Some(("skip", rule))).is_ok();
+            assert_eq!((check(false), check(true)), (normal, admin), "{rule:?}");
+        }
+    }
+
     fn direct_request(query: &str, id: &str) -> PlayRequest {
         PlayRequest {
             guild_id: GUILD,
@@ -2759,6 +3029,7 @@ mod tests {
             can_ask: false,
             exact: false,
             direct: true,
+            now: false,
         }
     }
 
@@ -2777,6 +3048,7 @@ mod tests {
             *host.during_join.lock().unwrap() = during;
             let request = PlayRequest {
                 direct: false,
+        now: false,
                 ..direct_request("아이유 밤편지", "j1")
             };
             let result =
@@ -2839,6 +3111,7 @@ mod tests {
         let now = Instant::now();
         let relay = PlayRequest {
             direct: false,
+        now: false,
             can_ask: true,
             ..direct_request("애매한 곡", "a1")
         };
@@ -2957,6 +3230,7 @@ mod tests {
                 can_ask: false,
                 exact: false,
                 direct: origin == Origin::Direct,
+                now: false,
             };
             let result =
                 handle_request(&policy, &host, &[USER], request, origin, Instant::now()).await;
@@ -2982,6 +3256,7 @@ mod tests {
             can_ask: false,
             exact: false,
             direct: false,
+        now: false,
         };
         let host = FakeHost::new(Some(CHANNEL), None);
         let direct = handle_request(
@@ -3038,8 +3313,9 @@ mod tests {
                 g: u64,
                 u: u64,
                 t: &'a TrackRef,
+                now: bool,
             ) -> BoxFuture<'a, Result<(), VoiceError>> {
-                self.0.precheck(g, u, t)
+                self.0.precheck(g, u, t, now)
             }
             fn join(&self, g: u64, c: u64) -> BoxFuture<'_, Result<(), VoiceError>> {
                 self.0.join(g, c)
@@ -3052,8 +3328,9 @@ mod tests {
                 g: u64,
                 u: u64,
                 t: TrackRef,
+                now: bool,
             ) -> BoxFuture<'_, Result<Queued, VoiceError>> {
-                self.0.enqueue(g, u, t)
+                self.0.enqueue(g, u, t, now)
             }
             fn after_enqueue(&self, g: u64, u: u64, q: &Queued) {
                 self.0.after_enqueue(g, u, q)

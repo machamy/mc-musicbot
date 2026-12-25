@@ -5877,22 +5877,94 @@ fn resolve_skip(
     ctx: &AuthContext,
     player: &crate::models::GuildPlayerState,
 ) -> SkipDecision {
-    let guild_id = ctx.guild_id();
-    if !ctx.settings.vote_skip_enabled {
-        return SkipDecision::Immediate { by_votes: None };
+    match vote_to_skip(
+        state,
+        ctx.guild_id(),
+        ctx.user_id(),
+        ctx.tier.is_manager(),
+        &ctx.settings,
+        player,
+        // 리모컨 단추는 다시 누르면 취소다.
+        true,
+    ) {
+        SkipVote::Now { by_votes } => SkipDecision::Immediate { by_votes },
+        SkipVote::Waiting { mut vote, mine } => {
+            vote["mine"] = Value::Bool(mine);
+            SkipDecision::Pending(json_ok(json!({
+                "ok": true,
+                "skipped": false,
+                "vote": vote,
+            })))
+        }
     }
-    let Some(current) = player.current_item.as_ref() else {
-        return SkipDecision::Immediate { by_votes: None };
-    };
-    // 관리자·봇 주인, 그리고 내가 넣은 곡은 투표 없이 넘어간다.
+}
+
+/// 넘기기 요청 하나의 투표 판정 결과.
+pub(super) enum SkipVote {
+    /// 지금 넘긴다. `by_votes` 는 투표가 통과해서일 때 동의한 사람 수.
+    Now { by_votes: Option<usize> },
+    /// 표만 더해졌다. `vote` 에 `have`·`need`.
+    Waiting { vote: Value, mine: bool },
+}
+
+/// 투표 없이 넘길 수 있는 사람인가 — 투표가 꺼졌거나, 관리자·봇 주인이거나, 지금 곡을 신청한 본인.
+fn skips_without_vote(
+    settings: &RemoteGuildSettings,
+    current: Option<&QueueItem>,
+    user_id: u64,
+    manager: bool,
+) -> bool {
     // 내가 넣은 곡을 내가 빼는 건 남에게 피해가 없다.
-    if ctx.tier.is_manager() || current.requested_by_user_id == Some(ctx.user_id()) {
-        return SkipDecision::Immediate { by_votes: None };
+    !settings.vote_skip_enabled
+        || manager
+        || current.is_none_or(|item| item.requested_by_user_id == Some(user_id))
+}
+
+/// 이 사람이 **혼자서** 지금 곡을 끊을 수 있나. 음성 「바로 틀어줘」가 쓴다 — 표를 던지지는 않는다.
+pub(super) fn may_cut_alone(
+    state: &WebState,
+    guild_id: u64,
+    user_id: u64,
+    manager: bool,
+    settings: &RemoteGuildSettings,
+    current: Option<&QueueItem>,
+) -> bool {
+    if skips_without_vote(settings, current, user_id, manager) {
+        return true;
     }
     let listeners = listener_ids(state, guild_id);
     let viewers: HashSet<u64> = viewers_of(state, guild_id).into_iter().collect();
+    (listeners.is_empty() && viewers.is_empty())
+        || skip_quorum(
+            &listeners,
+            &viewers,
+            &HashSet::from([user_id]),
+            settings.vote_skip_basis,
+            settings.vote_skip_ratio,
+            settings.vote_skip_min,
+        )
+        .passed
+}
+
+/// 넘기기 투표 — 리모컨과 음성이 같은 표를 쓴다. `toggle` 이면 이미 던진 표는 거둔다(리모컨 단추).
+/// 음성은 같은 말을 두 번 해도 표가 사라지지 않게 `false`.
+pub(super) fn vote_to_skip(
+    state: &WebState,
+    guild_id: u64,
+    user_id: u64,
+    manager: bool,
+    settings: &RemoteGuildSettings,
+    player: &crate::models::GuildPlayerState,
+    toggle: bool,
+) -> SkipVote {
+    let current = match player.current_item.as_ref() {
+        Some(current) if !skips_without_vote(settings, Some(current), user_id, manager) => current,
+        _ => return SkipVote::Now { by_votes: None },
+    };
+    let listeners = listener_ids(state, guild_id);
+    let viewers: HashSet<u64> = viewers_of(state, guild_id).into_iter().collect();
     if listeners.is_empty() && viewers.is_empty() {
-        return SkipDecision::Immediate { by_votes: None };
+        return SkipVote::Now { by_votes: None };
     }
 
     let (quorum, mine, voters) = {
@@ -5907,11 +5979,10 @@ fn resolve_skip(
         let vote = votes
             .entry(guild_id)
             .or_insert_with(|| SkipVoteState::new(current.id.clone()));
-        // 다시 누르면 취소다.
-        let mine = if vote.voters.remove(&ctx.user_id()) {
+        let mine = if toggle && vote.voters.remove(&user_id) {
             false
         } else {
-            vote.voters.insert(ctx.user_id());
+            vote.voters.insert(user_id);
             true
         };
         (
@@ -5919,9 +5990,9 @@ fn resolve_skip(
                 &listeners,
                 &viewers,
                 &vote.voters,
-                ctx.settings.vote_skip_basis,
-                ctx.settings.vote_skip_ratio,
-                ctx.settings.vote_skip_min,
+                settings.vote_skip_basis,
+                settings.vote_skip_ratio,
+                settings.vote_skip_min,
             ),
             mine,
             vote.voters.clone(),
@@ -5930,7 +6001,7 @@ fn resolve_skip(
 
     if quorum.passed {
         state.skip_votes.lock().unwrap().remove(&guild_id);
-        // 활동 로그는 실제로 넘긴 뒤 `api_control` 이 한 번만 남긴다 —
+        // 활동 로그는 실제로 넘긴 뒤 호출부가 한 번만 남긴다 —
         // 여기서도 남기면 한 번 스킵에 두 줄이 찍힌다. 대신 몇 명이 동의했는지를 남겨 둔다.
         emit(
             state,
@@ -5941,25 +6012,63 @@ fn resolve_skip(
                 "message": format!("{}명이 동의해서 곡을 넘겼어요.", quorum.have),
             }),
         );
-        return SkipDecision::Immediate { by_votes: Some(quorum.have) };
+        return SkipVote::Now { by_votes: Some(quorum.have) };
     }
 
     let base = json!({
         "have": quorum.have,
         "need": quorum.need,
         "pool": quorum.pool,
-        "basis": ctx.settings.vote_skip_basis.as_str(),
-        "basisLabel": ctx.settings.vote_skip_basis.description(),
+        "basis": settings.vote_skip_basis.as_str(),
+        "basisLabel": settings.vote_skip_basis.description(),
     });
     // 개인화 값(`mine`)은 사람마다 다르므로 브로드캐스트에 실으면 안 된다 (§10.5).
     emit_skip_vote(state, guild_id, &base, &voters);
-    let mut payload = base;
-    payload["mine"] = Value::Bool(mine);
-    SkipDecision::Pending(json_ok(json!({
-        "ok": true,
-        "skipped": false,
-        "vote": payload,
-    })))
+    SkipVote::Waiting { vote: base, mine }
+}
+
+/// 음성으로 재생을 바꾼 뒤 열려 있는 리모컨에 알린다. `track_changed` 면 끝난 곡의 투표도 치운다.
+pub(super) async fn broadcast_playback(
+    state: &Arc<WebState>,
+    guild_id: u64,
+    track_changed: bool,
+) {
+    let player = state.app.player.get_state(guild_id).await;
+    let position = state
+        .app
+        .coordinator
+        .current_position(guild_id)
+        .await
+        .map(|value| value.as_secs_f64())
+        .unwrap_or(0.0);
+    let schedule = state.app.coordinator.schedule(guild_id).await;
+    let payload = playback_payload(state, &player, position, &now_utc(), None, schedule);
+    emit(state, guild_id, "playback", payload);
+    if track_changed {
+        state.skip_votes.lock().unwrap().remove(&guild_id);
+        emit(state, guild_id, "skipvote", Value::Null);
+        broadcast_queue(state, guild_id).await;
+    }
+}
+
+/// 음성 투표로 넘어간 것을 활동 기록에 남긴다(`N명이 동의해서 곡을 넘겼어요`).
+pub(super) fn audit_vote_skip(
+    state: &WebState,
+    guild_id: u64,
+    user_id: u64,
+    name: &str,
+    agreed: usize,
+) {
+    let _ = state.app.remote.add_audit_bulk(
+        guild_id,
+        user_id,
+        name,
+        "playback.skip.vote",
+        None,
+        agreed.max(1) as u32,
+        &[],
+    );
+    emit_bare(state, guild_id, "audit");
 }
 
 /// `{action:"skipVoteCancel"}` — 내 표만 거둔다 (V3 §10.5).
@@ -15329,6 +15438,32 @@ mod tests {
 
     /// **회귀 방지**: 툴팁이 쓰는 모수(`pool`)는 `need` 가 아니라 실제 인원이다.
     /// 이게 없으면 `듣는 사람 5명 중 3명 필요` 가 `3명 중 3명` 으로 표시된다.
+    #[test]
+    fn who_skips_without_a_vote() {
+        let mut settings = RemoteGuildSettings::default();
+        let mine = QueueItem::new_user(test_track_for_vote(), "나".into(), Some(1));
+        settings.vote_skip_enabled = false;
+        assert!(skips_without_vote(&settings, Some(&mine), 2, false), "투표를 안 쓰는 서버");
+        settings.vote_skip_enabled = true;
+        assert!(!skips_without_vote(&settings, Some(&mine), 2, false), "남의 곡은 투표");
+        assert!(skips_without_vote(&settings, Some(&mine), 1, false), "내 곡");
+        assert!(skips_without_vote(&settings, Some(&mine), 2, true), "관리자");
+        assert!(skips_without_vote(&settings, None, 2, false), "나오는 곡 없음");
+    }
+
+    fn test_track_for_vote() -> TrackRef {
+        TrackRef {
+            provider: ProviderKind::YouTube,
+            content_id: "vote".into(),
+            source_url: String::new(),
+            title: Some("vote".into()),
+            artist: None,
+            duration: None,
+            variant_key: None,
+            is_live: false,
+        }
+    }
+
     #[test]
     fn skip_quorum_reports_the_real_population() {
         let listeners = voter_ids(&[1, 2, 3, 4, 5]);

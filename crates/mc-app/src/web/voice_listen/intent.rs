@@ -6,6 +6,9 @@
 //! 음성 비서에만 있는 부분(1차 권한·서명·대답 문구, 판단 모델 프롬프트 `judge_prompt`, 곡명 다시 받아쓰기
 //! `pick_title`)은 옮기지 않았다 — 음악봇에는 판단 모델이 없어 [`Decision::ask`] 후보는 기록만 하고 담지 않는다.
 //!
+//! **원본에 없는 것(v4.98)**: 바로 틀기·지금/다음 곡 묻기·일시정지·이어 틀기·볼륨([`parse_question`]·[`parse_control`]).
+//! 넘기기처럼 음악봇이 직접 들을 때만 처리한다. 원본에는 아직 없으니 통째로 다시 옮길 때 지우지 않게 주의한다.
+//!
 //! 순수 함수만 있다(디스코드·HTTP·두뇌 없음).
 
 use regex::Regex;
@@ -395,6 +398,11 @@ pub fn decide(text: &str, words: &[String]) -> Decision {
         });
     if let Some((via, rest, play_only)) = found {
         let (intent, why) = parse_play_why(&rest);
+        // 약한 꼴은 지금 곡을 끊지 않는다 — 「바로」도 대기열 끝에 담는다
+        let intent = match intent {
+            Intent::PlayNow(q) if play_only => Intent::Play(q),
+            other => other,
+        };
         let take = match &intent {
             Intent::NotCommand => false,
             Intent::Play(_) => true,
@@ -402,8 +410,15 @@ pub fn decide(text: &str, words: &[String]) -> Decision {
         };
         let what = match &intent {
             Intent::Play(q) => format!("곡 담기 '{}'", q.chars().take(30).collect::<String>()),
+            Intent::PlayNow(q) => {
+                format!("곡 담기(바로 틀기) '{}'", q.chars().take(30).collect::<String>())
+            }
             Intent::AskTitle => "곡명 없음(되묻기)".into(),
-            Intent::Stop => "멈춤 말(안내)".into(),
+            Intent::Stop => "일시정지".into(),
+            Intent::Resume => "이어 틀기".into(),
+            Intent::NowPlaying => "지금 곡 묻기".into(),
+            Intent::NextUp => "다음 곡 묻기".into(),
+            Intent::Volume(_) => "볼륨".into(),
             Intent::Skip => "넘기기".into(),
             Intent::NotCommand => format!("명령 아님({why})"),
         };
@@ -413,7 +428,7 @@ pub fn decide(text: &str, words: &[String]) -> Decision {
             format!("{via} → {what}")
         };
         let span = match (&intent, take) {
-            (Intent::Play(q), true) => title_span(text, q),
+            (Intent::Play(q) | Intent::PlayNow(q), true) => title_span(text, q),
             _ => None,
         };
         return Decision {
@@ -426,7 +441,7 @@ pub fn decide(text: &str, words: &[String]) -> Decision {
     }
     // 규칙에는 안 걸렸지만 헤이 뒤가 조금 비슷하고 곡 담기 꼴이면 판단 모델에 묻는다
     if let Some((word, rest)) = near_wake(text, words)
-        && let (Intent::Play(q), _) = parse_play_why(&rest)
+        && let (Intent::Play(q) | Intent::PlayNow(q), _) = parse_play_why(&rest)
     {
         let note = format!(
             "헤이+'{word}' — 호출어와 조금 비슷, 곡 담기 꼴 '{}' → 판단 모델에 물음",
@@ -477,14 +492,35 @@ pub fn decide(text: &str, words: &[String]) -> Decision {
 
 // ───────────────────────── 의도 ─────────────────────────
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VolumeAsk {
+    /// 이 값으로("볼륨 50"). 범위 검사는 처리하는 쪽이 서버 설정으로 한다
+    Set(i32),
+    /// 지금에서 이만큼("소리 줄여줘" = -[`VOLUME_STEP`], "볼륨 5 올려줘" = +5)
+    By(i32),
+}
+
+/// 숫자 없이 "키워 줘·줄여 줘" 했을 때 움직이는 폭(%)
+pub const VOLUME_STEP: i32 = 10;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Intent {
     /// 곡 담기 — 검색어
     Play(String),
+    /// "밤편지 바로 틀어줘" — 찾은 곡을 지금 곡 자리에 넣고 넘어간다(대기열은 그대로). 검색어
+    PlayNow(String),
     /// 부르기만 했거나 명령 동사는 있는데 곡명이 없다("헤이 음악봇", "헤이 음악봇 노래 틀어줘") — 짧게 되묻는다
     AskTitle,
-    /// "그만 틀어"·"꺼 줘" — 멈추기는 여기서 못 한다(음악봇 명령으로)
+    /// "그만 틀어"·"꺼 줘"·"일시정지" — 전부 **일시정지**(대기열과 위치를 지킨다). 정지·비우기는 음성으로 하지 않는다
     Stop,
+    /// "다시 틀어줘"·"이어서 틀어줘" — 일시정지를 푼다
+    Resume,
+    /// "지금 노래 뭐야" — 지금 곡을 채팅으로 알려 준다
+    NowPlaying,
+    /// "다음 노래 뭐야" — 다음 곡을 채팅으로 알려 준다(넘기지 않는다)
+    NextUp,
+    /// "볼륨 50"·"소리 줄여줘"
+    Volume(VolumeAsk),
     /// "넘겨 줘"·"스킵"·"다음 곡" — 지금 곡을 건너뛴다(음악봇 직접 듣기만 처리, 디스코드 `/스킵`과 같은 길)
     Skip,
     /// 명령이 아닌 말("헤이 음악봇 좋더라") — 무시하고 원래 흐름(캐릭터 호출어)으로
@@ -549,10 +585,180 @@ const GENERIC: [&str; 40] = [
     "이야기",
     "내이야기",
 ];
-/// 멈추기로 보는 말 — 낱말이 이것으로 시작하면("그만", "꺼 줘", "끄고", "멈춰") 곡 요청이 아니다
-const STOP_WORDS: [&str; 10] = [
-    "그만", "멈춰", "멈추", "정지", "중지", "스톱", "꺼", "끄고", "끄기", "끄자",
+/// 이 낱말이 **그대로** 섞인 곡 요청은 담지 않는다("이거 끄고 밤편지 틀어줘") — 멈추라는 건지 담으라는 건지 모른다.
+/// 낱말의 일부("꺼내 먹어요", "멈춰버린 시간", "그만큼")는 곡 이름이라 막지 않는다
+const STOP_MIXED: [&str; 9] = [
+    "끄고", "멈추고", "그만하고", "그만두고", "정지하고", "중지하고", "꺼줘", "멈춰줘", "그만해",
 ];
+
+// ── 재생 조작 말 ── 띄어쓰기·문장부호를 뺀 **요청 전체**가 이 꼴일 때만 걸린다. 앞뒤에 다른 말이 붙으면
+// (잡담·곡 이름) 걸리지 않는다. 곡 이름에 「멈춰·바로·다음·지금」이 들어도 곡 담기로 남는 까닭이다.
+
+/// 군말
+const FILL: &str = "(?:아|야|음|어|저기|근데|자|이제|지금|잠깐만?|잠시만?|좀|조금만?|일단|그냥|빨리|얼른|당장|바로)";
+/// 지금 나오는 것을 가리키는 말
+const THING: &str = "(?:나오는|나오고있는|틀고있는|재생중인|이거|이것|이|노래|노레|음악|뮤직|곡|거|재생|소리)(?:를|을|은|는|도)?";
+/// 부탁 어미(받아쓰기가 "줘"를 "져·조·죠"로 적는 꼴까지). "줄래"는 물음이라 없다
+const PLEASE: &str = "(?:줘봐|줘요|줘라|줘|주세요|주라|주십시오|져|조|죠|봐|요|라)?";
+/// "뭐야"와 받아쓰기 변형(모야·머야·무야·뭐냐…)
+const WHAT: &str = "(?:(?:뭐|모|머|뭔|무)(?:야|양|냐|니|지|죠|임|예요|에요|여|에여|인가요|인지|더라|였지|였더라|데)(?:알려|말해|가르쳐)?|뭐|뭔지(?:알려|말해|가르쳐)?|무엇(?:이야|인가요|입니까|인지)?)";
+
+struct Controls {
+    pause: Regex,
+    resume: Regex,
+    now: Regex,
+    next: Regex,
+    vol_set: Regex,
+    vol_by: Regex,
+}
+
+fn controls() -> &'static Controls {
+    static RE: std::sync::OnceLock<Controls> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        let re = |pattern: String| Regex::new(&pattern).expect("재생 조작 정규식");
+        let ask = format!(
+            "(?:(?:이|가|은|는|을|를|좀|도)?{WHAT}{PLEASE}|(?:을|를|좀)?(?:알려|말해|가르쳐){PLEASE})"
+        );
+        // "무슨 노래야"·"무슨 노래 나와"
+        let which = "(?:무슨|어떤|뭔)(?:노래|노레|곡|음악)(?:이야|야|이냐|냐|니|이지|지|죠|예요|이에요|에요|인가요|인지알려줘|나와|나오냐|나오는거야|나오고있어|틀고있어|트는거야|틀어|이었지|였지)?";
+        let song = "(?:노래|노레|곡|음악)";
+        let name = "(?:제목|이름|가수)";
+        let playing = "(?:나오는|나오고있는|나온|틀고있는|틀어진|틀어져있는|재생중인|재생되는|흘러나오는|듣고있는|듣는|들리는)";
+        let volume = "(?:볼륨|볼룸|볼름|볼늄|불륨|벌륨|음량|소리|사운드)(?:을|를|은|이|좀)*";
+        let number = "(?P<n>[0-9]{1,3}|[영공일이삼사오육칠팔구십백]{1,6})(?:프로|퍼센트|퍼)?";
+        let up = "(?:키워|키와|키우|올려|올리|높여|높이|크게|업)";
+        let down = "(?:줄여|주려|줄려|줄이|낮춰|낮추|내려|내리|작게|다운)";
+        let more = "(?:좀|조금만?|살짝|약간|더|많이|확)*";
+        let end = format!("(?:자|기)?(?:해)?{PLEASE}");
+        Controls {
+            pause: re(format!(
+                "^(?:{FILL}|{THING})*(?:(?:그만(?:해|하자|틀어|틀자|들을래|듣자|재생해?)?|멈춰|멈추(?:자|어|기)?|일시정지|일시중지|일씨정지|[1일]시정지|정지|중지|스톱|스탑|stop|퍼즈|pause|꺼|끄(?:자|기))(?:좀)?(?:해|하자|시켜)?{PLEASE}(?:틀어{PLEASE})?|끄고조용히해?{PLEASE})(?:야|좀|이제|지금|빨리|노래|음악)*$"
+            )),
+            resume: re(format!(
+                "^(?:{FILL}|{THING}|멈춘|멈췄던|아까)*(?:(?:다시|도로|계속|계속해서|이어|이어서|마저)(?:{FILL}|{THING})*(?:틀어|트러|틀자|재생해?|재생시켜|플레이해?|켜|시작해?|들려){PLEASE}|재개해?{PLEASE}|(?:일시)?(?:정지|중지)(?:를|좀)?(?:풀어|해제해?){PLEASE})$"
+            )),
+            now: re(format!(
+                "^(?:저기|근데|혹시|아|어|음)*(?:(?:지금|현재|이거|이건|이게|이|요){{0,2}}(?:(?:{playing}(?:거|게|건|것)?)?(?:이)?{song}?(?:의)?{name}?{ask}|{playing}?(?:이)?{song}(?:의)?(?:은|는|이|가)?누구(?:노래|곡|거|꺼)?(?:야|지|예요|에요|냐)?|{which})|(?:지금|현재)(?:뭐|모|머)(?:나와|나오냐|나오는거야|나오고있어|틀고있어|트는거야|틀어놨어|재생중이야|듣고있어))$"
+            )),
+            next: re(format!(
+                "^(?:저기|근데|혹시|아|어|음|그|바로)*(?:다음|다으|담)(?:에|은|번|번엔|번에|에는)?(?:(?:나올|나오는|틀|재생할|재생될){{0,1}}{song}?(?:거|꺼|게|건|것)?(?:의)?{name}?{ask}|{song}?(?:은|는|이|가)?{which}|{song}?(?:은|는|이|가)?(?:뭐|모|머)(?:나와|나오냐|나오는거야|나올거야|틀거야|틀어|틀건데|나올차례야)|{song}?(?:은|는|이|가)?누구(?:노래|곡|거|꺼)?(?:야|지|예요|에요|냐)?)$"
+            )),
+            vol_set: re(format!(
+                "^(?:{FILL}|노래|음악)*{volume}{number}(?:(?:으로|로)?(?:(?:설정|조절|변경)?해?|맞춰|바꿔){PLEASE}|(?:으로|로)(?:{up}|{down}){end})$"
+            )),
+            vol_by: re(format!(
+                "^(?:{FILL}|노래|음악)*{volume}{more}(?:{number}(?:만|만큼|정도|만큼만)?{more})?(?:(?P<up>{up})|(?P<down>{down})){end}$"
+            )),
+        }
+    })
+}
+
+/// 받아쓴 숫자 — "50"·"오십"·"백이십"
+fn spoken_number(text: &str) -> Option<i32> {
+    if let Ok(n) = text.parse::<i32>() {
+        return Some(n);
+    }
+    let digit = |c: char| "영일이삼사오육칠팔구".chars().position(|d| d == c).map(|d| d as i32);
+    if matches!(text, "영" | "공") {
+        return Some(0);
+    }
+    // 큰 자리부터 한 번씩만 — "십백"·"오오" 같은 것은 숫자가 아니다
+    let (mut total, mut held, mut below) = (0, None, 1000);
+    for c in text.chars() {
+        let unit = match c {
+            '백' => 100,
+            '십' => 10,
+            c => {
+                if held.is_some() || below == 1 {
+                    return None;
+                }
+                held = Some(digit(c).filter(|d| *d > 0)?);
+                continue;
+            }
+        };
+        if unit >= below {
+            return None;
+        }
+        total += held.take().unwrap_or(1) * unit;
+        below = unit;
+    }
+    Some(total + held.unwrap_or(0))
+}
+
+/// 곡을 묻는 말인가 — 물음표가 붙어도 빠져도 같다. 답만 하고 재생은 건드리지 않는다
+fn parse_question(joined: &str) -> Option<(Intent, &'static str)> {
+    let re = controls();
+    if re.next.is_match(joined) {
+        return Some((Intent::NextUp, "다음 곡 묻기"));
+    }
+    // "뭐야"·"알려줘"만으로는 무엇을 묻는지 모른다 — 곡·제목이나 나오는 중이라는 말이 있어야 한다
+    let about_song = ["노래", "노레", "곡", "음악", "제목", "나오", "나와", "틀고", "틀어", "재생", "듣고", "듣는"]
+        .iter()
+        .any(|w| joined.contains(w));
+    if about_song && re.now.is_match(joined) {
+        return Some((Intent::NowPlaying, "지금 곡 묻기"));
+    }
+    None
+}
+
+/// 재생 조작 말인가(물음이면 부르지 않는다)
+fn parse_control(joined: &str) -> Option<(Intent, &'static str)> {
+    let re = controls();
+    if re.pause.is_match(joined) {
+        return Some((Intent::Stop, "멈춤 말"));
+    }
+    if re.resume.is_match(joined) {
+        return Some((Intent::Resume, "이어 틀기 말"));
+    }
+    let number = |c: &regex::Captures| c.name("n").map(|n| spoken_number(n.as_str()));
+    if let Some(c) = re.vol_set.captures(joined)
+        && let Some(Some(n)) = number(&c)
+    {
+        return Some((Intent::Volume(VolumeAsk::Set(n)), "볼륨 말"));
+    }
+    if let Some(c) = re.vol_by.captures(joined) {
+        let step = match number(&c) {
+            None => VOLUME_STEP,
+            Some(Some(n)) => n,
+            Some(None) => return None,
+        };
+        let step = if c.name("up").is_some() { step } else { -step };
+        return Some((Intent::Volume(VolumeAsk::By(step)), "볼륨 말"));
+    }
+    None
+}
+
+/// 곡명 자리에서 「바로」를 뗀다 — "밤편지 (지금) 바로"·"(지금) 바로 밤편지". 없으면 `None`.
+/// 곡 이름의 일부로 보이는 「바로」("바로 너", "바로 이 순간", "… 바로 지금")는 떼지 않는다
+fn strip_now(q: &str) -> Option<String> {
+    static RE: std::sync::OnceLock<(Regex, Regex, Regex)> = std::sync::OnceLock::new();
+    let (only, head, tail) = RE.get_or_init(|| {
+        let mark = r"(?:(?:지금|당장)[\s,.]*)?(?:바로|바루|빠로)(?:[\s,.]*좀)?";
+        let re = |p: String| Regex::new(&p).expect("바로 정규식");
+        (
+            re(format!(r"^(?:{mark}|(?:바로|바루)\s*(?:지금|당장)|지금\s*당장|당장)$")),
+            re(format!(r"^{mark}[\s,.]+(?P<q>.+)$")),
+            re(format!(r"^(?P<q>.+?)[\s,.]+{mark}$")),
+        )
+    });
+    if only.is_match(q) {
+        return Some(String::new());
+    }
+    if let Some(c) = tail.captures(q) {
+        return Some(c["q"].trim().to_string());
+    }
+    let c = head.captures(q)?;
+    let title = c["q"].trim();
+    let key: String = title.chars().filter(|c| c.is_alphanumeric()).collect();
+    let first = title.split_whitespace().next().unwrap_or("");
+    const PART_OF_TITLE: [&str; 13] = [
+        "너", "나", "그", "이", "그대", "당신", "여기", "지금", "오늘", "그날", "우리", "내", "네",
+    ];
+    if PART_OF_TITLE.contains(&first) && !GENERIC.contains(&key.as_str()) {
+        return None;
+    }
+    Some(title.to_string())
+}
 /// 넘기기로 보는 말 — 낱말이 이것으로 시작하면("넘겨 줘", "넘기자", "넘어가") 지금 곡을 건너뛴다
 const SKIP_WORDS: [&str; 3] = ["넘겨", "넘기", "넘어가"];
 /// 띄어쓰기를 뺀 말 어디에 있어도 넘기기("건너 뛰어줘", "스킵해 줘", "skip")
@@ -622,11 +828,15 @@ fn parse_play_why(rest: &str) -> (Intent, &'static str) {
         })
         .filter(|w| !w.is_empty())
         .collect();
-    if words
-        .iter()
-        .any(|w| STOP_WORDS.iter().any(|s| w.starts_with(s)))
-    {
-        return (Intent::Stop, "정지 말");
+    let joined = words.concat().to_lowercase();
+    let question = rest
+        .trim_end_matches(['.', '!', '~', '…', ' '])
+        .ends_with(['?', '？']);
+    if let Some(found) = parse_question(&joined) {
+        return found;
+    }
+    if !question && let Some(found) = parse_control(&joined) {
+        return found;
     }
     if words
         .iter()
@@ -635,13 +845,17 @@ fn parse_play_why(rest: &str) -> (Intent, &'static str) {
         return (Intent::NotCommand, "부정 말");
     }
     // 물음은 명령이 아니다("내 목소리 들려?", "밤편지 틀어 줄래?")
-    if rest
-        .trim_end_matches(['.', '!', '~', '…', ' '])
-        .ends_with(['?', '？'])
-    {
+    if question {
         return (Intent::NotCommand, "물음");
     }
     if is_skip(rest, &words) {
+        // "그만 넘겨" — 넘기지 말라는 말인지, 그만하고 넘기라는 말인지 모른다
+        if words
+            .iter()
+            .any(|w| ["그만", "멈", "정지", "중지", "꺼", "끄"].iter().any(|s| w.starts_with(s)))
+        {
+            return (Intent::NotCommand, "멈춤 말과 넘기기 말이 섞임");
+        }
         return (Intent::Skip, "넘기기 말");
     }
     let Some(c) = verb_regex().captures(rest) else {
@@ -667,12 +881,46 @@ fn parse_play_why(rest: &str) -> (Intent, &'static str) {
         .trim_matches(|c: char| !c.is_alphanumeric() && !matches!(c, ')' | '(' | '\'' | '"' | '&'))
         .trim()
         .to_string();
-    let qk: String = q.chars().filter(|c| c.is_alphanumeric()).collect();
+    let squeeze = |q: &str| q.chars().filter(|c| c.is_alphanumeric()).collect::<String>();
+    // "밤편지 그만 틀어줘" — 그 곡을 멈추라는 말
+    if q.split_whitespace().last() == Some("그만") {
+        return (Intent::Stop, "멈춤 말");
+    }
+    if words.iter().any(|w| STOP_MIXED.contains(&w.as_str())) {
+        return (Intent::AskTitle, "정지 말이 섞임");
+    }
+    let (q, now) = match strip_now(&q) {
+        Some(title) => {
+            let title = title.strip_suffix(" 좀").map(str::to_string).unwrap_or(title);
+            (title.trim_matches([',', '.', ' ']).to_string(), true)
+        }
+        None => (q, false),
+    };
+    let qk = squeeze(&q);
+    if now {
+        // "다음 곡 바로 틀어줘"는 넘기기, "바로 다시 틀어줘"는 이어 틀기
+        if SKIP_NEXT.contains(&qk.as_str()) {
+            return (Intent::Skip, "넘기기 말");
+        }
+    }
     if qk.is_empty() || GENERIC.contains(&qk.as_str()) {
         return (Intent::AskTitle, "곡명 없음");
     }
     let q: String = q.chars().take(MAX_QUERY_CHARS).collect();
+    // "바로 넣어줘·담아줘"는 대기열에 담으라는 말이다 — 지금 곡을 끊지 않는다
+    if now && !queues_only(rest) {
+        return (Intent::PlayNow(q), "바로 틀기");
+    }
     (Intent::Play(q), "곡 담기")
+}
+
+/// 동사가 대기열에 담으라는 말인가("넣어 줘"·"담아 줘"·"추가해 줘")
+fn queues_only(rest: &str) -> bool {
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?:넣어|담아|추가\s*해)\s*[가-힣\s]{0,6}[\s.!~…]*$").expect("담기 동사 정규식")
+    })
+    .is_match(rest)
 }
 
 /// 말이 없을 때 받아쓰기가 지어내는 상투 문구.
@@ -920,8 +1168,9 @@ mod tests {
             ("넘기지 마", Intent::NotCommand),
             ("넘기지마", Intent::NotCommand),
             ("이거 넘길까?", Intent::NotCommand),
-            ("다음 곡 뭐야?", Intent::NotCommand),
-            ("그만 넘겨", Intent::Stop),
+            ("다음 곡 뭐야?", Intent::NextUp),
+            // 「이제 넘기지 말라」인지 「그만하고 넘겨」인지 모른다 — 넘기지도 멈추지도 않는다
+            ("그만 넘겨", Intent::NotCommand),
             (
                 "다음 곡 밤편지 틀어줘",
                 Intent::Play("다음 곡 밤편지".into()),
@@ -940,6 +1189,194 @@ mod tests {
         );
         // 헤이 빠진 약한 꼴은 곡 담기만 — 넘기기도 받지 않는다(옆 사람 말로 곡이 넘어가지 않게)
         assert_eq!(decide("음악봇 넘겨", &d()).intent, None);
+    }
+
+    /// 재생 조작 말(2026-12-25 오너 요청) — 물음표·띄어쓰기·받아쓰기 변형이 달라도 같은 뜻이면 같은 의도
+    #[test]
+    fn control_phrases() {
+        use VolumeAsk::{By, Set};
+        let table: Vec<(Intent, Vec<&str>)> = vec![
+            (Intent::NowPlaying, vec![
+                "지금 노래 뭐야", "지금 노래 뭐야?", "지금노래뭐야", "이 노래 뭐야?", "이거 무슨 노래야",
+                "이거 무슨 노래야?", "지금 나오는 노래 제목 뭐야", "지금 나오는 노래 뭐야?", "지금 곡 뭐야.",
+                "이 노래 제목이 뭐야?", "이 노래 제목 알려줘", "지금 무슨 노래 나와?", "무슨 노래야?", "이거 노래 뭐야",
+                "지금 뭐 나와?", "지금 나오는 거 뭐야?", "이 노래 누구 노래야?", "지금 노래 모야", "지금 노래 머야?",
+                "이 곡 뭐예요?", "노래 제목 뭐야", "이거 제목 뭐야", "지금 재생 중인 곡 뭐야?", "지금 노레 뭐야",
+                "지금 노래 뭔지 알려줘", "지금 듣고 있는 노래 뭐야?",
+            ]),
+            (Intent::NextUp, vec![
+                "다음 노래 뭐야", "다음 노래 뭐야?", "다음노래뭐야", "다음 곡 뭐야", "다음 곡 뭐야?", "다음 곡은 뭐야?",
+                "다음에 뭐 나와?", "다음에 나올 노래 뭐야", "다음 무슨 노래야?", "다음 곡 제목 뭐야", "다음 노래 알려줘",
+                "다음 노래 모야", "다음 노래 뭐예요?", "담 노래 뭐야", "다음 뭐야?", "다음 곡 뭐 나와?", "다음 노래 뭐지?",
+            ]),
+            (Intent::Stop, vec![
+                "멈춰", "멈춰.", "멈춰 줘", "그만", "꺼줘", "꺼 줘", "노래 꺼줘", "일시정지", "일시 정지", "일시정지 해줘",
+                "일시중지", "정지", "노래 멈춰줘", "음악 좀 꺼줘", "잠깐 멈춰", "잠깐만 멈춰줘", "이제 그만", "노래 그만",
+                "스톱", "노래 정지해 줘", "1시 정지", "그만 틀어줘", "지금 나오는 노래 꺼줘", "음악 멈춰 주세요",
+                "멈춰져", "그만해",
+            ]),
+            (Intent::Resume, vec![
+                "다시 틀어줘", "계속 틀어줘", "이어서 틀어줘", "다시 재생", "다시 재생해줘", "계속 재생해 줘", "이어 틀어줘",
+                "노래 다시 틀어줘", "음악 계속 틀어줘", "마저 틀어줘", "다시 켜줘", "재개해줘", "일시정지 풀어줘",
+                "일시정지 해제", "다시 틀어져", "다시 바로 틀어줘", "바로 다시 틀어줘", "멈춘 노래 다시 틀어줘",
+            ]),
+            (Intent::Volume(Set(50)), vec![
+                "볼륨 50", "볼륨 50.", "볼륨 50으로 해줘", "볼륨 오십", "볼륨 오십으로 맞춰줘", "소리 50으로 줄여줘",
+                "볼륨 50%", "볼륨 50프로로 해줘", "볼룸 50", "볼륨 좀 50으로 해줘", "볼륨을 50으로 바꿔줘",
+            ]),
+            (Intent::Volume(Set(120)), vec!["볼륨 백이십", "볼륨 120"]),
+            (Intent::Volume(Set(0)), vec!["볼륨 0", "볼륨 영"]),
+            (Intent::Volume(By(10)), vec![
+                "소리 키워줘", "소리 좀 키워줘", "볼륨 올려줘", "볼륨 높여 줘", "소리 더 크게", "소리 크게 해줘", "볼륨 업",
+                "노래 소리 좀 키워줘", "볼륨 십 올려줘",
+            ]),
+            (Intent::Volume(By(-10)), vec![
+                "소리 줄여줘", "소리 좀 줄여 줘", "볼륨 낮춰줘", "볼륨 내려줘", "소리 작게 해줘", "소리 주려줘", "볼늄 줄여줘",
+                "볼륨 조금만 줄여줘", "음악 소리 좀 줄여줘",
+            ]),
+            (Intent::Volume(By(5)), vec!["볼륨 5 올려줘", "볼륨 5만 올려줘"]),
+        ];
+        for (want, phrases) in &table {
+            for rest in phrases {
+                assert_eq!(&parse_play(rest), want, "{rest}");
+            }
+        }
+    }
+
+    #[test]
+    fn play_now_phrases() {
+        for (rest, q) in [
+            ("밤편지 바로 틀어줘", "밤편지"),
+            ("아이유 밤편지 바로 틀어 줘.", "아이유 밤편지"),
+            ("지금 바로 밤편지 틀어줘", "밤편지"),
+            ("바로 밤편지 틀어줘", "밤편지"),
+            ("밤편지 지금 바로 틀어줘", "밤편지"),
+            ("밤편지 좀 바로 틀어줘", "밤편지"),
+            ("밤편지, 바로, 틀어줘.", "밤편지"),
+            ("밤편지 바로 재생해줘", "밤편지"),
+            ("밤편지 바로 재생", "밤편지"),
+            ("밤편지 빠로 틀어줘", "밤편지"),
+            ("바로 너의 의미 틀어줘", "너의 의미"),
+        ] {
+            assert_eq!(parse_play(rest), Intent::PlayNow(q.into()), "{rest}");
+        }
+        for rest in ["바로 틀어줘", "지금 바로 틀어줘", "노래 바로 틀어줘", "바로 노래 틀어줘", "바로 이 노래 틀어줘"] {
+            assert_eq!(parse_play(rest), Intent::AskTitle, "{rest}");
+        }
+        for rest in ["다음 곡 바로 틀어줘", "바로 다음 곡 틀어줘", "바로 넘겨줘"] {
+            assert_eq!(parse_play(rest), Intent::Skip, "{rest}");
+        }
+        // 물음·부정은 그대로 명령이 아니다
+        for rest in ["밤편지 바로 틀어 줄래?", "밤편지 바로 틀어줘?", "밤편지 말고 바로 좋은날 틀어줘", "바로 틀지 마"] {
+            assert_eq!(parse_play(rest), Intent::NotCommand, "{rest}");
+        }
+        // 곡명 다시 받아쓰기 자리 — 「바로」는 곡명 밖
+        assert_eq!(decide("헤이 음악봇 밤편지 바로 틀어줘", &d()).span, Some((5, 5)));
+        // 헤이가 빠졌거나 붙여 쓴 꼴은 지금 곡을 끊지 않고 대기열에 담는다
+        for t in ["음악봇 밤편지 바로 틀어줘", "헤이 음악꽃밤편지 바로 틀어줘"] {
+            assert_eq!(decide(t, &d()).intent, Some(Intent::Play("밤편지".into())), "{t}");
+        }
+    }
+
+    /// 곡 이름에 조작 말이 들어도 곡 담기
+    #[test]
+    fn titles_with_control_words() {
+        for (rest, q) in [
+            ("멈춰버린 시간 틀어줘", "멈춰버린 시간"),
+            ("시간아 멈춰라 틀어줘", "시간아 멈춰라"),
+            ("비투비 멈춰 틀어줘", "비투비 멈춰"),
+            ("자이언티 꺼내 먹어요 틀어줘", "자이언티 꺼내 먹어요"),
+            ("그만큼 틀어줘", "그만큼"),
+            ("바로 너 틀어줘", "바로 너"),
+            ("바로 이 순간 틀어줘", "바로 이 순간"),
+            ("바로크 음악 틀어줘", "바로크 음악"),
+            ("스탠딩에그 바로 지금 틀어줘", "스탠딩에그 바로 지금"),
+            ("똑바로 틀어줘", "똑바로"),
+            ("다음 생에 틀어줘", "다음 생에"),
+            ("다음 곡 밤편지 틀어줘", "다음 곡 밤편지"),
+            ("지금 만나러 갑니다 틀어줘", "지금 만나러 갑니다"),
+            ("다시 만난 세계 틀어줘", "다시 만난 세계"),
+            ("이 노래 다시 부르기 틀어줘", "이 노래 다시 부르기"),
+            ("정지영 틀어줘", "정지영"),
+            ("이 노래 뭐야 틀어줘", "이 노래 뭐야"),
+            ("소리 질러 틀어줘", "소리 질러"),
+            ("볼륨을 높여요 틀어줘", "볼륨을 높여요"),
+        ] {
+            assert_eq!(parse_play(rest), Intent::Play(q.into()), "{rest}");
+        }
+        for rest in ["밤편지 바로 담아줘", "밤편지 바로 대기열에 넣어줘"] {
+            assert_eq!(parse_play(rest), Intent::Play("밤편지".into()), "{rest}");
+        }
+        assert_eq!(parse_play("이거 끄고 밤편지 틀어줘"), Intent::AskTitle);
+    }
+
+    /// 조작 말과 비슷하지만 조작이 아닌 말 — 호출어가 잡혔어도 재생을 건드리지 않는다
+    #[test]
+    fn control_near_misses() {
+        for rest in [
+            "멈추지 마", "끄지 마", "그만하지 마", "안 멈춰", "안 꺼져", "이거 언제 멈춰?", "왜 멈췄어", "왜 꺼졌어?",
+            "멈춰 줄래?", "꺼 줄래?", "그만 들을까?", "불 꺼줘", "티비 꺼줘", "마이크 꺼 줘", "게임 그만하자", "정지 화면이야",
+            "다시 해봐", "다시 말해줘", "계속 말해봐", "이어서 하자", "다시 틀어 줄래?", "계속 그러네",
+            "뭐야", "뭐야?", "이거 뭐야", "지금 뭐야?", "지금 뭐 해?", "지금 몇 시야", "그 노래 뭐야", "아까 노래 뭐야",
+            "방금 노래 뭐였지", "제일 좋은 노래 뭐야?", "노래 추천해줘", "이 노래 어때?", "이 노래 좋다", "이 노래 뭐가 좋아",
+            "다음 주에 뭐 해?", "다음 판 뭐야", "다음에 하자", "다음 사람 누구야?", "다음 맵 뭐야?", "다음 노래 좋다",
+            "소리 들려?", "소리 안 들려", "소리 왜 이렇게 커?", "소리가 작아", "볼륨 좀", "볼륨 몇이야?", "볼륨 50이야?",
+            "내 소리 좀 줄여줘", "게임 소리 줄여줘", "마이크 소리 키워줘", "볼륨 오오", "볼륨 십백", "소리 이상해", "소리 지르지 마",
+            "알려줘", "제발 그만 좀 싸워", "멈춰 있네", "일시정지 된 거야?",
+        ] {
+            let got = parse_play(rest);
+            assert_eq!(got, Intent::NotCommand, "{rest}");
+        }
+    }
+
+    /// 기존 오호출 시험에 쓰던 잡담·잡음(호출어 없음)과, 그 말이 호출어 바로 뒤에 붙었을 때(제일 나쁜 경우).
+    /// 재생을 바꾸는 새 명령이 하나도 나오면 안 된다.
+    #[test]
+    fn chatter_never_touches_playback() {
+        let chatter = [
+            "음악 볼륨 좀 줄여 줘 봐 하더라", "오늘 음악방송 봤어?", "봇 또 고장났네", "오늘 날씨 어때", "다들 반가워",
+            "음악보다 영화 틀어줘", "음악 법 공부하는 중이야", "그 음악봇 밤편지 틀어줬잖아", "법칙 알려줘",
+            "노래방 가자", "내 말 좀 들어줘", "좋더라", "이거 재생 시간이 길다", "다 별로야", "랑 놀자", "노래 잘 고르네",
+            "어제 틀어 놓고 잤어", "야 너 어디야", "아 진짜 짜증나", "밥 먹었어?", "잠깐만 화장실", "나 이제 잔다", "그만 자자",
+            "지금 몇 시야", "지금 뭐 해", "지금 어디야?", "이거 뭐야", "이거 누구야?", "이게 무슨 소리야", "무슨 말이야",
+            "무슨 게임 해?", "다음에 봐", "다음 판 가자", "다음 주에 만나", "다시 해 보자", "계속 해", "계속 죽네", "이어서 가자",
+            "소리 질러", "소리 안 나", "내 소리 들려?", "마이크 꺼졌어", "마이크 좀 줄여봐", "불 꺼", "컴퓨터 꺼졌어", "멈췄어",
+            "렉 걸려서 멈췄네", "정지 당했어", "바로 갈게", "바로 옆이야", "당장 와", "50번 했어", "오십 명이래", "백 원만",
+            "크게 말해", "작게 말해", "올려 줘 파티", "내려줘 차에서", "시끄러워", "조용히 해", "아 배고파", "ㅋㅋㅋㅋ", "음", "아니",
+            "감사합니다", "시청해 주셔서 감사합니다", "다음 영상에서 만나요", "구독과 좋아요 부탁드립니다",
+            "MBC 뉴스 이덕영입니다", "Thank you.", "ご視聴ありがとうございました",
+        ];
+        let changes = |intent: &Option<Intent>| {
+            matches!(intent, Some(Intent::Stop | Intent::Resume | Intent::Volume(_) | Intent::PlayNow(_)))
+        };
+        let answers = |intent: &Option<Intent>| matches!(intent, Some(Intent::NowPlaying | Intent::NextUp));
+        for text in chatter {
+            let bare = decide(text, &d()).intent;
+            assert_eq!(bare, None, "{text}");
+            let called = decide(&format!("헤이 음악봇 {text}"), &d()).intent;
+            assert!(!changes(&called) && !answers(&called), "{text}: {called:?}");
+        }
+        println!("잡담·잡음 {}개: 호출어 없이 0, 호출어 뒤 0", chatter.len());
+    }
+
+    /// 헤이가 빠졌거나 호출어에 붙은 꼴은 조작도 묻기도 받지 않는다
+    #[test]
+    fn controls_need_the_full_wake_word() {
+        for t in [
+            "음악봇 멈춰", "음악봇 다음 노래 뭐야", "음악봇 지금 노래 뭐야?", "음악봇 볼륨 50", "음악봇 소리 줄여줘",
+            "음악봇 다시 틀어줘", "음악 멈춰", "헤이 음악 볼륨 좀 줄여줘", "지금 노래 뭐야", "다음 노래 뭐야", "소리 줄여줘",
+            "볼륨 50", "멈춰", "그만", "바로 틀어줘", "헤이 클짱 볼륨 50", "헤이 클짱 지금 노래 뭐야", "헤이 클짱 멈춰",
+        ] {
+            assert_eq!(decide(t, &d()).intent, None, "{t}");
+        }
+        for (t, want) in [
+            ("헤이 음악볶, 지금 노래 뭐야?", Intent::NowPlaying),
+            ("페이 음악봇 다음 노래 뭐야", Intent::NextUp),
+            ("헤이 음악보 멈춰.", Intent::Stop),
+            ("K. 음악봇 볼륨 30", Intent::Volume(VolumeAsk::Set(30))),
+        ] {
+            assert_eq!(decide(t, &d()).intent, Some(want), "{t}");
+        }
     }
 
     /// 음악봇 호출이 캐릭터 쪽 "그만"(is_stop) 판정보다 먼저 — "헤이 음악봇 그만"은 음악봇 의도(멈춤 안내)로 끝나고,

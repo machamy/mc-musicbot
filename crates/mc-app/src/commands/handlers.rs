@@ -629,7 +629,7 @@ async fn ensure_autoplay_allowed(
 ///
 /// 그룹은 명령 등록(`build_commands`)에서 거르지 않는다. 명령은 전역으로 한 번 등록되는데
 /// 이 설정은 **서버마다** 다르기 때문이다. 그래서 목록에는 보이고 누르면 이유를 말한다.
-fn command_group_block(
+pub(crate) fn command_group_block(
     settings: &RemoteGuildSettings,
     canonical: &str,
 ) -> Option<&'static catalog::CommandGroup> {

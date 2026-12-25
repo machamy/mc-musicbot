@@ -1547,6 +1547,10 @@ pub fn audit_text(
         },
         "playback.pause" => format!("{actor}님이 일시정지했어요"),
         "playback.resume" => format!("{actor}님이 다시 재생했어요"),
+        "playback.now" => match item {
+            Some(title) => format!("{actor}님이 **{title}** 을 바로 틀었어요"),
+            None => format!("{actor}님이 곡을 바로 틀었어요"),
+        },
         "playback.skip" => format!("{actor}님이 곡을 넘겼어요"),
         "playback.skip.vote" => format!("{count}명이 동의해서 곡을 넘겼어요"),
         "playback.seek" => format!("{actor}님이 재생 위치를 옮겼어요"),
