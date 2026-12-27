@@ -1064,7 +1064,9 @@ async fn dispatch(
                 "queue" => RepeatMode::Queue,
                 _ => RepeatMode::Off,
             };
-            app.player.set_repeat(guild_id, mode).await;
+            app.player
+                .set_repeat_by(guild_id, mode, Some(&format!("{} (Discord /반복)", cmd.user.name)))
+                .await;
             let label = match mode {
                 RepeatMode::Off => "반복 없음",
                 RepeatMode::Track => "한곡 반복",
@@ -2274,7 +2276,9 @@ pub async fn handle_button(app: Arc<App>, ctx: Context, comp: ComponentInteracti
                 RepeatMode::Track => RepeatMode::Queue,
                 RepeatMode::Queue => RepeatMode::Off,
             };
-            app.player.set_repeat(guild_id, next).await;
+            app.player
+                .set_repeat_by(guild_id, next, Some(&format!("{} (Discord 버튼)", comp.user.name)))
+                .await;
         }
         // "vol-"/"vol+" 는 C# 엔진의 버튼 ID — 전환 후 옛 메시지 호환.
         "voldown" | "volup" | "vol-" | "vol+" => {

@@ -6,7 +6,7 @@
 
 use super::intent::{Intent, VolumeAsk};
 use super::*;
-use crate::models::{GuildPlayerState, PlaybackRequestKind, QueueItem, RepeatMode};
+use crate::models::{GuildPlayerState, PlaybackRequestKind, QueueItem, RepeatMode, RepeatNext};
 
 impl Hub {
     pub(super) async fn control(self: &Arc<Self>, session: &Arc<Session>, job: &JobMeta, kind: Intent) {
@@ -250,13 +250,14 @@ fn next_text(state: &GuildPlayerState) -> (String, Option<&QueueItem>) {
     if let Some(item) = state.upcoming.first() {
         return (format!("다음 곡: {} ({})", song(item), requester(item)), Some(item));
     }
-    if state.repeat_mode == RepeatMode::Queue
-        && let Some(first) = state.cycle_history.first().or(state.current_item.as_ref())
-    {
-        if state.shuffle_enabled && !state.cycle_history.is_empty() {
+    match state.repeat_next() {
+        Some(RepeatNext::Shuffled) => {
             return ("전체 반복 중이라 튼 곡들을 다시 섞어서 틀어요. 무엇이 먼저일지는 아직 몰라요.".into(), None);
         }
-        return (format!("전체 반복 중이라 처음 곡으로 돌아가요: {}", song(first)), Some(first));
+        Some(RepeatNext::Song(first)) => {
+            return (format!("전체 반복 중이라 처음 곡으로 돌아가요: {}", song(first)), Some(first));
+        }
+        None => {}
     }
     if state.autoplay_enabled && state.repeat_mode == RepeatMode::Off {
         return match &state.autoplay_preview {

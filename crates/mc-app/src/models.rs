@@ -342,6 +342,37 @@ pub struct GuildPlayerState {
     pub virtual_playback: bool,
 }
 
+/// 전체 반복에서 대기열이 비었을 때 다음에 나올 것.
+#[derive(Debug, Clone, Copy)]
+pub enum RepeatNext<'a> {
+    /// 이 곡부터 다시 돈다.
+    Song(&'a QueueItem),
+    /// 셔플이 켜져 있어 다시 섞기 전에는 모른다.
+    Shuffled,
+}
+
+impl GuildPlayerState {
+    /// 이번 바퀴에 이미 나와서 **다음 바퀴에 돌아올 곡들**. 전체 반복이 아니면 비어 있다.
+    pub fn repeat_items(&self) -> &[QueueItem] {
+        if self.repeat_mode == RepeatMode::Queue { &self.cycle_history } else { &[] }
+    }
+
+    /// 대기열이 비었을 때 전체 반복이 다음에 틀 것. 대기열에 곡이 있거나 전체 반복이 아니면 `None`.
+    /// 돌아올 곡이 지금 곡뿐이면 지금 곡이다.
+    pub fn repeat_next(&self) -> Option<RepeatNext<'_>> {
+        if self.repeat_mode != RepeatMode::Queue || !self.upcoming.is_empty() {
+            return None;
+        }
+        if self.shuffle_enabled && !self.cycle_history.is_empty() {
+            return Some(RepeatNext::Shuffled);
+        }
+        self.cycle_history
+            .first()
+            .or(self.current_item.as_ref())
+            .map(RepeatNext::Song)
+    }
+}
+
 impl Default for RepeatMode {
     fn default() -> Self {
         RepeatMode::Off

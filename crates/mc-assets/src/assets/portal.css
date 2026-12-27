@@ -742,6 +742,26 @@ body[data-dragging="tab"] { user-select: none; }
   padding-block: var(--virt-pad-top, 0px) calc(var(--sp-3) + var(--virt-pad-bottom, 0px));
 }
 
+/* 전체 반복이 다음 바퀴에 돌려놓을 곡. 대기열을 밀어내지 않게 높이 상한과 자기 스크롤을 준다. */
+.repeatbox {
+  flex: none;
+  margin: 0 var(--sp-3) var(--sp-3);
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px solid var(--line-1);
+  border-radius: var(--r-md);
+  background: var(--surface-inset);
+  font-size: var(--fs-sm);
+}
+.repeatbox[hidden] { display: none; }
+.repeatbox__head { color: var(--text-3); font-size: var(--fs-xs); }
+.repeatbox__head b { color: var(--text-2); font-weight: var(--fw-semi); }
+.repeatbox__list { max-height: min(30vh, 220px); overflow-y: auto; overscroll-behavior: contain; }
+.repeatbox__row { display: flex; align-items: center; gap: var(--sp-2); padding: var(--sp-1) 0; min-width: 0; }
+.repeatbox__rank { flex: none; width: 20px; color: var(--text-4); text-align: center; font-variant-numeric: tabular-nums; }
+.repeatbox__title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-1); }
+.repeatbox__who { flex: none; max-width: 30%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-3); font-size: var(--fs-xs); }
+.repeatbox__more { color: var(--text-4); font-size: var(--fs-xs); }
+
 .qitem {
   position: relative;
   display: grid;

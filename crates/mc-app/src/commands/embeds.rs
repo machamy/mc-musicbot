@@ -140,6 +140,8 @@ pub fn now_playing_embed(
         .footer(CreateEmbedFooter::new(footer));
     if let Some(next) = state.upcoming.first() {
         embed = embed.field("Next Up", truncate(next.track.display_title(), 80), false);
+    } else if let Some(text) = repeat_next_text(state) {
+        embed = embed.field("Next Up", text, false);
     } else if let Some(preview) = &state.autoplay_preview {
         embed = embed.field(
             "Next Up",
@@ -158,6 +160,44 @@ pub fn now_playing_embed(
         embed = embed.url(url);
     }
     embed
+}
+
+/// 대기열이 비어도 전체 반복이면 다음에 돌아올 곡을 말한다.
+fn repeat_next_text(state: &GuildPlayerState) -> Option<String> {
+    Some(match state.repeat_next()? {
+        RepeatNext::Song(item) => {
+            format!("{} (전체 반복)", truncate(item.track.display_title(), 70))
+        }
+        RepeatNext::Shuffled => "튼 곡들을 다시 섞어서 틀어요 (전체 반복)".into(),
+    })
+}
+
+/// 다음 바퀴에 돌아올 곡 목록. 번호는 대기열 뒤로 이어지고 `/제거` 가 그 번호를 그대로 받는다.
+fn repeat_list_field(state: &GuildPlayerState) -> Option<(String, String)> {
+    const SHOWN: usize = 10;
+    let items = state.repeat_items();
+    if items.is_empty() {
+        return None;
+    }
+    // 링크를 넣으면 필드 한도(1024자)를 넘을 수 있어 제목만 적는다.
+    let mut lines: Vec<String> = items
+        .iter()
+        .take(SHOWN)
+        .enumerate()
+        .map(|(i, item)| {
+            format!(
+                "`{:>2}.` {} · {}",
+                state.upcoming.len() + i + 1,
+                truncate(item.track.display_title(), 45),
+                truncate(&describe_requester(item), 20)
+            )
+        })
+        .collect();
+    if items.len() > SHOWN {
+        lines.push(format!("…외 {}곡", items.len() - SHOWN));
+    }
+    lines.push("`/제거` 에 번호를 넣으면 반복에서 빠져요.".into());
+    Some((format!("🔁 다음 바퀴에 돌아올 곡 · {}곡", items.len()), lines.join("\n")))
 }
 
 /// 큐 요약 임베드 (페이지네이션).
@@ -202,6 +242,8 @@ pub fn queue_page_embed(state: &GuildPlayerState, page: usize) -> (CreateEmbed, 
     // C# 과 동일한 "다음 곡" 필드 — 대기열 첫 곡 또는 자동추천 예정 곡.
     if let Some(next) = state.upcoming.first() {
         embed = embed.field("▶ 다음 곡", linked_title(&next.track, 80), false);
+    } else if let Some(text) = repeat_next_text(state) {
+        embed = embed.field("▶ 다음 곡", text, false);
     } else if let Some(preview) = &state.autoplay_preview {
         embed = embed.field(
             "▶ 다음 곡",
@@ -214,7 +256,12 @@ pub fn queue_page_embed(state: &GuildPlayerState, page: usize) -> (CreateEmbed, 
     }
 
     if state.upcoming.is_empty() {
-        embed = embed.field("대기열", "아직 비어 있어요.", false);
+        let text = if state.repeat_next().is_some() {
+            "새로 담은 곡은 없어요. 전체 반복 중이라 튼 곡들이 다시 나와요."
+        } else {
+            "아직 비어 있어요."
+        };
+        embed = embed.field("대기열", text, false);
     } else {
         let start = page * PER_PAGE;
         let lines: Vec<String> = state
@@ -237,6 +284,10 @@ pub fn queue_page_embed(state: &GuildPlayerState, page: usize) -> (CreateEmbed, 
             lines.join("\n"),
             false,
         );
+    }
+
+    if let Some((name, text)) = repeat_list_field(state) {
+        embed = embed.field(name, text, false);
     }
 
     let mut footer = format!(
@@ -471,6 +522,61 @@ mod tests {
     /// 임베드 본문 전체를 한 덩어리 문자열로 — 필드 이름이 바뀌어도 검사가 안 깨지게.
     fn embed_text(embed: &CreateEmbed) -> String {
         serde_json::to_string(embed).expect("임베드 직렬화")
+    }
+
+    fn queued(title: &str) -> QueueItem {
+        QueueItem::new_user(
+            TrackRef {
+                provider: ProviderKind::YouTube,
+                content_id: title.into(),
+                source_url: String::new(),
+                title: Some(title.into()),
+                artist: None,
+                duration: None,
+                variant_key: None,
+                is_live: false,
+            },
+            "신청자".into(),
+            Some(1),
+        )
+    }
+
+    /// 대기열이 비어도 전체 반복이면 돌아올 곡이 두 카드에 다 보인다. 다른 모드의 화면은 그대로다.
+    #[test]
+    fn cards_show_what_the_queue_repeat_brings_back() {
+        let mut state = GuildPlayerState {
+            repeat_mode: RepeatMode::Queue,
+            current_item: Some(queued("지금곡")),
+            cycle_history: vec![queued("돌아올곡"), queued("그다음곡")],
+            ..Default::default()
+        };
+        let card = embed_text(&queue_page_embed(&state, 0).0);
+        for part in ["돌아올곡 (전체 반복)", "다음 바퀴에 돌아올 곡 · 2곡", "` 2.` 그다음곡 · 신청자"] {
+            assert!(card.contains(part), "{part}: {card}");
+        }
+        assert!(!card.contains("아직 비어 있어요."));
+        let playing = state.current_item.clone().unwrap();
+        assert!(embed_text(&now_playing_embed(&state, &playing, None)).contains("돌아올곡 (전체 반복)"));
+
+        // 대기열에 곡이 있으면 그 곡이 다음이고, 반복 목록 번호는 그 뒤로 이어진다.
+        state.upcoming = vec![queued("담은곡")];
+        let card = embed_text(&queue_page_embed(&state, 0).0);
+        assert!(card.contains("` 2.` 돌아올곡") && !card.contains("돌아올곡 (전체 반복)"), "{card}");
+        state.upcoming.clear();
+
+        // 셔플이면 무엇이 먼저일지 단정하지 않는다.
+        state.shuffle_enabled = true;
+        assert!(embed_text(&queue_page_embed(&state, 0).0).contains("다시 섞어서 틀어요"));
+
+        // 긴 목록도 필드 한도(1024자) 안이다.
+        state.cycle_history = (0..30).map(|i| queued(&format!("{i}{}", "가".repeat(90)))).collect();
+        assert!(repeat_list_field(&state).unwrap().1.chars().count() <= 1024);
+
+        for mode in [RepeatMode::Off, RepeatMode::Track] {
+            state.repeat_mode = mode;
+            let card = embed_text(&queue_page_embed(&state, 0).0);
+            assert!(card.contains("아직 비어 있어요.") && !card.contains("다음 바퀴"), "{card}");
+        }
     }
 
     /// `/상태` 의 `🔊 음성` 은 **저장값이 아니라 라이브 연결**을 말한다 (v3 §16 B1).

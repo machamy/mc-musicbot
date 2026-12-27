@@ -65,7 +65,7 @@ pub struct PlayerManager {
 
 /// `/재생` 응답의 ✖ 취소 버튼 결과 — 호출 측이 코디네이터를 어떻게 정리할지 결정한다.
 pub enum CancelOutcome {
-    /// 대기 중이던 곡을 큐에서 제거 (현재 재생엔 영향 없음).
+    /// 대기 중이던 곡이나 다음 바퀴에 돌아올 곡을 제거 (현재 재생엔 영향 없음).
     RemovedUpcoming(String),
     /// 이미 재생 중이던 곡이라 스킵과 동일하게 다음 곡으로 전이.
     SkippedCurrent(String),
@@ -492,13 +492,19 @@ impl PlayerManager {
         let mut state =
             self.db
                 .load_guild_state(guild_id, eff.effective_volume, eff.autoplay_default);
-        if index >= state.upcoming.len() {
+        // 대기열 뒤로 번호를 이어서 다음 바퀴에 돌아올 곡도 고를 수 있다(`queue_page_embed` 와 같은 번호).
+        let waiting = state.upcoming.len();
+        let total = waiting + state.repeat_items().len();
+        if index >= total {
             return Err(format!(
-                "대기열에 없는 순번이에요. 1~{}번 중에서 골라 주세요.",
-                state.upcoming.len()
+                "대기열에 없는 순번이에요. 1~{total}번 중에서 골라 주세요."
             ));
         }
-        let removed = state.upcoming.remove(index);
+        let removed = if index < waiting {
+            state.upcoming.remove(index)
+        } else {
+            state.cycle_history.remove(index - waiting)
+        };
         let _ = self.remote.clear_item_runtime(&removed.id);
         self.db.save_guild_state(&state);
         self.note_queue_len(&state);
@@ -512,7 +518,8 @@ impl PlayerManager {
         Ok(state)
     }
 
-    /// 특정 QueueItem 을 id 로 취소한다. 대기열에 있으면 제거, 현재 재생 중이면 스킵.
+    /// 특정 QueueItem 을 id 로 취소한다. 대기열·반복 목록에 있으면 제거, 현재 재생 중이면 끈다.
+    /// **넘기기와 다르다** — 전체 반복이어도 취소한 곡은 다음 바퀴에 돌아오지 않는다.
     /// (✖ 취소 버튼 전용 — 순번 대신 id 로 찾으므로 그 사이 큐가 바뀌어도 정확히 그 곡만 취소.)
     pub async fn cancel_by_id(&self, guild_id: u64, item_id: &str) -> CancelOutcome {
         let _g = self.gate.lock().await;
@@ -534,8 +541,19 @@ impl PlayerManager {
             return CancelOutcome::RemovedUpcoming(title);
         }
 
+        if let Some(pos) = state.repeat_items().iter().position(|i| i.id == item_id) {
+            let removed = state.cycle_history.remove(pos);
+            self.db.save_guild_state(&state);
+            let title = removed.track.display_title().to_string();
+            self.log.info(
+                "Queue",
+                &format!("Removed {title} from the repeat list for guild {guild_id}."),
+            );
+            return CancelOutcome::RemovedUpcoming(title);
+        }
+
         if state.current_item.as_ref().map(|c| c.id.as_str()) == Some(item_id) {
-            // skip() 과 동일한 전이 — 큐 반복 사이클 보존 포함.
+            // skip() 과 같은 전이지만 반복 목록에는 다시 넣지 않는다.
             let title = state
                 .current_item
                 .as_ref()
@@ -545,9 +563,6 @@ impl PlayerManager {
                 let _ = self.remote.clear_item_runtime(&cur.id);
                 // 취소는 스킵과 같은 전이다 — 통계에도 스킵으로 남긴다.
                 self.record_play(guild_id, &cur, PlayOutcome::Skipped);
-                if state.repeat_mode == RepeatMode::Queue {
-                    state.cycle_history.push(clone_item(&cur));
-                }
                 push_recent(&mut state, cur.track.clone());
             }
             if state.upcoming.is_empty()
@@ -643,7 +658,7 @@ impl PlayerManager {
                     // 큐 반복: 건너뛴 곡도 사이클에 남겨 다음 바퀴에 다시 나오게 한다
                     // (그냥 drain 하면 루프에서 영영 사라진다 — 2026-06-17 감사).
                     for it in state.upcoming.drain(0..position - 1) {
-                        state.cycle_history.push(it);
+                        state.cycle_history.push(clone_item(&it));
                     }
                 } else {
                     // Off/Track: 건너뛴 곡은 사용자의 의도대로 폐기.
@@ -787,11 +802,23 @@ impl PlayerManager {
         (state, skipped)
     }
 
+    #[cfg(test)]
     pub async fn set_repeat(&self, guild_id: u64, mode: RepeatMode) -> GuildPlayerState {
+        self.set_repeat_by(guild_id, mode, None).await
+    }
+
+    /// `by` 는 누가 어디서 바꿨는지. 활동 기록의 재생 조작은 사흘이면 지워져서 파일 로그에도 남긴다.
+    pub async fn set_repeat_by(
+        &self,
+        guild_id: u64,
+        mode: RepeatMode,
+        by: Option<&str>,
+    ) -> GuildPlayerState {
+        let by = by.map(|who| format!(" by {who}")).unwrap_or_default();
         self.mutate(
             guild_id,
             "Playback",
-            &format!("Repeat mode {:?} for guild {guild_id}.", mode),
+            &format!("Repeat mode {mode:?} for guild {guild_id}{by}."),
             |s| {
                 s.repeat_mode = mode;
                 // 큐 반복을 벗어나면 사이클 원본을 비운다 — 안 그러면 Off/Track 동안 쌓인
@@ -1401,10 +1428,13 @@ impl PlayerManager {
 
 // ───────── 공용 전이 함수 ─────────
 
+/// 전체 반복의 다음 바퀴용 사본.
 fn clone_item(item: &QueueItem) -> QueueItem {
     let mut c = item.clone();
     c.id = uuid_like();
     c.requested_at = chrono::Utc::now().to_rfc3339();
+    // 옮긴 위치·재시작 때 저장한 위치는 **이번 재생**에만 쓴다. 남겨 두면 바퀴마다 그 자리부터 나온다.
+    c.start_offset = CsTimeSpan::zero();
     c
 }
 
@@ -1650,6 +1680,135 @@ mod tests {
             .unwrap();
         assert_eq!(state.cycle_history.len(), 1);
         assert_eq!(state.cycle_history[0].track.content_id, "b");
+        cleanup(player, remote, root);
+    }
+
+    fn repeat_songs(state: &GuildPlayerState) -> Vec<&str> {
+        state.repeat_items().iter().map(|item| item.track.content_id.as_str()).collect()
+    }
+
+    fn now(state: &GuildPlayerState) -> &str {
+        state.current_item.as_ref().map(|item| item.track.content_id.as_str()).unwrap_or("")
+    }
+
+    async fn repeating(player: &PlayerManager, guild_id: u64, ids: &[&str]) {
+        for id in ids {
+            player.enqueue(guild_id, user_item(id, 1), false).await;
+        }
+        player.set_repeat(guild_id, RepeatMode::Queue).await;
+    }
+
+    /// 옮긴 위치는 이번 재생에만 쓴다 — 다음 바퀴는 처음부터. 고치기 전에 저장된 반복 목록도 같다.
+    #[tokio::test]
+    async fn a_repeated_song_starts_from_the_beginning() {
+        let (player, remote, root) = temp_player("repeat-offset");
+        let guild_id = 80;
+        repeating(&player, guild_id, &["a", "b"]).await;
+        player.set_current_start_offset(guild_id, CsTimeSpan::from_secs_f64(50.0)).await;
+        player.advance(guild_id).await;
+
+        // 옛 버전이 저장해 둔 반복 목록 — 위치가 남아 있다.
+        let mut old = player.get_state(guild_id).await;
+        old.cycle_history[0].start_offset = CsTimeSpan::from_secs_f64(12535.0);
+        player.db.save_guild_state(&old);
+
+        let state = player.advance(guild_id).await;
+        assert_eq!(now(&state), "a");
+        assert_eq!(state.current_item.unwrap().start_offset.as_secs_f64(), 0.0);
+        cleanup(player, remote, root);
+    }
+
+    /// 재시작해도 지금 곡의 이어 틀 위치와 반복 목록이 그대로 남고, 반복이 이어진다.
+    #[tokio::test]
+    async fn a_restart_keeps_the_resume_point_and_the_repeat_list() {
+        let (player, remote, root) = temp_player("repeat-restart");
+        let guild_id = 81;
+        repeating(&player, guild_id, &["a", "b", "c"]).await;
+        player.advance(guild_id).await;
+        player.set_current_start_offset(guild_id, CsTimeSpan::from_secs_f64(33.0)).await;
+        let before = player.get_state(guild_id).await;
+
+        let again = PlayerManager::new(
+            Arc::new(Db::open(&root.join("musicbot.sqlite")).unwrap()),
+            Arc::new(RemoteStore::open(&root.join("musicbot.sqlite")).unwrap()),
+            player.log.clone(),
+            Arc::new(StdMutex::new(HashSet::new())),
+        );
+        let after = again.get_state(guild_id).await;
+        let ids = |s: &GuildPlayerState| s.cycle_history.iter().map(|i| i.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&after), ids(&before));
+        assert_eq!((now(&after), repeat_songs(&after)), ("b", vec!["a"]));
+        assert_eq!(after.current_item.as_ref().unwrap().start_offset.as_secs_f64(), 33.0);
+        again.advance(guild_id).await;
+        assert_eq!(now(&again.advance(guild_id).await), "a", "바퀴가 처음으로 돌아온다");
+        drop(again);
+        cleanup(player, remote, root);
+    }
+
+    /// 넘긴 곡은 다음 바퀴에 돌아오고, 뺀 곡·취소한 곡은 돌아오지 않는다.
+    #[tokio::test]
+    async fn skipping_keeps_a_song_in_the_repeat_but_removing_does_not() {
+        let (player, remote, root) = temp_player("repeat-remove");
+        let guild_id = 82;
+        repeating(&player, guild_id, &["a", "b", "c", "d"]).await;
+        assert_eq!(repeat_songs(&player.skip(guild_id).await), ["a"]);
+
+        // 나오는 곡을 취소하면 꺼지고 반복에서도 빠진다.
+        let current = player.get_state(guild_id).await.current_item.unwrap().id;
+        assert!(matches!(player.cancel_by_id(guild_id, &current).await, CancelOutcome::SkippedCurrent(_)));
+        let state = player.get_state(guild_id).await;
+        assert_eq!((now(&state), repeat_songs(&state)), ("c", vec!["a"]));
+
+        // 반복 목록의 곡을 뺀다 — 나오는 곡과 대기열은 그대로.
+        let listed = state.cycle_history[0].id.clone();
+        assert!(matches!(player.cancel_by_id(guild_id, &listed).await, CancelOutcome::RemovedUpcoming(_)));
+        assert!(matches!(player.cancel_by_id(guild_id, &listed).await, CancelOutcome::NotFound));
+        let state = player.get_state(guild_id).await;
+        assert_eq!((now(&state), repeat_songs(&state).len(), queue_ids(&state)), ("c", 0, vec!["d"]));
+
+        let mut played = Vec::new();
+        for _ in 0..4 {
+            played.push(now(&player.advance(guild_id).await).to_string());
+        }
+        assert_eq!(played, ["d", "c", "d", "c"]);
+        cleanup(player, remote, root);
+    }
+
+    /// `/제거` 번호는 대기열 뒤로 반복 목록까지 이어진다.
+    #[tokio::test]
+    async fn remove_numbers_run_on_into_the_repeat_list() {
+        let (player, remote, root) = temp_player("repeat-index");
+        let guild_id = 83;
+        repeating(&player, guild_id, &["a", "b", "c", "d"]).await;
+        player.advance(guild_id).await;
+        player.advance(guild_id).await; // 지금 c · 대기 d · 반복 a b
+        assert!(player.remove_upcoming(guild_id, 3).await.is_err());
+        let state = player.remove_upcoming(guild_id, 2).await.unwrap();
+        assert_eq!((queue_ids(&state), repeat_songs(&state)), (vec!["d"], vec!["a"]));
+        let state = player.remove_upcoming(guild_id, 0).await.unwrap();
+        assert!(state.upcoming.is_empty());
+        assert_eq!(repeat_songs(&state), ["a"]);
+        cleanup(player, remote, root);
+    }
+
+    /// 빼거나 비운 뒤에도 곡이 끝나면 재생이 이어진다. 혼자 남은 곡은 자기 자신으로 돌아온다.
+    /// 마지막 곡까지 취소하면 멈춘 채로 남고, 새 곡을 담으면 다시 나온다.
+    #[tokio::test]
+    async fn the_repeat_never_stalls_after_removing_or_clearing() {
+        let (player, remote, root) = temp_player("repeat-stall");
+        let guild_id = 84;
+        repeating(&player, guild_id, &["a", "b"]).await;
+        player.advance(guild_id).await; // 대기열은 비었고 a 가 돌아올 차례
+        let state = player.clear_queue(guild_id).await;
+        assert!(state.upcoming.is_empty() && state.repeat_items().is_empty());
+        for _ in 0..3 {
+            assert_eq!(now(&player.advance(guild_id).await), "b");
+        }
+        let only = player.get_state(guild_id).await.current_item.unwrap().id;
+        player.cancel_by_id(guild_id, &only).await;
+        assert_eq!(now(&player.advance(guild_id).await), "");
+        assert_eq!(now(&player.enqueue(guild_id, user_item("z", 1), false).await), "z");
+        assert_eq!(now(&player.advance(guild_id).await), "z");
         cleanup(player, remote, root);
     }
 
