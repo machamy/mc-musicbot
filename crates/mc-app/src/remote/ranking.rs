@@ -13,6 +13,7 @@ pub fn sort_queue(
     mode: QueueSortMode,
     points: &VotePoints,
 ) {
+    // 돌아온 곡(`repeat_lap > 0`)은 어느 모드에서든 새 신청 뒤에 선다. 수동 우선순위만 이걸 넘는다.
     match mode {
         QueueSortMode::Score => {
             items.sort_by(|left, right| compare_score(left, right, scores, points))
@@ -32,13 +33,14 @@ pub fn request_rounds(
     items: &[QueueItem],
     scores: &HashMap<String, QueueScore>,
 ) -> HashMap<String, i32> {
-    let mut ordered: Vec<(&str, Option<u64>, i64)> = items
+    // 돌아온 곡은 등록순이 앞서도 뒤로 센다 — 안 그러면 같은 사람의 새 신청이 뒷 라운드로 밀린다.
+    let mut ordered: Vec<(&str, Option<u64>, (bool, i64))> = items
         .iter()
         .map(|item| {
             (
                 item.id.as_str(),
                 requester_of(item, scores),
-                original_order(&item.id, scores),
+                (item.repeat_lap > 0, original_order(&item.id, scores)),
             )
         })
         .collect();
@@ -97,7 +99,12 @@ fn compare_fair(
     scores: &HashMap<String, QueueScore>,
     rounds: &HashMap<String, i32>,
 ) -> Ordering {
-    compare_manual(left, right, scores)
+    let place = compare_manual(left, right, scores);
+    // 돌아온 곡끼리는 돌아온 순서 그대로다. 라운드로 다시 줄 세우면 「맨 뒤로 간다」가 깨진다.
+    if place.is_ne() || left.repeat_lap > 0 {
+        return place.then_with(|| compare_tail(left, right, scores));
+    }
+    place
         .then_with(|| {
             let left_round = rounds.get(&left.id).copied().unwrap_or(i32::MAX);
             let right_round = rounds.get(&right.id).copied().unwrap_or(i32::MAX);
@@ -128,7 +135,9 @@ fn compare_manual(
     right: &QueueItem,
     scores: &HashMap<String, QueueScore>,
 ) -> Ordering {
-    manual_rank(right, scores).cmp(&manual_rank(left, scores))
+    manual_rank(right, scores)
+        .cmp(&manual_rank(left, scores))
+        .then_with(|| (left.repeat_lap > 0).cmp(&(right.repeat_lap > 0)))
 }
 
 /// 모든 모드가 공유하는 마지막 결정자: 등록순 → id.
@@ -170,7 +179,8 @@ pub fn wait_score_targets(items: &[QueueItem]) -> Vec<String> {
     let mut seen_requesters = HashSet::new();
     let mut targets = Vec::new();
     for item in items {
-        if item.request_kind != PlaybackRequestKind::User {
+        // 돌아온 곡은 기다린 만큼 앞서지 않는다 — 돌아온 순서를 지킨다.
+        if item.request_kind != PlaybackRequestKind::User || item.repeat_lap > 0 {
             continue;
         }
         let Some(user_id) = item.requested_by_user_id else {

@@ -209,6 +209,8 @@ impl Db {
             ..Default::default()
         };
 
+        // v5.03 까지 전체 반복이 따로 숨겨 두던 곡들. 아래에서 대기열 끝으로 옮긴다.
+        let mut hidden: Vec<QueueItem> = Vec::new();
         if let Ok((vc, paused, shuffle, autoplay, repeat, vol, current, recents, cycle)) = row {
             state.voice_channel_id = vc.map(|v| v as u64);
             state.is_paused = paused != 0;
@@ -222,7 +224,7 @@ impl Db {
             state.effective_volume = vol as i32;
             state.current_item = current.and_then(|j| serde_json::from_str(&j).ok());
             state.recent_tracks = serde_json::from_str(&recents).unwrap_or_default();
-            state.cycle_history = serde_json::from_str(&cycle).unwrap_or_default();
+            hidden = serde_json::from_str(&cycle).unwrap_or_default();
         }
 
         // upcoming 큐.
@@ -235,6 +237,19 @@ impl Db {
                         state.upcoming.push(item);
                     }
                 }
+            }
+        }
+        // 저장은 대기열과 이 칸(`[]`)을 한 트랜잭션에 쓴다. 저장 전에 몇 번을 다시 읽어도 같은 id 로 한 번씩만 붙는다.
+        if state.repeat_mode == RepeatMode::Queue {
+            for mut item in hidden {
+                let known = |other: &QueueItem| other.id == item.id;
+                if state.upcoming.iter().any(known) || state.current_item.as_ref().is_some_and(known) {
+                    continue;
+                }
+                item.returned = true;
+                item.repeat_lap = 1;
+                item.start_offset = CsTimeSpan::zero();
+                state.upcoming.push(item);
             }
         }
         // 로드 시 promote: current 가 비었는데 대기열이 있으면 첫 곡을 현재로 올린다.
@@ -257,7 +272,6 @@ impl Db {
             .as_ref()
             .and_then(|c| serde_json::to_string(c).ok());
         let recents = serde_json::to_string(&state.recent_tracks).unwrap_or_else(|_| "[]".into());
-        let cycle = serde_json::to_string(&state.cycle_history).unwrap_or_else(|_| "[]".into());
         let _ = tx.execute(
             r#"INSERT INTO guild_states(guild_id, voice_channel_id, is_paused, shuffle_enabled, autoplay_enabled, repeat_mode, effective_volume, current_item_json, recent_tracks_json, cycle_history_json, updated_utc)
                VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
@@ -277,7 +291,8 @@ impl Db {
                 state.effective_volume as i64,
                 current_json,
                 recents,
-                cycle,
+                // 이제 안 쓰는 칸이지만 v5.02 로 되돌릴 때 읽으므로 남겨 두고 비운다.
+                "[]",
                 Self::now_iso(),
             ],
         );

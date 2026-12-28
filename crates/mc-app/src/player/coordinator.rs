@@ -1165,7 +1165,7 @@ impl Coordinator {
         }
 
         self.clone()
-            .spawn_virtual_timer(app.clone(), guild_id, generation, duration, start_offset);
+            .spawn_virtual_timer(app.clone(), guild_id, generation, duration, start_offset, current.id.clone());
         VirtualOutcome::Handled
     }
 
@@ -1181,6 +1181,7 @@ impl Coordinator {
         generation: u64,
         duration: Duration,
         start_offset: Duration,
+        item_id: String,
     ) {
         /* **라이브는 끝나는 시각이 없다** (§40).
          *
@@ -1202,7 +1203,7 @@ impl Coordinator {
             }
             // **물리 자연 종료와 같은 순서를 그대로 탄다.** 이걸 재사용하지 않으면
             // 자동재생 보충과 다음 세션 생성이 끊긴다.
-            app.player.advance(guild_id).await;
+            app.player.advance_item(guild_id, &item_id).await;
             crate::player::side_effects::ensure_autoplay(
                 app.clone(),
                 self.clone(),
@@ -1713,6 +1714,7 @@ impl Coordinator {
             app: app.clone(),
             coordinator: self.clone(),
             guild_id,
+            item_id: item.id.clone(),
         };
         let _ = handle.add_event(Event::Track(TrackEvent::End), end_handler);
         let err_handler = TrackErrorHandler {
@@ -1956,6 +1958,8 @@ struct TrackEndHandler {
     app: Arc<App>,
     coordinator: Arc<Coordinator>,
     guild_id: u64,
+    /// 이 핸들이 틀던 항목. 끝나는 순간 누가 넘겼으면 지금 곡은 이미 다른 항목이다.
+    item_id: String,
 }
 
 #[serenity::async_trait]
@@ -1973,11 +1977,16 @@ impl VoiceEventHandler for TrackEndHandler {
         if !list.iter().any(|(s, _)| matches!(s.playing, PlayMode::End)) {
             return None;
         }
-        let state = self.app.player.advance(self.guild_id).await;
+        let (state, advanced) = self.app.player.advance_item(self.guild_id, &self.item_id).await;
         self.app.log.info(
             "Playback",
-            &format!("Completed track for guild {} (advanced).", self.guild_id),
+            &format!(
+                "Completed track for guild {} ({}).",
+                self.guild_id,
+                if advanced { "advanced" } else { "already moved on" }
+            ),
         );
+        // 이미 넘어갔어도 아래는 그대로 한다 — 넘긴 쪽이 아직 안 틀었으면 여기서 이어진다.
         // autoplay 이어가기 (큐 소진 시 preview/추천 사용).
         crate::player::side_effects::ensure_autoplay(
             self.app.clone(),

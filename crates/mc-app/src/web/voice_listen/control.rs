@@ -6,7 +6,7 @@
 
 use super::intent::{Intent, VolumeAsk};
 use super::*;
-use crate::models::{GuildPlayerState, PlaybackRequestKind, QueueItem, RepeatMode, RepeatNext};
+use crate::models::{GuildPlayerState, PlaybackRequestKind, QueueItem, RepeatMode};
 
 impl Hub {
     pub(super) async fn control(self: &Arc<Self>, session: &Arc<Session>, job: &JobMeta, kind: Intent) {
@@ -250,14 +250,8 @@ fn next_text(state: &GuildPlayerState) -> (String, Option<&QueueItem>) {
     if let Some(item) = state.upcoming.first() {
         return (format!("다음 곡: {} ({})", song(item), requester(item)), Some(item));
     }
-    match state.repeat_next() {
-        Some(RepeatNext::Shuffled) => {
-            return ("전체 반복 중이라 튼 곡들을 다시 섞어서 틀어요. 무엇이 먼저일지는 아직 몰라요.".into(), None);
-        }
-        Some(RepeatNext::Song(first)) => {
-            return (format!("전체 반복 중이라 처음 곡으로 돌아가요: {}", song(first)), Some(first));
-        }
-        None => {}
+    if let Some(item) = state.repeats_alone() {
+        return (format!("전체 반복 중인데 다른 곡이 없어서 지금 곡이 다시 나와요: {}", song(item)), Some(item));
     }
     if state.autoplay_enabled && state.repeat_mode == RepeatMode::Off {
         return match &state.autoplay_preview {
@@ -320,10 +314,8 @@ mod tests {
         state.repeat_mode = RepeatMode::Queue;
         state.upcoming.clear();
         assert!(next_text(&state).0.contains("**지금**"), "한 곡뿐이면 그 곡이 다시");
-        state.cycle_history.push(item("처음"));
-        assert!(next_text(&state).0.contains("**처음**"), "반복 중에는 자동추천이 쉰다");
-        state.shuffle_enabled = true;
-        assert!(next_text(&state).1.is_none());
+        state.current_item.as_mut().unwrap().repeat_out = true;
+        assert!(next_text(&state).1.is_none(), "반복에서 뺐으면 다음 곡이 없다");
     }
 
     #[test]

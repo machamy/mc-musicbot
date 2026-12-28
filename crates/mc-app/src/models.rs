@@ -273,6 +273,20 @@ pub struct QueueItem {
     pub start_offset: CsTimeSpan,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loudness_profile: Option<serde_json::Value>, // 사용 안 하지만 round-trip 보존
+    /// 전체 반복으로 대기열에 돌아온 곡. 화면의 🔁 표시와 담기 한도 계산(세지 않음)에 쓴다.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub returned: bool,
+    /// 새 신청은 0, 돌아온 곡은 1부터 — **0 이 언제나 앞이다**(`ranking::sort_queue`).
+    /// 셔플은 이 바퀴 안에서만 섞는다. 전부 한데 섞으면 돌아온 곡이 자꾸 앞에 끼어 어떤 곡은 영영 안 나온다.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub repeat_lap: u32,
+    /// 지금 나오는 이 곡은 끝나도 대기열로 돌아오지 않는다(「반복에서 빼기」).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub repeat_out: bool,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 /// 자동추천 곡의 요청자 표시. 재생 기록에는 요청 종류가 없어서 이 값으로 가른다.
@@ -289,6 +303,9 @@ impl QueueItem {
             requested_at: chrono::Utc::now().to_rfc3339(),
             start_offset: CsTimeSpan::zero(),
             loudness_profile: None,
+            returned: false,
+            repeat_lap: 0,
+            repeat_out: false,
         }
     }
     pub fn new_autoplay(track: TrackRef) -> Self {
@@ -301,6 +318,9 @@ impl QueueItem {
             requested_at: chrono::Utc::now().to_rfc3339(),
             start_offset: CsTimeSpan::zero(),
             loudness_profile: None,
+            returned: false,
+            repeat_lap: 0,
+            repeat_out: false,
         }
     }
 }
@@ -330,7 +350,6 @@ pub struct GuildPlayerState {
     pub effective_volume: i32,
     pub current_item: Option<QueueItem>,
     pub upcoming: Vec<QueueItem>,
-    pub cycle_history: Vec<QueueItem>,
     pub recent_tracks: Vec<TrackRef>,
     /// 휘발성 autoplay 미리보기 (SQLite 비저장).
     pub autoplay_preview: Option<QueueItem>,
@@ -342,34 +361,13 @@ pub struct GuildPlayerState {
     pub virtual_playback: bool,
 }
 
-/// 전체 반복에서 대기열이 비었을 때 다음에 나올 것.
-#[derive(Debug, Clone, Copy)]
-pub enum RepeatNext<'a> {
-    /// 이 곡부터 다시 돈다.
-    Song(&'a QueueItem),
-    /// 셔플이 켜져 있어 다시 섞기 전에는 모른다.
-    Shuffled,
-}
-
 impl GuildPlayerState {
-    /// 이번 바퀴에 이미 나와서 **다음 바퀴에 돌아올 곡들**. 전체 반복이 아니면 비어 있다.
-    pub fn repeat_items(&self) -> &[QueueItem] {
-        if self.repeat_mode == RepeatMode::Queue { &self.cycle_history } else { &[] }
-    }
-
-    /// 대기열이 비었을 때 전체 반복이 다음에 틀 것. 대기열에 곡이 있거나 전체 반복이 아니면 `None`.
-    /// 돌아올 곡이 지금 곡뿐이면 지금 곡이다.
-    pub fn repeat_next(&self) -> Option<RepeatNext<'_>> {
+    /// 전체 반복인데 대기열이 비어 있으면 지금 곡이 다시 나온다. 그 곡을 돌려준다.
+    pub fn repeats_alone(&self) -> Option<&QueueItem> {
         if self.repeat_mode != RepeatMode::Queue || !self.upcoming.is_empty() {
             return None;
         }
-        if self.shuffle_enabled && !self.cycle_history.is_empty() {
-            return Some(RepeatNext::Shuffled);
-        }
-        self.cycle_history
-            .first()
-            .or(self.current_item.as_ref())
-            .map(RepeatNext::Song)
+        self.current_item.as_ref().filter(|item| !item.repeat_out)
     }
 }
 

@@ -29,12 +29,12 @@ pub const ALL: &[CommandDef] = &[
     },
     CommandDef {
         name: "playnow",
-        description: "지금 곡과 대기열을 비우고(반복 중이면 뒤로 보내고) 바로 재생해요.",
+        description: "대기열을 비우고 바로 재생해요. 전체 반복이면 안 비우고 지금 곡만 맨 뒤로 보내요.",
         canonical: "playnow",
     },
     CommandDef {
         name: "바로재생",
-        description: "지금 곡과 대기열을 비우고(반복 중이면 뒤로 보내고) 바로 재생해요.",
+        description: "대기열을 비우고 바로 재생해요. 전체 반복이면 안 비우고 지금 곡만 맨 뒤로 보내요.",
         canonical: "playnow",
     },
     CommandDef {

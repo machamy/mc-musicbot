@@ -8,7 +8,7 @@
 use super::{WatchParty, WebState, remote_page};
 use crate::app::App;
 use crate::models::{
-    CsTimeSpan, PlaylistEntry, PlaylistScope, ProviderKind, QueueItem, RepeatMode, RepeatNext,
+    CsTimeSpan, PlaylistEntry, PlaylistScope, ProviderKind, QueueItem, RepeatMode,
     TrackRef,
 };
 use crate::remote::ranking;
@@ -2381,13 +2381,8 @@ fn ensure_guild_watcher(state: &Arc<WebState>, guild_id: u64) {
                     .as_ref()
                     .map(|item| item.id.as_str())
                     .unwrap_or(""),
-                // 반복 목록에서만 곡이 빠져도(디스코드 `/제거`) 화면이 따라가야 한다.
-                player
-                    .repeat_items()
-                    .iter()
-                    .map(|item| item.id.as_str())
-                    .collect::<Vec<_>>()
-                    .join(","),
+                // 디스코드에서 지금 곡을 반복에서 빼도 화면이 따라가야 한다.
+                player.current_item.as_ref().is_some_and(|item| item.repeat_out),
                 player
                     .upcoming
                     .iter()
@@ -2488,6 +2483,9 @@ impl QueueReject {
 ///
 /// **`0` 은 무제한이다** (§23.1). 예전의 `.max(1)` 클램프는 `0` 을 조용히 `1` 로 바꿔서
 /// 화면에는 "무제한"이라고 뜨는데 서버는 한 곡만 받는 최악의 조합을 만들었다.
+///
+/// 전체 반복으로 돌아온 곡은 중복으로도 한도로도 세지 않는다. 같은 곡을 새로 신청하면
+/// 새 신청이 그 자리를 대신한다(`PlayerManager::replace_returned`).
 pub(super) fn queue_admission(
     track: &TrackRef,
     player: &crate::models::GuildPlayerState,
@@ -2498,20 +2496,19 @@ pub(super) fn queue_admission(
     if player
         .current_item
         .iter()
-        .chain(player.upcoming.iter())
+        .chain(player.upcoming.iter().filter(|item| !item.returned))
         .any(|item| item.track.cache_key() == cache_key)
     {
         return Err(QueueReject::Duplicate);
     }
-    let user_count = player
-        .upcoming
-        .iter()
+    let requested = || player.upcoming.iter().filter(|item| !item.returned);
+    let user_count = requested()
         .filter(|item| item.requested_by_user_id == Some(user_id))
         .count();
     if limit_blocks(settings.max_queue_per_user, user_count + 1) {
         return Err(QueueReject::UserFull(settings.max_queue_per_user));
     }
-    if limit_blocks(settings.max_queue_per_guild, player.upcoming.len() + 1) {
+    if limit_blocks(settings.max_queue_per_guild, requested().count() + 1) {
         return Err(QueueReject::GuildFull(settings.max_queue_per_guild));
     }
     Ok(())
@@ -2820,6 +2817,8 @@ fn queue_item_json(
         "requestedByUserId": item.requested_by_user_id.map(|id| id.to_string()),
         "isMine": item.requested_by_user_id == Some(viewer_user_id),
         "myVote": my_vote.map(QueueVoteKind::api_key),
+        // 전체 반복으로 돌아온 곡 — 화면이 🔁 를 붙인다.
+        "returned": item.returned,
         "round": score.round,
         "score": {
             "waitScore": score.wait_score,
@@ -2874,6 +2873,8 @@ fn current_json(
         "durationSeconds": item.track.duration.map(|duration| duration.as_secs_f64()),
         "requestedByDisplay": item.requested_by_display,
         "requestedByUserId": item.requested_by_user_id.map(|id| id.to_string()),
+        // 끝나도 대기열로 돌아오지 않게 해 둔 곡인가(「반복에서 빼기」).
+        "repeatOut": item.repeat_out,
         // 재생 중인 곡에도 투표할 수 있다 (§10.7). 판정과 표시는 대기열 곡과 똑같다.
         "isMine": viewer.map(|user_id| item.requested_by_user_id == Some(user_id)),
         "myVote": my_vote.map(QueueVoteKind::api_key),
@@ -2966,7 +2967,6 @@ fn playback_payload(
         "botOnline": bot_in_guild(state, player.guild_id),
         // 곡이 바뀌면 다음 곡도 같이 바뀐다 — 같은 프레임에 실어야 화면이 한 번만 움직인다 (V3 §14).
         "next": next_up_json(player),
-        "repeatList": repeat_list_json(player),
         // 다음 곡이 바뀌면 후보의 `●` 자리도 같이 바뀐다. 한 프레임에 실어야 어긋나지 않는다.
         "nextOptions": autoplay_options_json(state_ref, player.guild_id, player),
     })
@@ -2978,18 +2978,13 @@ fn playback_payload(
 /// 자동 추천은 "대기열이 비면 나올 곡"이라 확정이 아니다. 화면이 단정하지 않도록
 /// `source` 를 같이 내려 준다.
 ///
-/// 전체 반복이면 대기열이 비어도 자동 추천이 아니라 튼 곡이 돌아온다(`source: "repeat"`).
-/// 셔플이면 무엇이 먼저일지 몰라 `item` 이 `null` 이다.
+/// 전체 반복인데 대기열이 비었으면 지금 곡이 다시 나온다(`source: "repeat"`).
 fn next_up_json(player: &crate::models::GuildPlayerState) -> Value {
     if let Some(item) = player.upcoming.first() {
         return json!({ "source": "queue", "item": next_item_json(item) });
     }
-    if let Some(next) = player.repeat_next() {
-        let item = match next {
-            RepeatNext::Song(item) => next_item_json(item),
-            RepeatNext::Shuffled => Value::Null,
-        };
-        return json!({ "source": "repeat", "item": item });
+    if let Some(item) = player.repeats_alone() {
+        return json!({ "source": "repeat", "item": next_item_json(item) });
     }
     match player.autoplay_preview.as_ref() {
         Some(item) if player.autoplay_enabled => {
@@ -2997,16 +2992,6 @@ fn next_up_json(player: &crate::models::GuildPlayerState) -> Value {
         }
         _ => json!({ "source": Value::Null, "item": Value::Null }),
     }
-}
-
-/// 다음 바퀴에 돌아올 곡들. 전체 반복이 아니면 비어 있다. 길면 앞부분만 싣고 `total` 로 전체 수를 알린다.
-fn repeat_list_json(player: &crate::models::GuildPlayerState) -> Value {
-    const SHOWN: usize = 100;
-    let items = player.repeat_items();
-    json!({
-        "total": items.len(),
-        "items": items.iter().take(SHOWN).map(next_item_json).collect::<Vec<_>>(),
-    })
 }
 
 /// 자동 재생이 같이 뽑아 둔 후보들 (§8.6).
@@ -3166,7 +3151,6 @@ pub(super) async fn broadcast_queue(state: &Arc<WebState>, guild_id: u64) {
             // 카운트다운이 0이 되는 순간과 다음 곡 줄이 한 번에 움직여 인과가 보인다.
             // 이게 없으면 길드 감시 태스크가 최대 2초 뒤에 `playback` 으로 따라잡는다.
             "next": next_up_json(&player),
-            "repeatList": repeat_list_json(&player),
             /* **후보도 같은 프레임에 실어야 한다.**
              *
              * 예전에는 `next` 만 실었다. 그래서 누가 후보를 고르면 다음 곡 줄은 바뀌는데
@@ -3860,7 +3844,6 @@ async fn api_state_hot(
         "votePoints": points,
         // 다음 곡 (V3 §14) — 이미 메모리에 있는 값을 그대로 싣는다.
         "next": next_up_json(&player),
-        "repeatList": repeat_list_json(&player),
         // 다음 곡 후보들 (§8.6). 고를 게 없으면 빈 배열이라 화면이 예전처럼 한 줄만 그린다.
         "nextOptions": autoplay_options_json(&state, guild_id, &player),
         // 투표 스킵 현황 (V3 §10.5). 진행 중이 아니면 null 이다.
@@ -4533,7 +4516,6 @@ async fn api_state(
         "queue": queue,
         "queueTotal": player.upcoming.len(),
         "next": next_up_json(&player),
-        "repeatList": repeat_list_json(&player),
         "nextOptions": autoplay_options_json(&state, guild_id, &player),
         "settings": ctx.settings,
         "permissions": permissions_json(&state, &ctx),
@@ -5709,7 +5691,10 @@ async fn api_control(
             if !session.is_developer {
                 state.app.coordinator.cancel_current(guild_id).await;
             }
-            state.app.player.skip(guild_id).await;
+            // 위에서 확인한 바로 그 곡만 넘긴다. 그새 끝났으면 이미 다음 곡이라 또 넘기지 않는다.
+            if let Some(item) = &player.current_item {
+                state.app.player.skip_item(guild_id, &item.id).await;
+            }
             if !session.is_developer {
                 let lead = Duration::from_millis(ctx.settings.skip_lead_ms as u64);
                 state.app.coordinator.sync_guild(&state.app, guild_id).await;
@@ -6475,9 +6460,9 @@ async fn bulk_enqueue(
 ) -> BulkOutcome {
     let guild_id = ctx.guild_id();
     let session = &ctx.session;
-    let own = player
-        .upcoming
-        .iter()
+    // 돌아온 곡은 한도에 세지 않는다 (`queue_admission` 과 같은 기준).
+    let requested = || player.upcoming.iter().filter(|item| !item.returned);
+    let own = requested()
         .filter(|item| item.requested_by_user_id == Some(session.user_id))
         .count();
     let room = |limit: i32, used: usize| -> usize {
@@ -6492,7 +6477,7 @@ async fn bulk_enqueue(
     let per_call = as_limit_u32(ctx.settings.bulk_enqueue_limit)
         .map(|limit| limit as usize)
         .unwrap_or(usize::MAX);
-    let cap = room(ctx.settings.max_queue_per_guild, player.upcoming.len())
+    let cap = room(ctx.settings.max_queue_per_guild, requested().count())
         .min(room(ctx.settings.max_queue_per_user, own))
         .min(per_call);
 
@@ -6622,11 +6607,6 @@ struct QueueActionRequest {
     item_id: Option<String>,
 }
 
-/// `대기열 비우기` 가 지울 곡 수 — 대기열과, 전체 반복이 다음 바퀴에 돌려놓을 곡.
-fn clearable_count(player: &crate::models::GuildPlayerState) -> usize {
-    player.upcoming.len() + player.repeat_items().len()
-}
-
 async fn api_queue_action(
     State(state): State<Arc<WebState>>,
     cookies: Cookies,
@@ -6656,8 +6636,7 @@ async fn api_queue_action(
         if let Err(response) = ctx.require_manager() {
             return response;
         }
-        // 대기열이 비어 보여도 전체 반복이 돌려놓을 곡이 있으면 비울 것이 있다.
-        let removed = clearable_count(&player);
+        let removed = player.upcoming.len();
         if removed == 0 {
             return json_error(StatusCode::CONFLICT, "지금은 대기열이 비어 있어요.");
         }
@@ -6689,13 +6668,31 @@ async fn api_queue_action(
     let Some(item_id) = request.item_id.as_deref().filter(|id| !id.is_empty()) else {
         return json_error(StatusCode::BAD_REQUEST, "어떤 곡인지 알려 주지 않았어요.");
     };
-    // 빼기는 다음 바퀴에 돌아올 곡도 고를 수 있다. 핀은 지금 대기열의 순서라 대기열 곡만 받는다.
-    let Some(item) = player
-        .upcoming
-        .iter()
-        .chain(player.repeat_items().iter().filter(|_| request.action == "remove"))
-        .find(|item| item.id == item_id)
-    else {
+    // 지금 곡을 반복에서 빼거나 다시 넣는다. 대기열에서 곡을 빼는 것과 같은 권한이다.
+    if matches!(request.action.as_str(), "repeatOut" | "repeatIn") {
+        let out = request.action == "repeatOut";
+        let Some(item) = player.current_item.as_ref().filter(|item| item.id == item_id) else {
+            return json_error(StatusCode::CONFLICT, "그새 곡이 바뀌었어요. 화면을 새로 받아 볼게요.");
+        };
+        let own = item.requested_by_user_id == Some(ctx.user_id());
+        if !own && !ctx.allows("queueEdit", ctx.settings.queue_edit_rule) {
+            return json_error(StatusCode::FORBIDDEN, "이 곡을 반복에서 뺄 권한이 없어요.");
+        }
+        if !state.app.player.set_repeat_out(guild_id, item_id, out).await {
+            return json_error(StatusCode::CONFLICT, "지금은 전체 반복이 아니거나 그새 곡이 바뀌었어요.");
+        }
+        audit_ok(
+            &state,
+            guild_id,
+            &ctx.session,
+            "queue.repeat",
+            Some(item.track.display_title()),
+            Some(if out { "out" } else { "in" }),
+        );
+        broadcast_playback(&state, guild_id, false).await;
+        return json_ok(json!({ "ok": true }));
+    }
+    let Some(item) = player.upcoming.iter().find(|item| item.id == item_id) else {
         return json_error(StatusCode::NOT_FOUND, "그 대기열 항목을 찾지 못했어요.");
     };
     match request.action.as_str() {
@@ -7520,7 +7517,7 @@ async fn api_playlist_action(
             let existing: HashSet<String> = player
                 .current_item
                 .iter()
-                .chain(player.upcoming.iter())
+                .chain(player.upcoming.iter().filter(|item| !item.returned))
                 .map(|item| item.track.cache_key())
                 .collect();
             // **조용히 자르지 않는다** (V3 §12.3). 담을 수 있는 만큼만 담고 몇 곡이 왜 빠졌는지 알려 준다.
@@ -12918,7 +12915,7 @@ async fn api_enqueue_collection(
     let existing: HashSet<String> = player
         .current_item
         .iter()
-        .chain(player.upcoming.iter())
+        .chain(player.upcoming.iter().filter(|item| !item.returned))
         .map(|item| item.track.cache_key())
         .collect();
     let outcome = bulk_enqueue(&state, &ctx, &tracks, &existing, &player, "재생목록").await;
@@ -13006,7 +13003,7 @@ async fn api_chart_enqueue(
     let existing: HashSet<String> = player
         .current_item
         .iter()
-        .chain(player.upcoming.iter())
+        .chain(player.upcoming.iter().filter(|item| !item.returned))
         .map(|item| item.track.cache_key())
         .collect();
     let outcome = bulk_enqueue(
@@ -15387,63 +15384,70 @@ mod tests {
         assert!(already_played(&["z", "c"], &["a", "b", "c"]));
     }
 
-    /// 대기열이 비어도 전체 반복이면 돌아올 곡을 다음 곡으로 보여 주고, 비울 것이 있다고 센다.
+    fn song(id: &str) -> QueueItem {
+        QueueItem::new_user(
+            TrackRef {
+                provider: ProviderKind::YouTube,
+                content_id: id.into(),
+                source_url: String::new(),
+                title: Some(id.into()),
+                artist: None,
+                duration: None,
+                variant_key: None,
+                is_live: false,
+            },
+            "신청자".into(),
+            Some(7),
+        )
+    }
+
+    fn returned(id: &str) -> QueueItem {
+        QueueItem { returned: true, repeat_lap: 1, ..song(id) }
+    }
+
+    /// 전체 반복에서 곡이 하나뿐이면 그 곡이 다음 곡이다. 반복에서 뺐으면 아니다.
     #[test]
-    fn an_empty_queue_still_shows_and_clears_the_repeat_list() {
-        let song = |id: &str| {
-            QueueItem::new_user(
-                TrackRef {
-                    provider: ProviderKind::YouTube,
-                    content_id: id.into(),
-                    source_url: String::new(),
-                    title: Some(id.into()),
-                    artist: None,
-                    duration: None,
-                    variant_key: None,
-                    is_live: false,
-                },
-                "신청자".into(),
-                Some(7),
-            )
-        };
+    fn a_lone_song_is_its_own_next_under_queue_repeat() {
         let mut player = crate::models::GuildPlayerState {
             repeat_mode: RepeatMode::Queue,
             autoplay_enabled: true,
             autoplay_preview: Some(QueueItem::new_autoplay(song("추천").track)),
             current_item: Some(song("지금")),
-            cycle_history: vec![song("처음"), song("둘째")],
             ..Default::default()
         };
         let next = next_up_json(&player);
-        assert_eq!(next["source"], "repeat");
-        assert_eq!(next["item"]["id"], player.cycle_history[0].id);
-        let list = repeat_list_json(&player);
-        assert_eq!((list["total"].as_u64(), list["items"][1]["requestedByUserId"].as_str()), (Some(2), Some("7")));
-        assert_eq!(clearable_count(&player), 2);
-
-        player.shuffle_enabled = true;
-        assert_eq!(next_up_json(&player), json!({ "source": "repeat", "item": null }));
-
-        // 담은 곡이 있으면 그 곡이 먼저다.
-        player.upcoming.push(song("담은곡"));
+        assert_eq!((&next["source"], &next["item"]["id"]), (&json!("repeat"), &json!(player.current_item.as_ref().unwrap().id)));
+        player.current_item.as_mut().unwrap().repeat_out = true;
+        assert_ne!(next_up_json(&player)["source"], "repeat");
+        player.current_item.as_mut().unwrap().repeat_out = false;
+        player.upcoming.push(returned("돌아온곡"));
         assert_eq!(next_up_json(&player)["source"], "queue");
-        assert_eq!(clearable_count(&player), 3);
-        player.upcoming.clear();
-
-        // 돌아올 곡이 지금 곡뿐이면 비울 것은 없다.
-        player.cycle_history.clear();
-        assert_eq!(next_up_json(&player)["item"]["id"], player.current_item.as_ref().unwrap().id);
-        assert_eq!(clearable_count(&player), 0);
-
-        // 한 곡 반복·반복 없음은 예전 그대로다.
         for mode in [RepeatMode::Track, RepeatMode::Off] {
             player.repeat_mode = mode;
+            player.upcoming.clear();
             assert_eq!(next_up_json(&player)["source"], "autoplay");
-            assert_eq!(repeat_list_json(&player)["total"], 0);
         }
     }
 
-    /// 반복 목록도 다음 곡과 같이 바뀐다 — 한 프레임에 실어야 화면이 어긋나지 않는다.
+    /// 돌아온 곡 때문에 새 신청이 거절되지 않는다 — 한도도 중복도 새 신청만 센다.
+    #[test]
+    fn returned_songs_never_block_a_new_request() {
+        let player = crate::models::GuildPlayerState {
+            repeat_mode: RepeatMode::Queue,
+            current_item: Some(song("지금")),
+            upcoming: vec![song("담은곡"), returned("가"), returned("나"), returned("다")],
+            ..Default::default()
+        };
+        let settings = RemoteGuildSettings { max_queue_per_user: 2, max_queue_per_guild: 2, ..Default::default() };
+        let ask = |id: &str, settings: &RemoteGuildSettings| queue_admission(&song(id).track, &player, 7, settings);
+        assert_eq!(ask("새곡", &settings), Ok(()));
+        assert_eq!(ask("가", &settings), Ok(()), "돌아온 곡과 같은 곡도 새로 신청할 수 있다");
+        assert_eq!(ask("담은곡", &settings), Err(QueueReject::Duplicate));
+        assert_eq!(ask("지금", &settings), Err(QueueReject::Duplicate));
+        let tight = RemoteGuildSettings { max_queue_per_user: 0, max_queue_per_guild: 1, ..settings };
+        assert_eq!(ask("새곡", &tight), Err(QueueReject::GuildFull(1)));
+    }
+
     #[test]
     fn every_frame_that_carries_next_also_carries_the_options() {
         const SOURCE: &str = include_str!("remote.rs");
@@ -15460,7 +15464,7 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("
 ");
-            if !near.contains("\"nextOptions\"") || !near.contains("\"repeatList\"") {
+            if !near.contains("\"nextOptions\"") {
                 missing.push(format!("{}행: {}", index + 1, line.trim()));
             }
         }

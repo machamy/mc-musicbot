@@ -51,7 +51,8 @@ pub fn build_commands() -> Vec<CreateCommand> {
                             .required(true)
                             .add_string_choice("Off", "off")
                             .add_string_choice("Track", "track")
-                            .add_string_choice("Queue", "queue"),
+                            .add_string_choice("Queue", "queue")
+                            .add_string_choice("지금 곡만 빼기 / 다시 넣기 (전체 반복 중)", "current"),
                     );
                 }
                 "autoplay" => {
@@ -1059,7 +1060,24 @@ async fn dispatch(
         }
         "repeat" => {
             ensure_playback_allowed(app, ctx, cmd, false).await?;
-            let mode = match opt_str(cmd, "mode").unwrap_or_default().as_str() {
+            let asked = opt_str(cmd, "mode").unwrap_or_default();
+            let before = app.player.get_state(guild_id).await;
+            if asked == "current" {
+                let item = before.current_item.ok_or("지금 재생 중인 곡이 없어요.")?;
+                let out = !item.repeat_out;
+                if !app.player.set_repeat_out(guild_id, &item.id, out).await {
+                    return Err("지금은 전체 반복이 아니라서 뺄 것이 없어요.".into());
+                }
+                let title = item.track.display_title();
+                let text = if out {
+                    format!("🔁 '{title}' 을(를) 반복에서 뺐어요. 이번에 끝나면 대기열로 안 돌아와요.")
+                } else {
+                    format!("🔁 '{title}' 을(를) 반복에 다시 넣었어요. 끝나면 대기열 맨 뒤로 가요.")
+                };
+                respond_text(ctx, cmd, &text, false).await;
+                return Ok(());
+            }
+            let mode = match asked.as_str() {
                 "track" => RepeatMode::Track,
                 "queue" => RepeatMode::Queue,
                 _ => RepeatMode::Off,
@@ -1081,7 +1099,13 @@ async fn dispatch(
             } else {
                 ""
             };
-            respond_text(ctx, cmd, &format!("🔁 반복: **{label}**{note}"), false).await;
+            let left = before.upcoming.iter().filter(|item| item.returned).count();
+            let kept = match mode {
+                RepeatMode::Queue => "\n끝나거나 넘긴 곡은 대기열 맨 뒤로 가요. 빼려면 `/제거` 를 쓰면 돼요.".to_string(),
+                _ if left > 0 => format!("\n돌아온 {left}곡은 대기열에 남아 한 번씩만 나와요. 바로 비우려면 `/비우기` 를 쓰면 돼요."),
+                _ => String::new(),
+            };
+            respond_text(ctx, cmd, &format!("🔁 반복: **{label}**{note}{kept}"), false).await;
             Ok(())
         }
         "autoplay" => {
@@ -1395,10 +1419,10 @@ async fn handle_play(
                 let state = app.player.play_now(guild_id, item).await;
                 app.coordinator.cancel_current(guild_id).await;
                 app.coordinator.sync_guild(app, guild_id).await;
-                let mode = if state.repeat_mode == RepeatMode::Off {
+                let mode = if state.repeat_mode != RepeatMode::Queue {
                     "대기열을 비웠어요"
                 } else {
-                    "반복 대기열 뒤로 보냈어요"
+                    "나오던 곡은 대기열 맨 뒤로 보냈어요"
                 };
                 respond_with_cancel(
                     ctx,
@@ -1448,10 +1472,10 @@ async fn handle_play(
                 let state = app.player.play_now(guild_id, item).await;
                 app.coordinator.cancel_current(guild_id).await;
                 app.coordinator.sync_guild(app, guild_id).await;
-                let mode = if state.repeat_mode == RepeatMode::Off {
+                let mode = if state.repeat_mode != RepeatMode::Queue {
                     "대기열을 비웠어요"
                 } else {
-                    "반복 대기열 뒤로 보냈어요"
+                    "나오던 곡은 대기열 맨 뒤로 보냈어요"
                 };
                 respond_text(ctx, cmd, &format!("⏯ 바로 재생해요: '{title}' ({mode})"), false).await;
                 return Ok(());

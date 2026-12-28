@@ -1177,6 +1177,23 @@ impl RemoteStore {
         tx.commit()
     }
 
+    /// 손으로 옮긴 순서를 등록순으로 새긴다.
+    pub fn save_original_orders(
+        &self,
+        guild_id: u64,
+        orders: &[(String, i64)],
+    ) -> rusqlite::Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        for (item_id, order) in orders {
+            tx.execute(
+                "UPDATE remote_queue_scores SET original_order = ?3 WHERE guild_id = ?1 AND item_id = ?2",
+                params![guild_id as i64, item_id, order],
+            )?;
+        }
+        tx.commit()
+    }
+
     pub fn set_manual_priority(
         &self,
         guild_id: u64,

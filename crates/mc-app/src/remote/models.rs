@@ -1493,6 +1493,11 @@ pub fn audit_text(
             Some(title) => format!("**{title}** 이 싫어요 {count}개로 대기열에서 내려갔어요"),
             None => format!("어떤 곡이 싫어요 {count}개로 대기열에서 내려갔어요"),
         },
+        "queue.repeat" => {
+            let song = item.map(|title| format!("**{title}** 을")).unwrap_or_else(|| "지금 곡을".into());
+            let what = if after == Some("in") { "반복에 다시 넣었어요" } else { "반복에서 뺐어요" };
+            format!("{actor}님이 {song} {what}")
+        }
         "queue.clear" => format!("{actor}님이 대기열 {count}곡을 비웠어요"),
         "playlist.enqueue" => match playlist_name(item) {
             Some(name) => format!("{actor}님이 재생목록 **{name}** 에서 {count}곡을 담았어요"),

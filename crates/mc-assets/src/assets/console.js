@@ -185,7 +185,7 @@ const SORT_MODES = [
 const REPEAT_MODES = [
   { value: 'off',   label: '반복 없음', desc: '대기열이 비면 재생이 멈춰요.' },
   { value: 'track', label: '한 곡 반복', desc: '지금 곡을 계속 다시 틀어요. 대기열은 그대로 기다려요.' },
-  { value: 'queue', label: '전체 반복', desc: '대기열 끝까지 가면 처음으로 돌아가요.' },
+  { value: 'queue', label: '전체 반복', desc: '끝나거나 넘긴 곡이 대기열 맨 뒤로 돌아가요.' },
 ];
 
 /**

@@ -2883,7 +2883,7 @@ function iso8601Seconds(text) {
 
 /** 검색결과·차트·최근·보관함이 공유하는 트랙 행 */
 function trackRow(track, source, extra, opts) {
-  const inQueue = store.get().queue.some((item) => trackKey(item.track) === trackKey(track));
+  const inQueue = store.get().queue.some((item) => !item.returned && trackKey(item.track) === trackKey(track));
   const add = inQueue
     ? h('span', { class: 'chip', tip: '이미 대기열에 있는 곡이에요' }, '담김')
     : setLock(bindAct(h('button', { class: 'iconbtn', type: 'button', tip: '대기열에 담기', 'aria-label': '대기열에 담기' }, '＋'),
@@ -2913,7 +2913,7 @@ function trackRow(track, source, extra, opts) {
 
 async function enqueue(track) {
   const key = trackKey(track);
-  const dup = store.get().queue.find((item) => trackKey(item.track) === key);
+  const dup = store.get().queue.find((item) => !item.returned && trackKey(item.track) === key);
   if (dup) {
     toast('이미 대기열에 있는 곡이에요.', 'warn');
     setRailTab('queue');
@@ -3012,53 +3012,7 @@ function buildQueuePane() {
     head,
     el.whyOrder,
     buildSeedBox(),
-    el.queueList,
-    el.repeatBox = h('div', { class: 'repeatbox', hidden: true, role: 'region', 'aria-label': '다음 바퀴에 돌아올 곡' }));
-}
-
-/** 전체 반복이 다음 바퀴에 돌려놓을 곡들. 전체 반복이 아니면 비어 있다. */
-const repeatTotal = () => Number(store.get().repeatList?.total) || 0;
-
-/** 대기열 아래의 반복 목록. 대기열이 비어 보여도 무엇이 돌아올지 보여 주고, 여기서 바로 뺄 수 있다. */
-function renderRepeatBox(state) {
-  const total = repeatTotal();
-  el.repeatBox.hidden = !total;
-  if (!total) { el.repeatBox.__key = ''; clear(el.repeatBox); return; }
-  const items = state.repeatList.items || [];
-  const me = String(state.user?.id || '');
-  const first = state.queue.length;
-  // 대기열은 몇 초마다 다시 그린다. 안 바뀌었으면 건드리지 않아야 스크롤과 포커스가 남는다.
-  const key = JSON.stringify([state.repeatList, first, me, can('queueEdit'), can('search'), !!state.player?.shuffleEnabled]);
-  if (el.repeatBox.__key === key) return;
-  el.repeatBox.__key = key;
-  const row = (item, index) => {
-    const mine = !!me && String(item.requestedByUserId || '') === me;
-    const remove = bindAct(h('button', {
-      class: 'vote vote--danger', type: 'button', 'data-testid': 'repeat-remove',
-      tip: '반복에서 빼기', 'aria-label': `${trackTitle(item.track)} 반복에서 빼기`,
-    }, '✕'), async () => {
-      const ok = await confirmSheet({
-        title: '이 곡을 반복에서 뺄까요', desc: trackTitle(item.track), danger: true, confirmText: '빼기',
-      });
-      if (ok) call(() => api('/queue/action', { body: { action: 'remove', itemId: item.id } }), '반복에서 뺐어요. 다음 바퀴에 안 나와요.');
-    });
-    // 대기열에서 빼는 것과 같은 권한이다 — 내 곡은 `search` 만 있어도 뺄 수 있다.
-    setLock(remove, !(mine ? can('queueEdit') || can('search') : can('queueEdit')),
-      lockReason(mine ? 'search' : 'queueEdit'));
-    return h('div', { class: 'repeatbox__row', 'data-testid': 'repeat-item' },
-      h('span', { class: 'repeatbox__rank' }, String(first + index + 1)),
-      h('span', { class: 'repeatbox__title', tip: trackTitle(item.track) }, trackTitle(item.track)),
-      h('span', { class: 'repeatbox__who' }, item.requestedByDisplay || '알 수 없음'),
-      remove);
-  };
-  const body = h('div', { class: 'repeatbox__list' }, items.map(row),
-    total > items.length ? h('div', { class: 'repeatbox__more' }, `…외 ${total - items.length}곡`) : null);
-  const keep = el.repeatBox.lastElementChild?.scrollTop || 0;
-  put(clear(el.repeatBox),
-    h('div', { class: 'repeatbox__head' }, h('b', null, '🔁 다음 바퀴에 돌아올 곡'), ` ${total}곡`,
-      state.player?.shuffleEnabled ? ' · 순서는 다시 섞어요' : ''),
-    body);
-  body.scrollTop = keep;
+    el.queueList);
 }
 
 function renderQueueHead(state) {
@@ -3085,19 +3039,16 @@ function renderQueueHead(state) {
   }, 'ⓘ'));
 
   el.whyOrder.hidden = total < 5;
-  el.queueClear.hidden = !can('queueEdit') || tierOf() === 'member' || !(total + repeatTotal());
+  el.queueClear.hidden = !can('queueEdit') || tierOf() === 'member' || !total;
   setLock(el.queueClear, !can('queueEdit'), lockReason('queueEdit'));
   renderSortTick();
 }
 
 async function clearQueue() {
-  const back = repeatTotal();
-  const total = (queueTotal || store.get().queue.length) + back;
+  const total = queueTotal || store.get().queue.length;
   const ok = await confirmSheet({
     title: '대기열을 비울까요',
-    desc: back
-      ? `다음 바퀴에 돌아올 ${back}곡까지 ${total}곡이 전부 지워져요. 지금 나오는 곡은 남아요. 되돌릴 수 없어요.`
-      : `${total}곡이 전부 지워져요. 되돌릴 수 없어요.`,
+    desc: `${total}곡이 전부 지워져요. 지금 나오는 곡은 남아요. 되돌릴 수 없어요.`,
     danger: true, confirmText: `${total}곡 비우기`,
   });
   if (!ok) return;
@@ -3299,7 +3250,6 @@ function renderQueue(state) {
    * `trackRow` 가 대기열을 보고 그 표시를 정하므로, 대기열이 바뀔 때 같이 다시 그린다. */
   renderQueueSearch();
   renderQueueHead(state);
-  renderRepeatBox(state);
   const items = state.queue;
   noteQueueScores(items);
   if (!items.length) {
@@ -3307,7 +3257,7 @@ function renderQueue(state) {
     setVirtPad(0, 0);
     clear(el.queueList).appendChild(state.hotAt
       ? (state.next?.source === 'repeat'
-        ? emptyState('🔁', '전체 반복 중이에요', '새로 담은 곡은 없고, 튼 곡들이 처음부터 다시 나와요.')
+        ? emptyState('🔁', '다른 곡이 없어요', '전체 반복 중이라 지금 곡이 다시 나와요. 곡을 담으면 그 곡이 먼저예요.')
         : emptyState('🎧', '대기열이 비었어요', '검색해서 다음 곡을 담아 보세요.'))
       : skeletonRows(4));
     return;
@@ -3618,7 +3568,7 @@ function apHeldBanner() {
   if (repeat === 'off' || !autoplayIsOn(player)) return null;
   const word = repeat === 'track' ? '한 곡 반복' : '대기열 반복';
   const off = bindAct(h('button', { class: 'btn btn--sm', type: 'button' }, '반복 끄기'),
-    () => control('repeat', null, { mode: 'off' }));
+    () => setRepeat('off'));
   setLock(off, !can('playback'), lockReason('playback'));
   return h('div', { class: 'ap__held' },
     h('span', { class: 'ap__held-icon', 'aria-hidden': 'true' }, '🔁'),
@@ -4206,6 +4156,49 @@ function createQueueItem(item) {
   return node;
 }
 
+const queueRepeats = (state) => String(state.player?.repeatMode || '').toLowerCase() === 'queue';
+
+/** 전체 반복으로 대기열 맨 뒤에 돌아온 곡의 표시. 반복을 끈 뒤에도 남는다 — 왜 새 신청보다 뒤인지 알 수 있게. */
+function returnedChip(state) {
+  const tip = queueRepeats(state)
+    ? '전체 반복으로 돌아온 곡이에요. 새로 담은 곡이 먼저 나와요. ✕ 로 빼면 다시 안 와요'
+    : '전체 반복 때 돌아온 곡이에요. 지금은 전체 반복이 아니라 한 번만 나와요';
+  return h('span', {
+    class: 'chip', 'data-testid': 'returned-mark', tip, 'aria-label': tip, style: { marginLeft: 'var(--sp-2)' },
+  }, queueRepeats(state) ? '🔁 반복' : '🔁 한 번만');
+}
+
+/** 지금 곡을 반복에서 빼거나 다시 넣는 버튼. 전체 반복일 때만 있다. 재생은 그대로 이어진다. */
+function repeatOutButton(current, state) {
+  if (!queueRepeats(state)) return null;
+  const out = !!current.repeatOut;
+  const mine = String(current.requestedByUserId || '') === String(state.user?.id || '-');
+  const button = bindAct(h('button', {
+    class: 'btn btn--sm btn--ghost', type: 'button', 'data-testid': 'repeat-out', 'aria-pressed': String(out),
+    tip: out ? '다시 넣으면 이 곡이 끝난 뒤 대기열 맨 뒤로 가요' : '이번에 끝나면 대기열로 안 돌아와요. 재생은 그대로예요',
+  }, out ? '🔁 반복에 다시 넣기' : '🔁 이 곡만 반복에서 빼기'), async () => {
+    const done = await call(() => api('/queue/action', {
+      body: { action: out ? 'repeatIn' : 'repeatOut', itemId: current.id },
+    }), out ? '반복에 다시 넣었어요. 끝나면 대기열 맨 뒤로 가요.' : '반복에서 뺐어요. 이번에 끝나면 안 돌아와요.');
+    const now = store.get().current;
+    if (done && now?.id === current.id) store.patch({ current: Object.assign({}, now, { repeatOut: !out }) });
+  });
+  // 대기열에서 빼는 것과 같은 권한이다 — 내 곡은 `search` 만 있어도 된다.
+  setLock(button, !(can('queueEdit') || (mine && can('search'))), lockReason(mine ? 'search' : 'queueEdit'));
+  return button;
+}
+
+/** 반복을 바꾼다. 전체 반복에서 벗어나면 돌아온 곡이 어떻게 되는지 알린다 — 버튼이 세 모드를 돌아서 잘못 누르기 쉽다. */
+async function setRepeat(mode) {
+  const state = store.get();
+  const was = queueRepeats(state);
+  const left = state.queue.some((item) => item.returned);
+  const done = await control('repeat', null, { mode });
+  if (done === null) return;
+  if (mode === 'queue') toast('전체 반복이에요. 끝나거나 넘긴 곡은 대기열 맨 뒤로 가요.', 'ok');
+  else if (was && left) toast('전체 반복을 껐어요. 🔁 돌아온 곡은 대기열에 남아 한 번씩만 나와요.', 'ok');
+}
+
 function updateQueueItem(node, item, index, rounds) {
   node.__item = item;
   node.dataset.id = item.id;
@@ -4234,6 +4227,7 @@ function updateQueueItem(node, item, index, rounds) {
   put(clear(p.who),
     personButton(item.requestedByUserId, item.requestedByDisplay || '알 수 없음'),
     `의 ${round}번째 곡`,
+    item.returned ? returnedChip(state) : null,
     item.isMine ? h('span', { class: 'chip chip--accent', style: { marginLeft: 'var(--sp-2)' } }, '내 곡') : null);
   p.who.setAttribute('data-tip', `${item.requestedByDisplay || '누군가'}님이 이 서버에서 담은 ${round}번째 곡이에요`);
 
@@ -5236,7 +5230,7 @@ function buildStage() {
     () => {
       const order = ['off', 'queue', 'track'];
       const current = String(store.get().player?.repeatMode || 'off').toLowerCase();
-      control('repeat', null, { mode: order[(order.indexOf(current) + 1) % order.length] });
+      setRepeat(order[(order.indexOf(current) + 1) % order.length]);
     });
 
   el.shuffleBtn = bindAct(h('button', { class: 'pbtn', type: 'button', tip: '무작위 섞기', 'aria-label': '무작위 섞기' }, '🎲'),
@@ -5567,26 +5561,26 @@ async function pickNextOption(itemId) {
   await call(() => api('/autoplay/pick', { body: { itemId } }));
 }
 
-/** 대기열이 비었을 때 전체 반복이 돌려놓을 곡. 셔플이면 무엇이 먼저일지 아직 모른다(`item: null`). */
+/** 전체 반복에서 곡이 하나뿐이면 지금 곡이 다시 나온다. */
 function renderRepeatNext(next) {
-  const track = next.item?.track || null;
+  const track = next.item.track;
   el.nextRow.hidden = false;
   el.nextRow.dataset.kind = 'repeat';
-  const key = `repeat:${track ? trackKey(track) : ''}`;
+  const key = `repeat:${trackKey(track)}`;
   if (el.nextRow.__key === key) return;
   el.nextRow.__key = key;
   put(clear(el.nextRow),
     h('span', { class: 'nextrow__tag' }, '🔁 다음 (전체 반복)'),
-    mqText(track ? trackTitle(track) : '튼 곡들을 다시 섞어서 틀어요', 'nextrow__title'),
-    track ? h('span', { class: 'nextrow__sub' }, `· ${next.item.requestedByDisplay || '알 수 없음'}`) : null);
-  el.nextRow.setAttribute('data-tip', '전체 반복이 켜져 있어서 튼 곡들이 다시 나와요. 누가 곡을 담으면 그 곡이 먼저예요');
-  bindContextTarget(el.nextRow, () => (track ? trackMenu(track, { source: 'queued' }) : null));
+    mqText(trackTitle(track), 'nextrow__title'),
+    h('span', { class: 'nextrow__sub' }, '· 다른 곡이 없어서 다시 나와요'));
+  el.nextRow.setAttribute('data-tip', '전체 반복 중이고 대기열이 비어서 이 곡이 다시 나와요. 곡을 담으면 그 곡이 먼저예요');
+  bindContextTarget(el.nextRow, () => trackMenu(track, { source: 'queued' }));
   marquee.scan(el.nextRow);
 }
 
 function renderNextRow(state) {
   const next = state.next;
-  if (next?.source === 'repeat') { renderRepeatNext(next); return; }
+  if (next?.source === 'repeat' && next.item?.track) { renderRepeatNext(next); return; }
   if (!next || !next.item || !next.item.track) { el.nextRow.hidden = true; return; }
   const fromAutoplay = next.source === 'autoplay';
   const track = next.item.track;
@@ -7535,7 +7529,7 @@ function renderNow(state) {
   // 서버가 `current.score` 를 안 실어 주는 동안에는 대기열에 있던 시절의 점수를 쓴다.
   const nowScore = scoreForCurrent(current);
   clear(el.nowVoters);
-  if (current) el.nowVoters.appendChild(nowVoteButtons(current));
+  if (current) put(el.nowVoters, nowVoteButtons(current), repeatOutButton(current, state));
   /* 지금 곡의 점수도 대기열 줄과 **같은 모양**으로 보여준다.
    * 대기열에 있을 때는 계산식과 총점이 보이다가 재생이 시작되는 순간 사라졌는데,
    * 정작 이 곡이 몇 점인지 제일 궁금한 때가 지금이다. 순서를 바꾸지 않는다는 것만
@@ -9165,7 +9159,7 @@ function openModeSheet() {
         h('code', null, formulaOf(id))))),
       h('div', { class: 'modecmp__note' },
         h('h3', null, '동점이면 어떻게 되나요'),
-        h('p', null, '관리자가 맨 앞으로 올린 곡이 언제나 먼저 나가요. 그다음은 점수가 높은 순, 점수까지 같으면 먼저 신청한 곡이 앞이에요.'),
+        h('p', null, '관리자가 맨 앞으로 올린 곡이 언제나 먼저 나가요. 전체 반복으로 돌아온 곡(🔁)은 새로 담은 곡 뒤에, 돌아온 순서대로 서요. 그다음은 점수가 높은 순, 점수까지 같으면 먼저 신청한 곡이 앞이에요.'),
         h('h3', null, '순서가 저절로 움직여요'),
         h('p', null, `지금 이 서버는 ${sortPeriodSeconds()}초마다 순서를 다시 정해요. 대기열이 길어지면 주기가 더 늘어나요. 대기열 헤더의 숫자가 다음 재정렬까지 남은 초예요.`))),
     actions: can('sortMode')
@@ -11342,7 +11336,6 @@ async function loadHot() {
     nextSortAt: data.nextSortAt || null,
     next: data.next || null,
     nextOptions: data.nextOptions || {},
-    repeatList: data.repeatList || null,
     skipVote: data.skipVote || null,
     presence: data.presence || store.get().presence,
     hotAt: Date.now(),
@@ -11408,7 +11401,7 @@ async function boot() {
   store.subscribe(['presence'], renderPresenceSummary);
   // `watch` 도 본다 — 같이보기 표가 붙고 떨어지려면 명단이 바뀔 때 다시 그려야 한다.
   store.subscribe(['presence', 'members', 'intentStatus', 'watch'], renderMembers);
-  store.subscribe(['queue', 'queueMode', 'permissions', 'suspension', 'tier', 'conn', 'hotAt', 'settings', 'superLike', 'repeatList'], renderQueue);
+  store.subscribe(['queue', 'queueMode', 'permissions', 'suspension', 'tier', 'conn', 'hotAt', 'settings', 'superLike', 'player', 'next'], renderQueue);
   store.subscribe(['current', 'player', 'permissions', 'suspension', 'tier', 'settings', 'conn', 'next', 'nextOptions', 'skipVote', 'stream'], renderNow);
   store.subscribe(['chat', 'chatDelta', 'permissions', 'suspension', 'tier', 'conn', 'settings', 'coldAt'], renderChat);
   store.subscribe(['liked', 'saved', 'playlists', 'permissions', 'suspension', 'tier'], renderLibrary);
@@ -11550,7 +11543,6 @@ async function boot() {
           nextSortAt: data.nextSortAt || null,
           next: data.next !== undefined ? data.next : store.get().next,
           nextOptions: data.nextOptions !== undefined ? data.nextOptions : store.get().nextOptions,
-          repeatList: data.repeatList !== undefined ? data.repeatList : store.get().repeatList,
         });
       }
       if (type === 'playback' && data) {
@@ -11558,7 +11550,6 @@ async function boot() {
         // 곡이 바뀌면 다음 곡도 같이 바뀌고, 스킵 투표는 리셋된다 (§10.5·§14.2)
         if (data.next !== undefined) store.patch({ next: data.next });
         if (data.nextOptions !== undefined) store.patch({ nextOptions: data.nextOptions });
-        if (data.repeatList !== undefined) store.patch({ repeatList: data.repeatList });
         if (data.currentId !== undefined && data.currentId !== store.get().current?.id) store.patch({ skipVote: null });
       }
     },
