@@ -61,6 +61,8 @@ const STALE_AFTER: Duration = Duration::from_secs(4);
 const PER_GUILD_PENDING: usize = 2;
 /// 한 서버에서 동시에 찾는 곡 수. 곡 찾기는 25초까지 걸릴 수 있어 받아쓰기 줄 밖에서 따로 돈다.
 const PER_GUILD_FINDING: usize = 3;
+/// 한 서버에서 동시에 「부른 말인지」 묻는 수. 넘치는 말은 묻지 않고 안 부른 것으로 본다.
+const PER_GUILD_JUDGING: usize = 2;
 /// 「찾고 있어요」를 보내는 데 쓰는 시간 상한.
 const FINDING_NOTICE_LIMIT: Duration = Duration::from_secs(3);
 /// 곡 찾기가 이보다 길어지면 채팅에 「찾고 있어요」를 한 번 남긴다.
@@ -284,22 +286,40 @@ struct Job {
 
 // ───────────────────────── 허브 ─────────────────────────
 
-/// 지금 곡을 찾는 자리 — 서버마다 [`PER_GUILD_FINDING`]. 다시 입장해 세션이 바뀌어도 앞서 찾던 것까지 센다.
-#[derive(Default)]
-struct Finding(Mutex<HashMap<u64, Arc<tokio::sync::Semaphore>>>);
+/// 서버마다 정해진 수의 자리 — 곡 찾기([`PER_GUILD_FINDING`])와 부른 말 묻기([`PER_GUILD_JUDGING`])가 따로 쓴다.
+/// 다시 입장해 세션이 바뀌어도 앞서 하던 것까지 센다.
+struct Seats {
+    per_guild: usize,
+    taken: Mutex<HashMap<u64, Arc<tokio::sync::Semaphore>>>,
+}
 
-impl Finding {
+impl Seats {
+    fn new(per_guild: usize) -> Self {
+        Self { per_guild, taken: Mutex::default() }
+    }
+
     /// 자리 하나. 꽉 찼으면 `None`. 돌려준 것을 버리면(끝나거나 죽어도) 자리가 빈다.
     fn seat(&self, guild_id: u64) -> Option<tokio::sync::OwnedSemaphorePermit> {
-        self.0
+        self.taken
             .lock()
             .unwrap()
             .entry(guild_id)
-            .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(PER_GUILD_FINDING)))
+            .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(self.per_guild)))
             .clone()
             .try_acquire_owned()
             .ok()
     }
+}
+
+/// 애매한 말을 물을 자리 하나 — 자리와 하루 몫이 모두 남았을 때만. 자리가 없으면 하루 몫도 쓰지 않는다.
+fn judging_seat(
+    judging: &Seats,
+    infer: &crate::song_infer::SongInfer,
+    guild_id: u64,
+    day: i64,
+) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    let seat = judging.seat(guild_id)?;
+    infer.take_budget(crate::song_infer::Work::Calling, guild_id, day).then_some(seat)
 }
 
 pub struct Hub {
@@ -312,7 +332,8 @@ pub struct Hub {
     registered: Mutex<HashMap<u64, Weak<tokio::sync::Mutex<songbird::Call>>>>,
     next_epoch: AtomicU64,
     jobs: mpsc::Sender<Job>,
-    finding: Finding,
+    finding: Seats,
+    judging: Seats,
     /// 서버마다 마지막 넘기기(음성·멘션) — 두 사람이 같이 말해도 한 곡만 넘긴다.
     skips: Mutex<HashMap<u64, Instant>>,
     /// (서버, 사람)마다 최근 1분 멘션.
@@ -335,7 +356,8 @@ pub fn spawn(state: Arc<WebState>) {
         registered: Mutex::new(HashMap::new()),
         next_epoch: AtomicU64::new(1),
         jobs: tx,
-        finding: Finding::default(),
+        finding: Seats::new(PER_GUILD_FINDING),
+        judging: Seats::new(PER_GUILD_JUDGING),
         skips: Mutex::default(),
         mentions: Mutex::default(),
         speaker: speak::Speaker::default(),
@@ -833,24 +855,48 @@ impl Hub {
             return;
         }
         let Some(kind) = decision.intent else {
-            if decision.note.is_some() {
-                // 음악봇 근처 말인데 안 걸렸다 — 몇 번인지만 센다(글은 남기지 않는다).
-                // 판단 모델 후보(decision.ask)도 여기로 온다: 음악봇에는 판단 모델이 없어 담지 않는다
-                // (음성 비서가 같은 채널에 있으면 그쪽이 판단 모델로 처리한다).
-                session.inner.lock().unwrap().counters.near_miss += 1;
-                history::append(
-                    &self.state.app.config.data_root,
-                    job.guild_id,
-                    serde_json::json!({
-                        "id": meta.id,
-                        "kind": "near",
-                        "user": job.user_id.to_string(),
-                        "audioMs": audio_ms,
-                        "sttMs": result.ms,
-                        "engine": result.engine(),
-                        "wake": { "caught": false, "note": decision.note.as_deref().map(history::safe_note) },
-                    }),
-                );
+            // 음악봇 근처 말인데 안 걸렸다 — 몇 번인지만 센다(글은 남기지 않는다).
+            let near = decision.note.as_deref().map(|note| {
+                serde_json::json!({
+                    "id": meta.id,
+                    "kind": "near",
+                    "user": job.user_id.to_string(),
+                    "audioMs": audio_ms,
+                    "sttMs": result.ms,
+                    "engine": result.engine(),
+                    "wake": { "caught": false, "note": history::safe_note(note) },
+                })
+            });
+            // 애매하면 판단 모델에 묻는다. 받아쓰기 줄을 막지 않게 따로 돌린다.
+            if let Some(ask) = decision.ask
+                && let Some(judging) = self.may_judge(job.guild_id)
+            {
+                {
+                    let mut rec = meta.rec.lock().unwrap();
+                    rec.insert("id".into(), serde_json::json!(meta.id));
+                    rec.insert("kind".into(), serde_json::json!("wake"));
+                    rec.insert("user".into(), serde_json::json!(job.user_id.to_string()));
+                    rec.insert("audioMs".into(), serde_json::json!(audio_ms));
+                    rec.insert("sttMs".into(), serde_json::json!(result.ms));
+                    rec.insert("engine".into(), serde_json::json!(result.engine()));
+                    rec.insert("wake".into(), serde_json::json!({ "caught": true, "note": "판단 모델이 부른 말로 봄 → 곡 담기" }));
+                    rec.insert("intent".into(), serde_json::json!("play"));
+                }
+                let play = PlayAsk {
+                    query: ask.query,
+                    heard: decision.rest.unwrap_or_default(),
+                    title: decision.span.map(|span| (pcm, span)),
+                    now: false,
+                    began: Instant::now(),
+                    deadline: job.ended + crate::song_infer::WHOLE_LIMIT,
+                };
+                let wake = words.first().cloned().unwrap_or_else(|| intent::DEFAULT_WAKE.into());
+                let hub = self.clone();
+                tokio::spawn(async move { hub.judge_and_play(session, meta, judging, ask.heard, wake, play, near).await });
+                return;
+            }
+            if let Some(near) = near {
+                self.keep_near(&session, job.guild_id, near);
             }
             return;
         };
@@ -948,6 +994,56 @@ impl Hub {
             intent::Intent::NotCommand => {}
         }
         self.keep_record(&meta, handled);
+    }
+
+    fn keep_near(&self, session: &Session, guild_id: u64, near: serde_json::Value) {
+        session.inner.lock().unwrap().counters.near_miss += 1;
+        history::append(&self.state.app.config.data_root, guild_id, near);
+    }
+
+    /// 애매한 말을 판단 모델에 물어도 되나 — AI 곡 알아듣기를 켠 서버만, 동시 수와 하루 몫 안에서.
+    fn may_judge(&self, guild_id: u64) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let app = &self.state.app;
+        if !app.song_infer.is_enabled() || !app.remote.load_guild_settings(guild_id).voice_smart_search {
+            return None;
+        }
+        judging_seat(&self.judging, &app.song_infer, guild_id, chrono::Utc::now().timestamp().div_euclid(86_400))
+    }
+
+    /// 부른 말인지 묻고, 그렇다면 담는다. 아니면 조용히 끝낸다 — 친구들끼리 한 말일 수 있다.
+    async fn judge_and_play(
+        self: Arc<Self>,
+        session: Arc<Session>,
+        meta: JobMeta,
+        judging: tokio::sync::OwnedSemaphorePermit,
+        heard: String,
+        wake: String,
+        play: PlayAsk,
+        near: Option<serde_json::Value>,
+    ) {
+        let began = play.began;
+        let (calling, cost) = self.state.app.song_infer.is_calling(&heard, &wake).await;
+        drop(judging);
+        // 받아쓴 글은 남기지 않는다.
+        self.state.app.log.info(
+            "VoiceListen",
+            &format!(
+                "Unclear wake word in guild {}: judged {} in {} ms (${cost:.5}).",
+                meta.guild_id,
+                if calling { "a call" } else { "not a call" },
+                began.elapsed().as_millis(),
+            ),
+        );
+        let seat = if calling { self.finding.seat(meta.guild_id) } else { None };
+        let Some(_seat) = seat else {
+            if let Some(near) = near {
+                self.keep_near(&session, meta.guild_id, near);
+            }
+            return;
+        };
+        session.inner.lock().unwrap().counters.woke += 1;
+        self.play(&session, &meta, play).await;
+        self.keep_record(&meta, began);
     }
 
     /// 「최근 음성 요청」 화면용 한 줄을 남긴다(받아쓴 글 없이).
@@ -1459,6 +1555,7 @@ async fn worker(hub: Arc<Hub>, mut rx: mpsc::Receiver<Job>) {
 async fn refresher(hub: Arc<Hub>) {
     loop {
         hub.refresh().await;
+        hub.state.app.song_infer.requests().sweep(Instant::now());
         tokio::select! {
             _ = tokio::time::sleep(REFRESH_EVERY) => {}
             _ = hub.wake_up.notified() => {}
@@ -1701,7 +1798,7 @@ mod tests {
     /// 서버마다 정해진 수까지만 동시에 찾는다. 끝난 것(작업이 죽은 것도)의 자리는 바로 빈다.
     #[tokio::test]
     async fn finding_seats_are_per_guild_and_come_back() {
-        let finding = Finding::default();
+        let finding = Seats::new(PER_GUILD_FINDING);
         let mut seats: Vec<_> = (0..PER_GUILD_FINDING).map(|_| finding.seat(1).unwrap()).collect();
         assert!(finding.seat(1).is_none());
         assert!(finding.seat(2).is_some(), "다른 서버는 막지 않는다");
@@ -1714,6 +1811,23 @@ mod tests {
         assert!(finding.seat(1).is_some());
         drop(seats);
         assert_eq!((0..9).map_while(|_| finding.seat(1).map(std::mem::forget)).count(), PER_GUILD_FINDING);
+    }
+
+    /// 부른 말 묻기는 서버마다 정해진 수까지만 같이 돌고, 다 써도 곡 찾기의 자리와 하루 몫은 그대로다.
+    #[tokio::test]
+    async fn judging_is_limited_and_never_eats_the_song_share() {
+        use crate::song_infer::{DAILY_CALLINGS_PER_GUILD, SongInfer, Work};
+        let (judging, infer) = (Seats::new(PER_GUILD_JUDGING), SongInfer::disabled());
+        let held: Vec<_> = (0..PER_GUILD_JUDGING).map(|_| judging_seat(&judging, &infer, 1, 7).unwrap()).collect();
+        for _ in 0..200 {
+            assert!(judging_seat(&judging, &infer, 1, 7).is_none(), "자리가 없다");
+        }
+        assert!(judging_seat(&judging, &infer, 2, 7).is_some(), "다른 서버는 막지 않는다");
+        drop(held);
+        // 자리가 없어 못 물은 200번은 하루 몫을 쓰지 않았다.
+        let asked = (0..500).filter(|_| judging_seat(&judging, &infer, 1, 7).is_some()).count();
+        assert_eq!(asked + PER_GUILD_JUDGING, DAILY_CALLINGS_PER_GUILD as usize);
+        assert!(infer.take_budget(Work::Song, 1, 7), "판정을 다 써도 곡 찾기는 된다");
     }
 
     /// 오래 걸릴 때만 「찾고 있어요」를 한 번 — 알리는 동안에도 찾기는 계속되고, 결과보다 늦게 나가지 않는다.

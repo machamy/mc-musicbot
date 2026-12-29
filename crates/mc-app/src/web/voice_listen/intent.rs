@@ -4,12 +4,15 @@
 //! 알아들어야 하므로 판정 함수와 시험은 **원본 그대로** 옮겼다(바뀐 곳: `convo::name_key` 를 이 파일로,
 //! 시험 전용이던 `parse_play` 를 공개). 판정을 바꿀 때는 원본을 먼저 고치고 이 파일을 통째로 다시 옮긴다.
 //! 음성 비서에만 있는 부분(1차 권한·서명·대답 문구, 판단 모델 프롬프트 `judge_prompt`, 곡명 다시 받아쓰기
-//! `pick_title`)은 옮기지 않았다 — 음악봇에는 판단 모델이 없어 [`Decision::ask`] 후보는 기록만 하고 담지 않는다.
+//! `pick_title`)은 옮기지 않았다.
 //!
 //! **원본에 없는 것(v4.98)**: 바로 틀기·지금/다음 곡 묻기·일시정지·이어 틀기·볼륨([`parse_question`]·[`parse_control`]).
 //! 넘기기처럼 음악봇이 직접 들을 때만 처리한다. 원본에는 아직 없으니 통째로 다시 옮길 때 지우지 않게 주의한다.
 //!
 //! **원본에 없는 것(v5.01)**: 끝소리만 다른 호출어([`find_wake_vowel`]).
+//!
+//! **원본에 없는 것(v5.05)**: 말 맨 앞의 깨진 「헤이」([`SOFT_HEY`])·「음악부」·「마참보」([`soft_name`]), 곡 제목 속 부정 말([`negated`]),
+//! 판단 모델에 묻기(후보 [`Decision::ask`] 를 `song_infer::SongInfer::is_calling` 이 본다).
 //!
 //! 순수 함수만 있다(디스코드·HTTP·두뇌 없음).
 
@@ -48,6 +51,10 @@ const HEY: &str = r"헤이|해이|에이|헤의|해의|해외|헤일|하이|케�
 /// Cohere Transcribe가 짧은 말에서 적는 꼴(2026-12-24 합성 음성) — 카드 결제·가수 이름으로도 쓰는 말이라 **정확한 호출어** 앞에서만 받는다
 /// ("테이 음악 복고풍 틀어줘"를 비슷한 호출어로 보지 않게)
 const HEY_EXACT: &str = "페이|테이";
+/// "헤이"가 깨진 꼴 중 흔한 낱말과 겹치는 것(2026-12-28 운영) — **말 맨 앞**에서, 곡 담기만 받는다
+const SOFT_HEY: [&str; 5] = ["베이", "배이", "해", "A", "a"];
+/// 봇 이름(마참뮤직)으로 부른 꼴 — 기본 호출어를 쓰는 서버에서 곡 담기만 받는다("에이 마참보 …", 2026-12-28 운영)
+const NICKNAME: &str = "마참봇";
 
 // ───────────────────────── 호출어 ─────────────────────────
 
@@ -328,6 +335,56 @@ fn find_wake_vowel(text: &str, words: &[String]) -> Option<(String, String)> {
     None
 }
 
+/// 말 맨 앞의 깨진 「헤이」([`SOFT_HEY`]) 뒤 말. 뒤에 띄어쓰기나 문장부호가 있어야 한다("해외 …"·"Apple …"은 아님)
+fn after_soft_hey(text: &str) -> Option<&str> {
+    let text = text.trim_start_matches(|c: char| !c.is_alphanumeric());
+    SOFT_HEY
+        .iter()
+        .find_map(|hey| text.strip_prefix(hey).filter(|rest| rest.starts_with(|c: char| !c.is_alphanumeric())))
+        .map(|rest| rest.trim_start_matches(|c: char| !c.is_alphanumeric()))
+}
+
+/// 말 맨 앞 낱말이 호출어의 "봇"만 깨진 꼴인가 — 앞 글자는 모두 같은 소리, 글자 수가 같고, 끝 글자가 ㅂ 소리 + ㅜ("음악부").
+/// 봇 이름은 ㅗ·ㅓ 도 받는다("마참보"). (들린 낱말, 뒤 말, 봇 이름인가)
+fn soft_name(text: &str, words: &[String]) -> Option<(String, String, bool)> {
+    let word: String = text.chars().take_while(|c| c.is_alphanumeric()).collect();
+    let heard: Vec<char> = word.chars().collect();
+    let matches = |name: &str, vowels: &[u32]| {
+        let name: Vec<char> = name.chars().filter(|c| !c.is_whitespace()).collect();
+        let last = name.len().saturating_sub(1);
+        name.len() >= 3
+            && heard.len() == name.len()
+            && heard[..last].iter().zip(&name).all(|(a, b)| same_sound(*a, *b))
+            && jamo(name[last]).is_some_and(|j| j.0 == 7)
+            && jamo(heard[last]).is_some_and(|j| j.0 == 7 && vowels.contains(&j.1))
+    };
+    // 중성 번호: ㅗ(ㅓ도 같은 묶음) = 4, ㅜ = 13
+    let nick = words.iter().any(|w| key(w) == DEFAULT_WAKE) && matches(NICKNAME, &[4, 13]);
+    (nick || words.iter().any(|w| matches(w, &[13])))
+        .then(|| (word.clone(), text[word.len()..].trim().to_string(), nick))
+}
+
+/// 「헤이」(깨진 꼴 포함) 뒤의 "음악부"·"마참보" — (들린 낱말, 뒤 말). "에이 음악부 …"는 투덜대는 말일 수 있어 여기서 받지 않는다
+/// (판단 모델에 묻는다).
+fn find_wake_soft(text: &str, words: &[String]) -> Option<(String, String)> {
+    let clear = hey_regex().find_iter(text).find_map(|m| {
+        let grumble = m.as_str().ends_with("에이");
+        soft_name(text[m.end()..].trim_start_matches(|c: char| !c.is_alphanumeric()), words)
+            .filter(|(_, _, nick)| *nick || !grumble)
+    });
+    clear
+        .or_else(|| after_soft_hey(text).and_then(|rest| soft_name(rest, words)))
+        .map(|(word, rest, _)| (word, rest))
+}
+
+/// 곡 이름까지 갖춘 곡 담기인가(꾸미는 말뿐이면 아니다).
+fn asks_for_song(rest: &str) -> bool {
+    match parse_play_why(rest).0 {
+        Intent::Play(q) | Intent::PlayNow(q) => !only_manner(&q),
+        _ => false,
+    }
+}
+
 /// 「음악도 ○○ 틀어줘」의 ○○ 가 곡명이 아니라 꾸미는 말뿐인가 — 이때 "음악도"는 조사가 붙은 말이다.
 fn only_manner(q: &str) -> bool {
     const MANNER: [&str; 33] = [
@@ -367,6 +424,8 @@ fn find_wake_start(text: &str, words: &[String]) -> Option<(Option<String>, Stri
 pub struct JudgeAsk {
     /// 호출어로 들린 낱말
     pub word: String,
+    /// 판단 모델에 보여 줄 말 — 부른 것 같은 자리부터 끝까지(그 앞 대화는 넣지 않는다)
+    pub heard: String,
     pub query: String,
 }
 
@@ -402,8 +461,8 @@ fn title_span(text: &str, q: &str) -> Option<(usize, usize)> {
 }
 
 /// 헤이 뒤 낱말이 호출어와 조금 비슷한가(앞 두 글자 중 하나가 같은 소리) — 판단 모델 후보.
-/// (들린 낱말, 그 뒤 말)
-fn near_wake(text: &str, words: &[String]) -> Option<(String, String)> {
+/// (들린 낱말, 그 뒤 말, 헤이부터 끝까지)
+fn near_wake(text: &str, words: &[String]) -> Option<(String, String, String)> {
     for m in hey_regex().find_iter(text) {
         let tail = text[m.end()..].trim_start_matches(|c: char| !c.is_alphanumeric());
         let word: String = tail.chars().take_while(|c| c.is_alphanumeric()).collect();
@@ -418,10 +477,18 @@ fn near_wake(text: &str, words: &[String]) -> Option<(String, String)> {
                 && w.iter().zip(&wc).take(2).any(|(a, b)| same_sound(*a, *b))
         });
         if close {
-            return Some((word.clone(), tail[word.len()..].trim().to_string()));
+            let heard = text[m.start()..].trim_start_matches(|c: char| !c.is_alphanumeric());
+            return Some((word.clone(), tail[word.len()..].trim().to_string(), heard.trim().to_string()));
         }
     }
-    None
+    // 깨진 「헤이」 뒤의 비슷한 말("해 음악도 …"), 「헤이」까지 빠진 "음악부 …"
+    let opening = text.trim_start_matches(|c: char| !c.is_alphanumeric());
+    if let Some(rest) = after_soft_hey(text)
+        && let Some((word, after, _)) = near_wake(&format!("헤이 {rest}"), words)
+    {
+        return Some((word, after, opening.trim().to_string()));
+    }
+    soft_name(opening, words).map(|(word, after, _)| (word, after, opening.trim().to_string()))
 }
 
 /// 받아쓴 말 → 음악봇 판정. ① 헤이 + 호출어 ② 헤이 + 비슷한 호출어(볶·보·법·꽃·보웃) ③ 말 맨 앞 호출어(헤이 빠짐, 곡 담기만)
@@ -441,11 +508,22 @@ pub fn decide(text: &str, words: &[String]) -> Decision {
             })
         })
         .or_else(|| {
-            find_wake_vowel(text, words)
-                .filter(|(_, r)| match parse_play_why(r).0 {
-                    Intent::Play(q) | Intent::PlayNow(q) => !only_manner(&q),
-                    _ => false,
+            // 「A 음악볶 …」·「베이 음악본 …」 — 깨진 헤이를 떼면 맨 앞 호출어다
+            after_soft_hey(text)
+                .and_then(|rest| find_wake_start(rest, words))
+                .map(|(w, r)| {
+                    let name = w.unwrap_or_else(|| "호출어".into());
+                    (format!("깨진 헤이+'{name}'"), r, true)
                 })
+        })
+        .or_else(|| {
+            find_wake_soft(text, words)
+                .filter(|(_, r)| asks_for_song(r))
+                .map(|(w, r)| (format!("헤이+깨진 호출어 '{w}'"), r, true))
+        })
+        .or_else(|| {
+            find_wake_vowel(text, words)
+                .filter(|(_, r)| asks_for_song(r))
                 .map(|(w, r)| (format!("헤이+끝소리만 다른 호출어 '{w}'"), r, true))
         });
     if let Some((via, rest, play_only)) = found {
@@ -492,8 +570,9 @@ pub fn decide(text: &str, words: &[String]) -> Decision {
         };
     }
     // 규칙에는 안 걸렸지만 헤이 뒤가 조금 비슷하고 곡 담기 꼴이면 판단 모델에 묻는다
-    if let Some((word, rest)) = near_wake(text, words)
+    if let Some((word, rest, heard)) = near_wake(text, words)
         && let (Intent::Play(q) | Intent::PlayNow(q), _) = parse_play_why(&rest)
+        && !only_manner(&q)
     {
         let note = format!(
             "헤이+'{word}' — 호출어와 조금 비슷, 곡 담기 꼴 '{}' → 판단 모델에 물음",
@@ -504,7 +583,7 @@ pub fn decide(text: &str, words: &[String]) -> Decision {
             intent: None,
             note: Some(note),
             span,
-            ask: Some(JudgeAsk { word, query: q }),
+            ask: Some(JudgeAsk { word, heard, query: q }),
             rest: Some(rest),
         };
     }
@@ -858,6 +937,36 @@ fn is_skip(rest: &str, words: &[String]) -> bool {
 /// 부정 — 낱말 그대로("안", "말고", "마", "못")면 곡 요청이 아니다("밤편지 말고 …", "안 틀어도 돼")
 const NEGATIONS: [&str; 6] = ["안", "말고", "마", "말아", "못", "하지마"];
 
+/// 하지 말라는 말인가. 끝이 「틀어줘」 같은 부탁이면 앞말은 곡 이름이라 그 안의 "안 돼"·"가지 마"는 부정으로 보지 않는다 —
+/// 부탁하는 동사에 붙은 부정("안 틀어줘", "틀지 마 … 틀어줘", "하지 마 틀어줘")과 "말고"만 막는다. 부탁이 아니면 예전처럼 낱말만으로 막는다.
+fn negated(rest: &str, words: &[String]) -> bool {
+    let has = words
+        .iter()
+        .any(|w| NEGATIONS.contains(&w.as_str()) || w.ends_with("지마") || w.ends_with("지말아"));
+    // 붙여 쓴 「안틀어줘」·「못틀어줘」 — 낱말로는 안 보이지만 동사를 떼면 「안」·「못」이 남는다.
+    let glued = verb_regex()
+        .captures(rest)
+        .is_some_and(|asked| matches!(asked["q"].split_whitespace().last(), Some("안" | "못")));
+    if glued {
+        return true;
+    }
+    if !has || is_skip(rest, words) {
+        return has;
+    }
+    let Some(asked) = verb_regex().captures(rest) else {
+        return true;
+    };
+    let title: Vec<String> = asked["q"].split_whitespace().map(key).filter(|w| !w.is_empty()).collect();
+    static STOP: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let stop = STOP.get_or_init(|| {
+        Regex::new(r"(?:^|\s)(?:틀|듣|넣|담|끄|멈추|넘기|(?:재생|추가|플레이)\s?하)지\s?(?:마|말)").expect("부정 정규식")
+    });
+    title.iter().any(|w| w == "말고")
+        || matches!(title.last().map(String::as_str), Some("안" | "못"))
+        || title.concat() == "하지마"
+        || stop.is_match(&title.join(" "))
+}
+
 /// 음악봇 호출어 뒤 말 → 의도. 순수 함수(LLM을 거치지 않는다).
 /// 정지·부정 표현이 있으면 곡 요청이 아니고, 물음(물음표·의문 어미)은 명령이 아니다. 운영 흐름은 [`decide`]를 쓴다
 #[cfg(test)]
@@ -890,10 +999,7 @@ fn parse_play_why(rest: &str) -> (Intent, &'static str) {
     if !question && let Some(found) = parse_control(&joined) {
         return found;
     }
-    if words
-        .iter()
-        .any(|w| NEGATIONS.contains(&w.as_str()) || w.ends_with("지마") || w.ends_with("지말아"))
-    {
+    if negated(rest, &words) {
         return (Intent::NotCommand, "부정 말");
     }
     // 물음은 명령이 아니다("내 목소리 들려?", "밤편지 틀어 줄래?")
@@ -1796,6 +1902,7 @@ mod tests {
             a.ask,
             Some(JudgeAsk {
                 word: "음마구".into(),
+                heard: "헤이 음마구 밤편지 틀어줘".into(),
                 query: "밤편지".into()
             })
         );
@@ -1853,6 +1960,85 @@ mod tests {
         let wrong: Vec<_> = plain.iter().filter(|t| decide(t, &d()).intent.is_some()).collect();
         assert!(wrong.is_empty(), "{wrong:?}");
         println!("깨진 호출어 15가지: 예전 {}, 지금 15 / 평범한 말 {}개 중 잘못 받음 {}", 15 - added, plain.len(), wrong.len());
+    }
+
+    /// 2026-12-28 운영에서 놓친 말 — 「헤이」와 호출어가 함께 깨지고 곡 이름에 「안 돼」가 들었다.
+    #[test]
+    fn broken_wake_words_with_a_request_are_taken() {
+        for (t, q) in [
+            ("에이 마참보 신창섭 이해가 안 돼 들어줘", "신창섭 이해가 안 돼"),
+            ("음악본 신청섭외 이해가 안 돼. 틀어줘.", "신청섭외 이해가 안 돼"),
+            ("A 음악부 신청 수업에 이해가 안 돼. 들어줘.", "신청 수업에 이해가 안 돼"),
+            ("베이 음악본 신창섭에 이해가 안 돼 틀어줘", "신창섭에 이해가 안 돼"),
+            ("해 음악부 신창섭에 이해가 안돼 바로 들어줘", "신창섭에 이해가 안돼"),
+            ("A 음악볶 밤편지 담아줘", "밤편지"),
+            ("해, 음악봇 밤편지 틀어줘", "밤편지"),
+            ("헤이 음악부 밤편지 틀어줘", "밤편지"),
+            ("헤이 마참봇 밤편지 틀어줘", "밤편지"),
+            ("에이 음악본 밤편지 틀어줘", "밤편지"),
+        ] {
+            let got = decide(t, &d());
+            assert_eq!(got.intent, Some(Intent::Play(q.into())), "{t}: {got:?}");
+            assert!(got.span.is_some(), "{t}");
+        }
+        // 호출어를 바꾼 서버에서는 기본 호출어도 봇 이름도 안 걸린다
+        let w = vec!["뮤직봇".to_string()];
+        assert_eq!(decide("에이 마참보 밤편지 틀어줘", &w).intent, None);
+        assert_eq!(decide("해 뮤직부 밤편지 틀어줘", &w).intent, Some(Intent::Play("밤편지".into())));
+    }
+
+    /// 친구들끼리 하는 말에는 끼어들지 않는다 — 담지도, 판단 모델에 보내지도 않는다.
+    #[test]
+    fn friends_talking_are_left_alone() {
+        for t in [
+            "음악도 고치고 있었어요", "배드애플은 음악계의 기본값 같은 거지", "에이 그건 아니지", "에이 음악부는 재미없어",
+            "해 음악부 활동 재밌었어", "음악부 신입 뽑는대", "A 음악부 누구야", "공부해 음악부 밤편지 틀어줘", "마참내 음악 틀어줘",
+            "해 지기 전에 음악 틀어줘", "베이 음악 좋더라", "해 음악 좀 틀어줘", "해 음악부 멈춰", "A 음악봇 넘겨줘", "베이 음악봇 볼륨 50",
+            "해 음악부 노래 틀어줘", "마참보 뭐야", "에이 마참보 좋더라", "헤이 마참보 멈춰", "이해가 안 돼 틀어줘", "에이 안 돼 틀어줘",
+            "Apple 음악 틀어줘", "내가 어제 음악부 노래 틀어줬잖아", "헤이 마참보 틀지 마",
+        ] {
+            let got = decide(t, &d());
+            assert_eq!((got.intent.clone(), got.ask.clone()), (None, None), "{t}: {got:?}");
+        }
+        // 애매한 말 — 스스로 담지 않고 판단 모델에 묻는다. 부른 자리 앞의 대화는 넘기지 않는다.
+        for (t, heard) in [
+            ("에이 음악부 밤편지 틀어줘", "에이 음악부 밤편지 틀어줘"),
+            ("에이 음악도 밤편지 틀어줘", "에이 음악도 밤편지 틀어줘"),
+            ("해 음악도 밤편지 틀어줘", "해 음악도 밤편지 틀어줘"),
+            ("음악부 밤편지 틀어줘", "음악부 밤편지 틀어줘"),
+            ("마참보 밤편지 틀어줘", "마참보 밤편지 틀어줘"),
+            ("팀장이 짜증나 에이, 음악부 밤편지 틀어줘", "에이, 음악부 밤편지 틀어줘"),
+        ] {
+            let got = decide(t, &d());
+            assert_eq!(got.intent, None, "{t}: {got:?}");
+            assert_eq!(got.ask.map(|a| (a.heard, a.query)), Some((heard.into(), "밤편지".into())), "{t}");
+        }
+    }
+
+    /// 곡 이름 속 부정 말은 곡 이름이다. 하지 말라는 말은 그대로 막는다. 멘션도 같은 판정이다.
+    #[test]
+    fn negation_inside_a_title_is_a_title() {
+        for (rest, q) in [
+            ("이해가 안 돼 틀어줘", "이해가 안 돼"),
+            ("신창섭 이해가 안 돼. 들어줘.", "신창섭 이해가 안 돼"),
+            ("울지 마 틀어줘", "울지 마"),
+            ("떠나지마 틀어줘", "떠나지마"),
+            ("GOT7 하지하지마 틀어줘", "GOT7 하지하지마"),
+            ("안 아픈 척 담아줘", "안 아픈 척"),
+            ("가지 말아 틀어줘", "가지 말아"),
+            ("만지지 마 틀어줘", "만지지 마"),
+        ] {
+            assert_eq!(parse_play(rest), Intent::Play(q.into()), "{rest}");
+            assert_eq!(decide_typed(rest), Typed::Command(Intent::Play(q.into())), "{rest}");
+        }
+        for rest in [
+            "틀지 마", "밤편지 틀지 마", "밤편지 틀지마 줘", "밤편지 안 틀어줘", "밤편지 못 틀어줘", "안 틀어줘", "하지 마 틀어줘", "하지마",
+            "밤편지 틀지 마 좋은날 틀어줘", "밤편지 말고 좋은날 틀어줘", "그거 재생하지 마 이거 틀어줘", "밤편지 틀지 말아 줘", "안 넘겨도 돼",
+            "밤편지 안틀어줘", "밤편지 못틀어줘", "안틀어줘", "이해가 안 돼", "넘기지 마", "끄지 마 틀어줘", "밤편지 틀면 안 돼",
+        ] {
+            assert_eq!(parse_play(rest), Intent::NotCommand, "{rest}");
+            assert_eq!(decide_typed(rest), Typed::Command(Intent::NotCommand), "{rest}");
+        }
     }
 
     #[test]

@@ -11,6 +11,10 @@
 //!   길이 상한(서버 설정, 기본 10분)을 넘는 영상도 뺀다. 전부 빠지면 더 넓게 다시 검색하고,
 //!   그래도 없으면 「긴 모음 영상뿐인데 담을까?」로 되묻는다.
 
+//!
+//! **예외(오너 승인 2026-12-29)**: 들은 말 그대로 찾은 결과의 1위이고 조회수가 [`FAMOUS_VIEWS`] 이상이면 제목에 Remix 가
+//! 있어도 남긴다([`rank_literal`]) — 그 제목 자체가 곡 이름인 패러디 곡이 있다(「… (… 존박 Remix)」).
+
 use crate::media::ytdlp::SearchHit;
 use crate::models::TrackRef;
 
@@ -18,6 +22,8 @@ use crate::models::TrackRef;
 pub const DEFAULT_MAX_MINUTES: u32 = 10;
 pub const MIN_MAX_MINUTES: u32 = 3;
 pub const MAX_MAX_MINUTES: u32 = 60;
+/// 「널리 알려진 곡」으로 보는 조회수.
+pub const FAMOUS_VIEWS: u64 = 1_000_000;
 
 /// 사용자가 말로 바란 것. 받아쓴 말(원문·곡명·다시 받아쓰기)에서 읽는다.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -298,22 +304,37 @@ const MIN_SONG_SECS: f64 = 60.0;
 /// 노래 영상인가 — 뉴스·강의·쇼츠 같은 것을 뺀다. 공식·Topic·인증 채널이 아니면 제목·채널에 노래라는 신호가
 /// 하나는 있어야 한다. 원곡 우선·커버·긴 모음 규칙은 [`rank`] 가 그대로 본다.
 pub fn is_song_video(hit: &SearchHit) -> bool {
+    if not_a_song(hit) {
+        return false;
+    }
     let title = hit.track.display_title().to_lowercase();
     let channel = hit.track.artist.as_deref().unwrap_or("").to_lowercase();
     let both = format!("{title} | {channel}");
-    if NOT_SONG.iter().any(|word| both.contains(word)) {
-        return false;
-    }
-    if hit
+    channel.ends_with(" - topic") || SONG_SIGNS.iter().any(|word| both.contains(word))
+}
+
+/// 뉴스·강의·쇼츠처럼 노래가 아닌 것이 분명한 영상.
+pub fn not_a_song(hit: &SearchHit) -> bool {
+    let title = hit.track.display_title().to_lowercase();
+    let channel = hit.track.artist.as_deref().unwrap_or("").to_lowercase();
+    let both = format!("{title} | {channel}");
+    NOT_SONG.iter().any(|word| both.contains(word))
+        || hit
         .track
         .duration
         .as_ref()
         .is_some_and(|duration| duration.as_secs_f64() < MIN_SONG_SECS)
         || hit.track.source_url.contains("/shorts/")
-    {
-        return false;
-    }
-    channel.ends_with(" - topic") || SONG_SIGNS.iter().any(|word| both.contains(word))
+}
+
+/// 널리 알려진 영상인가(노래인지는 따로 본다).
+pub fn is_famous(hit: &SearchHit) -> bool {
+    hit.views.unwrap_or(0) >= FAMOUS_VIEWS
+}
+
+/// 널리 알려진 노래 영상인가.
+pub fn is_famous_song(hit: &SearchHit) -> bool {
+    is_famous(hit) && is_song_video(hit)
 }
 
 pub fn traits_of(hit: &SearchHit, max_secs: f64) -> Traits {
@@ -468,11 +489,25 @@ pub struct Ranking {
 
 /// 검색 결과 묶음(검색어별)을 합쳐 순위를 매긴다. 같은 영상은 한 번만(가장 좋은 순위로).
 pub fn rank(lists: &[Vec<SearchHit>], wants: Wants, max_minutes: u32) -> Ranking {
+    rank_sparing(lists, wants, max_minutes, None)
+}
+
+/// [`rank`] 과 같되 **들은 말 그대로 찾은** 결과 `heard`(거르기 전 순서)의 1위가 널리 알려진 곡이면 제목의 Remix 를
+/// 탓하지 않는다. 커버·라이브·노래방·긴 모음은 그대로 뺀다.
+pub fn rank_literal(heard: &[SearchHit], lists: &[Vec<SearchHit>], wants: Wants, max_minutes: u32) -> Ranking {
+    let spare = heard.first().filter(|hit| hit.views.unwrap_or(0) >= FAMOUS_VIEWS).map(|hit| hit.track.content_id.clone());
+    rank_sparing(lists, wants, max_minutes, spare.as_deref())
+}
+
+fn rank_sparing(lists: &[Vec<SearchHit>], wants: Wants, max_minutes: u32, spare_remix: Option<&str>) -> Ranking {
     let max_secs = f64::from(max_minutes.clamp(MIN_MAX_MINUTES, MAX_MAX_MINUTES)) * 60.0;
     let mut all: Vec<Ranked> = Vec::new();
     for list in lists {
         for (position, hit) in list.iter().enumerate() {
-            let traits = traits_of(hit, max_secs);
+            let mut traits = traits_of(hit, max_secs);
+            if spare_remix == Some(hit.track.content_id.as_str()) {
+                traits.remix = false;
+            }
             let ranked = Ranked {
                 score: score(&traits, wants, position, hit.views),
                 hit: hit.clone(),

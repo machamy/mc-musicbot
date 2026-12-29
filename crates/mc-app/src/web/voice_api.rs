@@ -883,6 +883,8 @@ pub trait VoiceHost: Send + Sync {
         &'a self,
         request: &'a PlayRequest,
     ) -> BoxFuture<'a, Result<crate::song_infer::Resolved, VoiceError>>;
+    /// 요청 하나가 끝났다 — 담은 곡 제목, 못 찾았으면 `None`.
+    fn note_request(&self, _guild_id: u64, _user_id: u64, _heard: &str, _queued: Option<&str>) {}
     /// 서버 곡 길이 상한을 넘나. 「긴 모음뿐인데 담을까?」를 묻기 전에 본다 — 「응」 해도 못 담을 곡은 묻지 않는다.
     fn too_long(&self, _guild_id: u64, _track: &TrackRef) -> bool {
         false
@@ -1042,6 +1044,12 @@ pub async fn handle_request_live(
             policy.hold_for_answer(guild_id, user_id, claim)
         }
         Err(_) => policy.release_recent(guild_id, user_id, claim),
+    }
+    // 다음 요청의 추론에 줄 흐름 — 담은 곡과 못 찾은 말만(권한·속도 제한 같은 거절은 곡 이야기가 아니다).
+    match &result {
+        Ok(queued) => host.note_request(guild_id, user_id, &request.query, Some(&queued.title)),
+        Err(VoiceError::NotFound(_)) => host.note_request(guild_id, user_id, &request.query, None),
+        Err(_) => {}
     }
     result
 }
@@ -1480,6 +1488,20 @@ impl VoiceHost for AppVoiceHost {
         crate::remote::voice_acl::direct_enabled(settings.voice_listen.as_ref(), global)
     }
 
+    fn note_request(&self, guild_id: u64, user_id: u64, heard: &str, queued: Option<&str>) {
+        let app = &self.state.app;
+        let requests = app.song_infer.requests();
+        if !app.song_infer.is_enabled() || !app.remote.load_guild_settings(guild_id).voice_smart_search {
+            return requests.forget(guild_id);
+        }
+        // 주소로 담은 것은 들은 말이 없다 — 곡 제목이 곧 부탁한 말이다.
+        let link = crate::media::resolver::can_resolve(heard);
+        let heard = if link { queued.unwrap_or("") } else { heard };
+        if !heard.is_empty() {
+            requests.note(guild_id, user_id, heard, queued, Instant::now());
+        }
+    }
+
     fn too_long(&self, guild_id: u64, track: &TrackRef) -> bool {
         let settings = self.state.app.remote.load_guild_settings(guild_id);
         super::remote::track_too_long(settings.max_track_seconds, track)
@@ -1572,6 +1594,7 @@ impl VoiceHost for AppVoiceHost {
         Box::pin(async move {
             let spoken = Spoken {
                 query: request.query.clone(),
+                user_id: request.user_id,
                 transcript: request.transcript.clone(),
                 title_alt: request.title_alt.clone(),
                 title_weak: request.title_weak.clone(),
@@ -2105,6 +2128,8 @@ mod tests {
         fresh: Mutex<Option<Vec<u64>>>,
         /// 「바로 틀어줘」를 이 말로 거절한다(명령 그룹·권한·투표).
         no_cut: Option<String>,
+        /// 추론에 줄 흐름으로 넘어온 것 — (사람, 들은 말, 담은 곡).
+        noted: Mutex<Vec<(u64, String, Option<String>)>>,
     }
 
     impl FakeHost {
@@ -2127,11 +2152,15 @@ mod tests {
                 during_join: Mutex::new(DuringSearch::Nothing),
                 fresh: Mutex::new(None),
                 no_cut: None,
+                noted: Mutex::new(Vec::new()),
             }
         }
     }
 
     impl VoiceHost for FakeHost {
+        fn note_request(&self, _: u64, user_id: u64, heard: &str, queued: Option<&str>) {
+            self.noted.lock().unwrap().push((user_id, heard.into(), queued.map(str::to_string)));
+        }
         fn relay_enabled(&self, _: u64) -> bool {
             self.enabled.load(Ordering::SeqCst)
         }
@@ -2951,6 +2980,24 @@ mod tests {
             Err(VoiceError::NotFound(crate::song_infer::NO_MATCH.into()))
         );
         assert_eq!(host.commits.load(Ordering::SeqCst), 0);
+    }
+
+    /// 추론에 줄 흐름에는 담은 곡과 못 찾은 말만 남는다 — 권한 거절 같은 것은 곡 이야기가 아니다.
+    #[tokio::test]
+    async fn only_found_and_missed_songs_are_noted() {
+        let start = Instant::now();
+        let mut noted = Vec::new();
+        for (query, revoked) in [("밤편지", false), ("없는 곡", false), ("밤편지", true)] {
+            let host = FakeHost::new(Some(CHANNEL), Some(CHANNEL));
+            host.revoked.store(revoked, Ordering::SeqCst);
+            let request = direct_request(query, "nt");
+            let _ = handle_request(&VoicePolicy::default(), &host, &[USER], request, Origin::Direct, start).await;
+            noted.push(host.noted.into_inner().unwrap());
+        }
+        assert_eq!(noted[0].len(), 1);
+        assert!(noted[0][0].0 == USER && noted[0][0].1 == "밤편지" && noted[0][0].2.is_some(), "{noted:?}");
+        assert_eq!(noted[1], [(USER, "없는 곡".to_string(), None)]);
+        assert!(noted[2].is_empty(), "{noted:?}");
     }
 
     /// 「바로 틀어줘」 — 찾은 곡만 지금 곡을 밀어낸다. 못 찾거나 막히면 아무것도 바꾸지 않는다.

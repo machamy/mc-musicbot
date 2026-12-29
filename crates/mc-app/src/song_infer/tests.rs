@@ -235,6 +235,13 @@ struct FakeSearch {
     /// `(검색어, 개수)` 기록.
     calls: Mutex<Vec<(String, usize)>>,
     delay: Duration,
+    /// 이 검색어만 이만큼 걸린다.
+    slow: HashMap<String, Duration>,
+    /// 넓게 다시 찾을 때만 나오는 결과.
+    wide: HashMap<String, Vec<SearchHit>>,
+    running: AtomicUsize,
+    /// 한꺼번에 가장 많이 돈 수.
+    peak: AtomicUsize,
 }
 
 impl FakeSearch {
@@ -253,10 +260,14 @@ impl SongSearch for FakeSearch {
     fn search<'a>(&'a self, query: &'a str, count: usize) -> BoxFuture<'a, Vec<SearchHit>> {
         Box::pin(async move {
             self.calls.lock().unwrap().push((query.to_string(), count));
-            if !self.delay.is_zero() {
-                tokio::time::sleep(self.delay).await;
+            self.peak.fetch_max(self.running.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            let delay = self.slow.get(query).copied().unwrap_or(self.delay);
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
             }
-            let mut found = self.results.get(query).cloned().unwrap_or_default();
+            self.running.fetch_sub(1, Ordering::SeqCst);
+            let wide = self.wide.get(query).filter(|_| count > SEARCH_COUNT);
+            let mut found = wide.or_else(|| self.results.get(query)).cloned().unwrap_or_default();
             found.truncate(count);
             found
         })
@@ -1133,7 +1144,7 @@ async fn slow_choose_falls_back_only_to_what_was_heard() {
     // 검색 결과가 들은 말과 맞으면 담는다.
     let report = infer.infer(&ask("밤편지", ""), &FakeSearch::with(&[("僕のこと", boku_hits()), ("밤편지", bampyeonji_hits())])).await;
     assert!(
-        matches!(&report.outcome, Outcome::Fallback { baseline: PlainPick::Track(track), .. } if track.content_id == "bp1"),
+        matches!(&report.outcome, Outcome::Picked { track, confident: false, .. } if track.content_id == "bp1"),
         "{:?}",
         report.outcome
     );
@@ -1413,15 +1424,19 @@ fn live_streams_and_unknown_lengths_are_dropped() {
     assert!(ranking.long_only.is_empty(), "되묻기에도 쓰지 않는다");
 }
 
+/// 곡 찾기와 부른 말 판정은 하루 몫을 따로 쓰고, 합쳐도 비용 상한(서버 150·전체 1500)을 넘지 않는다.
 #[test]
-fn daily_budget_is_per_guild_and_resets() {
+fn daily_budget_is_split_per_guild_and_resets() {
     let infer = SongInfer::disabled();
-    for _ in 0..DAILY_RUNS_PER_GUILD {
-        assert!(infer.take_budget(1, 100));
-    }
-    assert!(!infer.take_budget(1, 100), "서버 상한");
-    assert!(infer.take_budget(2, 100), "다른 서버는 따로");
-    assert!(infer.take_budget(1, 101), "다음 날 비운다");
+    let take = |work, guild, day| (0..5000).take_while(|_| infer.take_budget(work, guild, day)).count();
+    let callings = take(Work::Calling, 1, 100);
+    let songs = take(Work::Song, 1, 100);
+    assert_eq!((callings, songs), (30, 120), "판정을 다 써도 곡 찾기 몫은 그대로다");
+    assert_eq!(callings + songs, 150);
+    assert!(infer.take_budget(Work::Song, 2, 100), "다른 서버는 따로");
+    assert!(infer.take_budget(Work::Song, 1, 101), "다음 날 비운다");
+    let all: usize = (1..=30).map(|guild| take(Work::Calling, guild, 102) + take(Work::Song, guild, 102)).sum();
+    assert_eq!(all, 1500);
 }
 
 /// 받아쓴 말에 지시문이 섞여도 프롬프트 안에서 JSON 값 하나로만 들어간다(줄바꿈·따옴표 이스케이프).
@@ -1715,8 +1730,9 @@ async fn rejected_candidates_also_go_to_the_sound_search() {
     let report = infer.infer(&listening("복구 놓고 또"), &search).await;
     assert_eq!(picked_id(&report), Some(("p04", true)), "{:?}", report.outcome);
 
-    // 받아쓴 말 그대로의 검색에 그 곡이 있으면 담는다. 고르기가 이미 물린 영상은 도로 올리지 않는다.
-    for (shown, expected) in [(yarara_hits(), true), (bampyeonji_hits(), false)] {
+    // 고르기가 이미 물린 영상은 도로 올리지 않는다 — 들은 말 그대로의 검색 결과도 후보로 보여 줬으니(v5.05) 마찬가지다.
+    // 고르기까지 못 간 때는 그대로의 검색에서 담는다.
+    for (shown, expected) in [(yarara_hits(), false), (bampyeonji_hits(), false)] {
         let mut brain = FakeBrain::new(song_plan("다른 곡", "", &["딴 검색어"], Confidence::Low));
         brain.pick = 0;
         let (infer, _) = infer_with(brain);
@@ -1725,6 +1741,9 @@ async fn rejected_candidates_also_go_to_the_sound_search() {
         let found = matches!(&report.outcome, Outcome::Fallback { baseline: PlainPick::Track(t), .. } if t.content_id == "bp1");
         assert_eq!(found, expected, "{:?}", report.outcome);
     }
+    let (infer, _) = infer_with(unclear_brain());
+    let report = infer.infer(&ask("밤편지", ""), &FakeSearch::with(&[("밤편지", bampyeonji_hits())])).await;
+    assert!(matches!(&report.outcome, Outcome::Fallback { baseline: PlainPick::Track(t), .. } if t.content_id == "bp1"), "{:?}", report.outcome);
 
     let mut plan = song_plan("복구", "", &["복구 노래"], Confidence::Low);
     plan.kind = PlanKind::Recommend;
@@ -1736,12 +1755,12 @@ async fn rejected_candidates_also_go_to_the_sound_search() {
     assert_eq!(brain.guessed.load(Ordering::SeqCst), 0);
 }
 
-/// 계획도 고르기도 자신 없고 소리까지 딴판이면 담지 않는다. 하나라도 자신 있으면 예전처럼 담는다.
+/// 계획에 자신이 없고 소리까지 딴판이면 담지 않는다 — 고르기가 자신 있다고 해도(v5.05).
 #[tokio::test]
 async fn an_unsure_pick_that_sounds_different_is_not_queued() {
     for (heard, sure, expected) in [
         ("파란 하늘 아래서", false, None),
-        ("파란 하늘 아래서", true, Some("bk1")),
+        ("파란 하늘 아래서", true, None),
         // 너무 짧아 소리를 견줄 수 없는 말.
         ("또또", false, None),
     ] {
@@ -1951,6 +1970,7 @@ async fn candidates_found_before_the_deadline_are_used() {
     for (singer, title, confidence, expected) in [
         ("", "メルト", Confidence::Medium, Some("ml1")),
         ("아카네 리제", "メルト", Confidence::Medium, Some("ml2")),
+        ("아카네 리제", "メルト (Melt)", Confidence::Medium, Some("ml2")),
         ("", "メルト", Confidence::Low, None),
         ("", "Lemon", Confidence::Medium, None),
         // 제목이 같아도 계획한 가수의 곡이 아니면 확인 없이 담지 않는다.
@@ -2237,4 +2257,512 @@ fn typed_requests_tell_the_model_so() {
     let typed = SongAsk { typed: true, ..ask("멜트", "멜트 틀어줘") };
     assert!(!build_plan_request(&spoken).to_string().contains("typed in chat"));
     assert!(build_plan_request(&typed).to_string().contains("typed in chat"));
+}
+
+// ───────────── 들은 말 그대로의 검색·최근 요청 (v5.05) ─────────────
+
+/// 「들은 말 그대로 검색 1위」 표시가 붙은 후보를 고르는 가짜 Claude(없으면 1번).
+struct PickHeard(FakeBrain);
+
+impl SongBrain for PickHeard {
+    fn plan<'a>(&'a self, ask: &'a SongAsk) -> BoxFuture<'a, Result<(Plan, Usage), String>> {
+        self.0.plan(ask)
+    }
+    fn choose<'a>(&'a self, ask: &'a SongAsk, plan: &'a Plan, lines: &'a [String]) -> BoxFuture<'a, Result<(Choice, Usage), String>> {
+        Box::pin(async move {
+            let (mut choice, usage) = self.0.choose(ask, plan, lines).await?;
+            choice.pick = lines.iter().position(|line| line.starts_with("[들은 말 그대로 검색 1위]")).or(Some(0));
+            Ok((choice, usage))
+        })
+    }
+    fn guess<'a>(&'a self, ask: &'a SongAsk) -> BoxFuture<'a, Result<(Vec<Guess>, Usage), String>> {
+        self.0.guess(ask)
+    }
+}
+
+const TWO_MILLION: &str = "kaAajLcmfuw";
+const MESO: &str = "P155LYory5g";
+
+fn two_million_hits() -> Vec<SearchHit> {
+    vec![
+        hit(TWO_MILLION, "[리 미제라블] No.2 - 200만 지르면 (Two Million Dreams)", "자기개발", 205.0, 1_702_082, false),
+        hit("tm2", "[리 미제라블] No.3 - 4달 동안 | 2026 창팝 연말 콘서트 4K LIVE", "슝좍1", 232.0, 358_972, true),
+        hit("tm3", "[리 미제라블] Act.1 몰아보기", "자기개발", 1143.0, 922_662, false),
+        hit("tm4", "[리 미제라블] No.5 - 200만 지르면 리프라이즈", "자기개발", 195.0, 657_913, false),
+    ]
+}
+
+fn meso_hits() -> Vec<SearchHit> {
+    vec![
+        hit(MESO, "맥도날드에서 메소로 주문하는 쌀숭이 (Feat. 신창섭) (맥도날드에서 랩으로 주문하는 존박 Remix)", "이딴게", 155.0, 4_578_796, true),
+        hit("ms2", "[창팝 반응] 맥도날드에서 메소로 주문하는 쌀숭이 + 스트리머 반응", "까꿍이", 180.0, 261_452, false),
+        hit("ms3", "(10시간) 맥도날드에서 메소로 주문하는 쌀숭이", "내맘대로할거야", 36_020.0, 2_967, false),
+    ]
+}
+
+/// 2026-12-28 운영: 짐작은 딴 곡으로 갔지만 들은 말 그대로의 검색 1위가 그 곡이었다.
+#[tokio::test]
+async fn the_song_found_by_the_very_words_is_a_candidate() {
+    let bad_apple = || song_plan("Bad Apple!!", "nomico", &["Bad Apple!! feat. nomico"], Confidence::Low);
+    let burger = |confidence| song_plan("ハンバーガー", "", &["鹿乃まほろ ハンバーガー"], confidence);
+    for (heard, plan, literal, want) in [
+        ("내 애플스토어 200만 지르면", bad_apple(), two_million_hits(), TWO_MILLION),
+        ("매소로 햄버거 사는 거", burger(Confidence::Low), meso_hits(), MESO),
+        ("매소로 주문할게", song_plan("ご注文はうさぎですか?", "", &["ご注文は"], Confidence::Low), meso_hits(), MESO),
+        // 자신 있게 틀려도 들은 말과 딴판이면 그대로의 검색과 견준다.
+        ("내 애플스토어 200만 지르면", Plan { confidence: Confidence::High, ..bad_apple() }, two_million_hits(), TWO_MILLION),
+    ] {
+        let brain = Arc::new(PickHeard(FakeBrain::new(plan.clone())));
+        let infer = SongInfer::with_brain(brain.clone(), Duration::from_secs(8));
+        let search = FakeSearch::with(&[("Bad Apple!! feat. nomico", bad_apple_hits()), (heard, literal)]);
+        let report = infer.infer(&ask(heard, ""), &search).await;
+        assert_eq!(picked_id(&report).map(|p| p.0), Some(want), "{heard}: {:?}", report.outcome);
+        let lines = brain.0.seen_candidates.lock().unwrap().clone();
+        assert!(lines.iter().any(|line| line.starts_with("[들은 말 그대로 검색 1위]") && line.contains("조회수")), "{lines:#?}");
+        assert!(!lines.iter().any(|line| line.contains("LIVE") || line.contains("몰아보기") || line.contains("10시간")), "{lines:#?}");
+        assert!(lines.len() <= MAX_CANDIDATES);
+        assert_eq!(search.calls.lock().unwrap().iter().filter(|(q, _)| q == heard).count(), 1, "그대로의 검색은 한 번뿐");
+    }
+    // 고르기가 제 짐작을 자신 있게 골라도 들은 말과 딴판이면 담지 않는다.
+    let (infer, _) = infer_with(FakeBrain::new(bad_apple()));
+    let search = FakeSearch::with(&[("Bad Apple!! feat. nomico", bad_apple_hits())]);
+    let report = infer.infer(&ask("내 애플스토어 200만 지르면", ""), &search).await;
+    assert!(matches!(report.outcome, Outcome::NoMatch { .. }), "{:?}", report.outcome);
+}
+
+/// 계획이 모르겠다고 해도 그대로의 검색 1위가 널리 알려진 노래면 고르기에 묻는다. 아니면 묻지 않는다.
+#[tokio::test]
+async fn an_unclear_plan_still_looks_at_a_famous_literal_hit() {
+    let obscure = vec![hit("ob", "Nobody - Zzz (Official Audio)", "Nobody", 200.0, 900, false)];
+    // 유명해도 들은 말과 겹치는 글자가 없으면 묻지 않는다.
+    let unrelated = vec![hit("x1", "Some Band - Unrelated Song (Official MV)", "Some Band", 200.0, 9_000_000, true)];
+    for (hits, pick, want, chooses) in
+        [(meso_hits(), 1, Some(MESO), 1), (meso_hits(), 0, None, 1), (obscure, 1, None, 0), (unrelated, 1, None, 0)]
+    {
+        let mut brain = unclear_brain();
+        brain.pick = pick;
+        let (infer, brain) = infer_with(brain);
+        let report = infer.infer(&ask("매소로 주문할게", ""), &FakeSearch::with(&[("매소로 주문할게", hits)])).await;
+        assert_eq!(picked_id(&report).map(|p| p.0), want, "{:?}", report.outcome);
+        assert_eq!(brain.chooses.load(Ordering::SeqCst), chooses);
+    }
+    // 그대로의 검색에 유명한 것이 있어도 뒷부분으로 찾은 것까지 같이 보여 준다.
+    let (infer, brain) = infer_with(unclear_brain());
+    let decoy = vec![hit("dc", "애플스토어 송 (Official MV)", "Some Band", 200.0, 9_000_000, true)];
+    let heard = "내 애플스토어 200만 지르면";
+    infer.infer(&ask(heard, ""), &FakeSearch::with(&[(heard, decoy), ("200만 지르면", two_million_hits())])).await;
+    let lines = brain.seen_candidates.lock().unwrap().clone();
+    assert!(lines.iter().any(|l| l.starts_with("[들은 말 그대로")) && lines.iter().any(|l| l.starts_with("[들은 말 뒷부분")), "{lines:#?}");
+    // 「노래」라면서 제목도 검색어도 비운 답도 같다(2026-12-29 실측).
+    let (infer, _) = infer_with(FakeBrain::new(song_plan("", "", &[], Confidence::Medium)));
+    let report = infer.infer(&ask("매소로 주문할게", ""), &FakeSearch::with(&[("매소로 주문할게", meso_hits())])).await;
+    assert_eq!(picked_id(&report).map(|p| p.0), Some(MESO), "{:?}", report.outcome);
+}
+
+/// 들은 말 그대로 찾은 유명한 노래라도 소리 검사를 그대로 받는다 — 낱말 하나가 겹쳐도 마찬가지다(2026-12-29 유튜브 실측).
+#[tokio::test]
+async fn fame_alone_is_not_evidence() {
+    for (heard, title, channel) in [
+        ("내일 회사 가기 싫다", "The Monday Song (Official MV)", "Some Band"),
+        ("커피 한 잔 사 줘", "스페이스공감_458회_장기하와 얼굴들 - 싸구려 커피", "EBSCulture (EBS 교양)"),
+        ("그대라는 시계", "(소름주의) 예식장 찢어버리는 탈일반인 결혼식 축가 (그대라는사치-한동근) - 설악산 축가", "1분제니"),
+    ] {
+        let brain = Arc::new(PickHeard(FakeBrain::new(song_plan("딴 노래", "", &["q"], Confidence::Low))));
+        let infer = SongInfer::with_brain(brain.clone(), Duration::from_secs(8));
+        let report = infer.infer(&ask(heard, ""), &FakeSearch::with(&[(heard, vec![hit("mo", title, channel, 200.0, 9_000_000, true)])])).await;
+        assert_eq!(brain.0.chooses.load(Ordering::SeqCst), 1, "{heard}");
+        assert!(matches!(report.outcome, Outcome::NoMatch { .. }), "{heard}: {:?}", report.outcome);
+    }
+}
+
+/// 고르기가 고른 영상을 그대로 담는다 — 같은 채널에 제목이 비슷한 더 유명한 영상이 있어도 바꾸지 않는다.
+/// AI 쪽이 전체 상한에 걸려 버려져도 그대로의 검색이 안 온 것은 기록에 남는다. 제때 왔으면 남기지 않는다.
+#[tokio::test]
+async fn a_literal_search_that_never_came_is_logged_at_the_hard_limit() {
+    let heard = "내 애플스토어 200만 지르면";
+    for (millis, late) in [(0, false), (30_000, true)] {
+        let mut brain = FakeBrain::new(song_plan("Bad Apple!!", "nomico", &["q"], Confidence::Low));
+        brain.plan_delay = Duration::from_secs(30);
+        let infer = SongInfer::with_brain(Arc::new(brain), Duration::from_millis(80));
+        let mut search = FakeSearch::with(&[(heard, two_million_hits())]);
+        search.slow.insert(heard.into(), Duration::from_millis(millis));
+        let report = infer.infer(&ask(heard, ""), &search).await;
+        assert_eq!(report.literal_late, late, "{millis}ms");
+        assert_eq!(report.summary_line().contains("검색이 늦어"), late);
+    }
+}
+
+/// 「メルト (Melt)」처럼 두 글자로 적은 제목도 「Melt (メルト)」 영상과 맞아야 한다(2026-12-29 실측 「리제 멜트」).
+#[test]
+fn a_title_in_two_scripts_is_one_title() {
+    for (title, want) in [
+        ("メルト (Melt)", "メルト"),
+        ("Melt（メルト）", "Melt"),
+        ("밤편지 (Through the Night)", "밤편지"),
+        ("Bad Apple (from Lovelight)", "Bad Apple (from Lovelight)"),
+        ("メルト (Live ver.)", "メルト (Live ver.)"),
+        ("(You)", "(You)"),
+        ("夜に駆ける", "夜に駆ける"),
+    ] {
+        assert_eq!(without_other_script(title), want, "{title}");
+    }
+}
+
+#[tokio::test]
+async fn the_chosen_video_is_never_swapped() {
+    let reprise = vec![hit("tm4", "[리 미제라블] No.5 - 200만 지르면 리프라이즈", "자기개발", 195.0, 657_913, false)];
+    let heard = "내 애플스토어 200만 지르면";
+    let (infer, brain) = infer_with(FakeBrain::new(song_plan("내 메이플스토리 200만 지르면", "", &["q"], Confidence::Medium)));
+    let report = infer.infer(&ask(heard, ""), &FakeSearch::with(&[("q", reprise), (heard, two_million_hits())])).await;
+    let lines = brain.seen_candidates.lock().unwrap().clone();
+    assert!(lines[0].contains("리프라이즈") && lines.iter().any(|line| line.contains("Two Million")), "{lines:#?}");
+    assert_eq!(picked_id(&report).map(|p| p.0), Some("tm4"), "{:?}", report.outcome);
+}
+
+/// 유튜브가 느려 그대로의 검색이 AI 쪽보다 한참 늦어도 상한 안이면 기다려 쓴다. 상한을 넘기면 기록에 남긴다.
+#[tokio::test]
+async fn a_slow_literal_search_is_waited_for() {
+    let heard = "내 애플스토어 200만 지르면";
+    let mut unclear = song_plan("", "", &[], Confidence::Low);
+    unclear.kind = PlanKind::Unclear;
+    let guessed = song_plan("Bad Apple!!", "nomico", &["q"], Confidence::Low);
+    // 상한 6초면 4.5초까지 기다린다. AI 쪽은 바로 끝난다.
+    let cases = [(guessed.clone(), 3_800, false), (guessed, 5_200, true), (unclear.clone(), 3_800, false), (unclear, 5_200, true)];
+    futures_util::future::join_all(cases.map(|(plan, millis, late)| async move {
+        let infer = SongInfer::with_brain(Arc::new(PickHeard(FakeBrain::new(plan))), Duration::from_secs(6));
+        let mut search = FakeSearch::with(&[("q", bad_apple_hits()), (heard, two_million_hits())]);
+        search.slow.insert(heard.into(), Duration::from_millis(millis));
+        let report = infer.infer(&ask(heard, ""), &search).await;
+        assert_eq!(report.literal_late, late, "{millis}ms");
+        assert_eq!(report.summary_line().contains("검색이 늦어"), late);
+        assert_eq!(picked_id(&report).map(|p| p.0), (!late).then_some(TWO_MILLION), "{millis}ms: {:?}", report.outcome);
+    }))
+    .await;
+}
+
+/// 어느 길로 가도 한 요청의 검색은 한꺼번에 셋까지만 돈다.
+#[tokio::test]
+async fn at_most_three_searches_run_at_once() {
+    let heard = "내 애플스토어 200만 지르면";
+    let (infer, _) = infer_with(FakeBrain::new(song_plan("Bad Apple!!", "", &["q1", "q2"], Confidence::Low)));
+    let mut search = FakeSearch::with(&[("q1", bad_apple_hits()), (heard, vec![]), ("200만 지르면", two_million_hits())]);
+    search.delay = Duration::from_millis(100);
+    infer.infer(&ask(heard, ""), &search).await;
+    assert!(search.calls.lock().unwrap().len() >= 4, "넷을 찾았다");
+    assert_eq!(search.peak.load(Ordering::SeqCst), MAX_SEARCHES);
+    assert_eq!(MAX_SEARCHES, 3);
+
+    // AI 쪽 검색이 멎어 상한에 닿아도, 그것이 쥔 자리 때문에 원래 검색의 둘째 검색이 막히지 않는다.
+    let brain = FakeBrain::new(song_plan("Bad Apple!!", "", &["q1", "q2"], Confidence::Low));
+    let infer = SongInfer::with_brain(Arc::new(brain), Duration::from_secs(1));
+    let long = vec![hit("lg", "플레이리스트 모음", "채널", 9000.0, 10, false)];
+    let mut search = FakeSearch::with(&[(heard, long)]);
+    search.wide.insert(heard.into(), vec![hit("ok", "내 애플스토어 200만 지르면 (Official MV)", "가수", 200.0, 10, true)]);
+    for query in ["q1", "q2", "200만 지르면"] {
+        search.slow.insert(query.into(), Duration::from_secs(600));
+    }
+    search.slow.insert(heard.into(), Duration::from_millis(200));
+    let report = infer.infer(&ask(heard, ""), &search).await;
+    assert!(matches!(&report.outcome, Outcome::Fallback { baseline: PlainPick::Track(t), .. } if t.content_id == "ok"), "{:?}", report.outcome);
+}
+
+/// 제목에 그 말이 들었어도 노래로 보이지 않는 영상은 바로 담지 않고, 그대로의 검색과 견준다(2026-12-29 실측).
+#[tokio::test]
+async fn a_game_video_with_the_words_is_compared_first() {
+    let game = vec![hit("gm1", "200만 지르면 진짜 다 될까? 직접 해보겠습니다ㅋㅋ [메이플스토리]", "게임방송", 700.0, 300_000, false)];
+    let brain = Arc::new(PickHeard(FakeBrain::new(song_plan("200만 지르면", "", &["q"], Confidence::Medium))));
+    let infer = SongInfer::with_brain(brain.clone(), Duration::from_secs(8));
+    let search = FakeSearch::with(&[("q", game), ("내 애플스토어 200만 지르면", two_million_hits())]);
+    let report = infer.infer(&ask("내 애플스토어 200만 지르면", ""), &search).await;
+    assert_eq!(picked_id(&report).map(|p| p.0), Some(TWO_MILLION), "{:?}", report.outcome);
+    // 계획이 비어도 노래 표시가 없는 유명한 1위를 본다.
+    let (infer, _) = infer_with(FakeBrain::new(song_plan("", "", &[], Confidence::Medium)));
+    let search = FakeSearch::with(&[("내 애플스토어 200만 지르면", two_million_hits())]);
+    let report = infer.infer(&ask("내 애플스토어 200만 지르면", ""), &search).await;
+    assert_eq!(picked_id(&report).map(|p| p.0), Some(TWO_MILLION), "{:?}", report.outcome);
+}
+
+/// 앞이 잘못 들려 통째로는 안 나오는 곡 — 들은 말의 뒷부분으로도 찾는다(2026-12-29 유튜브 실측).
+#[tokio::test]
+async fn a_misheard_beginning_does_not_hide_the_song() {
+    for (heard, tail) in [
+        ("내 애플스토어 200만 지르면", Some("200만 지르면")),
+        ("신창섭 이해가 안 돼", Some("이해가 안 돼")),
+        ("200만 지르면", None),
+        ("아이유 밤편지", None),
+        ("보쿠노코토", None),
+        ("", None),
+    ] {
+        assert_eq!(tail_words(heard).as_deref(), tail, "{heard}");
+    }
+    let heard = "내 애플스토어 200만 지르면";
+    let unboxing = || vec![hit("ub1", "애플워치 언박싱 이쁜데 왜 안 사", "꼬마", 700.0, 11_408, false)];
+    let mut unclear = song_plan("", "", &[], Confidence::Low);
+    unclear.kind = PlanKind::Unclear;
+    for (plan, tails, want) in [
+        (song_plan("Bad Apple!!", "nomico", &["q"], Confidence::Low), two_million_hits(), Some(TWO_MILLION)),
+        (unclear.clone(), two_million_hits(), Some(TWO_MILLION)),
+        // 그 낱말이 제목에 없으면 후보로 치지 않는다.
+        (unclear, unboxing(), None),
+    ] {
+        struct PickTail(FakeBrain);
+        impl SongBrain for PickTail {
+            fn plan<'a>(&'a self, ask: &'a SongAsk) -> BoxFuture<'a, Result<(Plan, Usage), String>> {
+                self.0.plan(ask)
+            }
+            fn choose<'a>(&'a self, ask: &'a SongAsk, plan: &'a Plan, lines: &'a [String]) -> BoxFuture<'a, Result<(Choice, Usage), String>> {
+                Box::pin(async move {
+                    let (mut choice, usage) = self.0.choose(ask, plan, lines).await?;
+                    choice.pick = lines.iter().position(|line| line.starts_with("[들은 말 뒷부분으로 검색 1위]"));
+                    Ok((choice, usage))
+                })
+            }
+            fn guess<'a>(&'a self, ask: &'a SongAsk) -> BoxFuture<'a, Result<(Vec<Guess>, Usage), String>> {
+                self.0.guess(ask)
+            }
+        }
+        let infer = SongInfer::with_brain(Arc::new(PickTail(FakeBrain::new(plan))), Duration::from_secs(8));
+        let search = FakeSearch::with(&[("q", bad_apple_hits()), (heard, unboxing()), ("200만 지르면", tails)]);
+        let report = infer.infer(&ask(heard, ""), &search).await;
+        assert_eq!(picked_id(&report).map(|p| p.0), want, "{:?}", report.outcome);
+    }
+}
+
+/// 계획이 가수를 빠뜨려도 들은 말에 있으면 그 가수의 판이 먼저다. 제목뿐인 말은 그대로 원곡.
+#[tokio::test]
+async fn a_singer_only_in_the_words_still_counts() {
+    for (heard, want) in [("리제 멜트", "ml2"), ("멜트", "ml1")] {
+        let (infer, _) = infer_with(FakeBrain::new(song_plan("メルト", "ryo (supercell)", &["メルト"], Confidence::High)));
+        let mut request = ask(heard, "");
+        request.listen(&played_with_singers());
+        request.sure.clear();
+        let report = infer.infer(&request, &FakeSearch::with(&[("メルト", melt_hits())])).await;
+        assert_eq!(picked_id(&report).map(|p| p.0), Some(want), "{heard}: {:?}", report.outcome);
+    }
+    // AI 가 가수 이름을 딴 글자로 적어 제 검색에 그 판이 안 나와도, 들은 말 그대로의 검색에 있으면 그것이다(2026-12-29 실측).
+    let mut plan = song_plan("メルト", "ryo (supercell)", &["アカネリゼ メルト"], Confidence::High);
+    plan.singer = "アカネリゼ".into();
+    let original: Vec<SearchHit> = melt_hits().into_iter().filter(|hit| hit.track.content_id != "ml2").collect();
+    let mut request = ask("리제 멜트", "");
+    request.listen(&played_with_singers());
+    request.sure.clear();
+    let (infer, _) = infer_with(FakeBrain::new(plan));
+    let report = infer.infer(&request, &FakeSearch::with(&[("アカネリゼ メルト", original), ("리제 멜트", melt_hits())])).await;
+    assert_eq!(picked_id(&report).map(|p| p.0), Some("ml2"), "{:?}", report.outcome);
+}
+
+/// 뒷부분 검색에는 Remix 예외가 없다.
+#[tokio::test]
+async fn the_tail_search_does_not_spare_a_remix() {
+    let remix = vec![hit("rx", "200만 지르면 (Remix)", "아무개", 200.0, 9_000_000, false)];
+    let (infer, _) = infer_with(unclear_brain());
+    let report = infer.infer(&ask("내 애플스토어 200만 지르면", ""), &FakeSearch::with(&[("200만 지르면", remix)])).await;
+    assert!(matches!(report.outcome, Outcome::NoMatch { .. }), "{:?}", report.outcome);
+}
+
+/// 후보가 많아도 그대로의 검색 앞 3개는 밀려나지 않는다. 널리 알려지지 않은 곡은 소리 검사를 그대로 받는다.
+#[tokio::test]
+async fn heard_results_always_fit_and_obscure_ones_are_checked() {
+    let many = |tag: &str| (0..5).map(|i| hit(&format!("{tag}{i}"), &format!("Other Song {tag}{i} - Band"), "Band", 200.0, 5_000_000, true)).collect::<Vec<_>>();
+    let obscure: Vec<SearchHit> = (0..4).map(|i| hit(&format!("ob{i}"), &format!("Nobody - Zzz {i}"), "Nobody", 200.0, 900, false)).collect();
+    let brain = Arc::new(PickHeard(FakeBrain::new(song_plan("Other Song", "", &["q1", "q2"], Confidence::Low))));
+    let infer = SongInfer::with_brain(brain.clone(), Duration::from_secs(8));
+    let search = FakeSearch::with(&[("q1", many("a")), ("q2", many("b")), ("파란 하늘 아래서", obscure)]);
+    let report = infer.infer(&ask("파란 하늘 아래서", ""), &search).await;
+    let lines = brain.0.seen_candidates.lock().unwrap().clone();
+    assert_eq!((lines.len(), lines.iter().filter(|l| l.starts_with("[들은 말")).count()), (MAX_CANDIDATES, 3), "{lines:#?}");
+    assert!(matches!(report.outcome, Outcome::NoMatch { .. }), "{:?}", report.outcome);
+}
+
+/// 짐작한 외국 곡이 들은 말과 비슷하게 들리면 예전처럼 바로 담는다 — 그대로의 검색이 끼어들지 않는다.
+#[tokio::test]
+async fn foreign_songs_that_sound_right_are_unchanged() {
+    for (heard, plan, hits, want) in [
+        ("보쿠노코토", song_plan("僕のこと", "Mrs. GREEN APPLE", &["q"], Confidence::Medium), boku_hits(), "bk1"),
+        ("복구노코토", song_plan("僕のこと", "Mrs. GREEN APPLE", &["q"], Confidence::High), boku_hits(), "bk1"),
+        ("요루니카케루", song_plan("夜に駆ける", "YOASOBI", &["q"], Confidence::Medium), yoru_hits(), "yr1"),
+    ] {
+        let (infer, brain) = infer_with(FakeBrain::new(plan));
+        let search = FakeSearch::with(&[("q", hits), (heard, two_million_hits())]);
+        let report = infer.infer(&ask(heard, ""), &search).await;
+        assert_eq!(picked_id(&report).map(|p| p.0), Some(want), "{heard}: {:?}", report.outcome);
+        assert_eq!(brain.chooses.load(Ordering::SeqCst), 0, "{heard}");
+    }
+}
+
+/// 리믹스 예외는 그대로의 검색 1위이고 조회수 100만 이상일 때만. 커버·라이브·노래방·긴 모음은 그대로 뺀다.
+#[test]
+fn only_a_famous_first_remix_is_spared() {
+    let kept = |hits: Vec<SearchHit>| -> Vec<String> {
+        rank::rank_literal(&hits, &[hits.clone()], Wants::default(), 10).kept.iter().map(|r| r.track().content_id.clone()).collect()
+    };
+    let song = |id: &str, title: &str, views: u64| hit(id, title, "채널", 180.0, views, false);
+    assert_eq!(kept(vec![song("a", "곡 (Remix)", 1_000_000)]), ["a"]);
+    assert!(kept(vec![song("a", "곡 (Remix)", 999_999)]).is_empty());
+    assert_eq!(kept(vec![song("b", "곡", 10), song("a", "곡 (Remix)", 9_000_000)]), ["b"], "2위는 아니다");
+    for title in ["곡 Remix cover", "곡 Remix LIVE", "곡 Remix 노래방", "곡 Remix 모음"] {
+        assert!(kept(vec![song("a", title, 9_000_000)]).is_empty(), "{title}");
+    }
+    assert!(kept(vec![hit("a", "곡 Remix", "채널", 4000.0, 9_000_000, false)]).is_empty(), "긴 영상");
+    assert!(rank(&[vec![song("a", "곡 (Remix)", 9_000_000)]], Wants::default(), 10).kept.is_empty(), "AI 검색어로 찾은 것은 예외가 아니다");
+    // 노래 아닌 1위를 걸러 낸 뒤 앞으로 온 2위도 1위가 아니다.
+    let (vlog, remix) = (song("v", "여행 기록", 10), song("a", "곡 (Remix)", 9_000_000));
+    assert!(rank::rank_literal(&[vlog, remix.clone()], &[vec![remix]], Wants::default(), 10).kept.is_empty());
+}
+
+#[test]
+fn json_scraps_in_a_title_are_cut() {
+    for (raw, want) in [
+        ("이해가 안 돼','artist':", "이해가 안 돼"),
+        ("이해가 안 돼', 'artist': '신창섭", "이해가 안 돼"),
+        ("이해가 안 돼\",\"artist\":\"신창섭\"}", "이해가 안 돼"),
+        ("이해가 안 돼':", "이해가 안 돼"),
+        ("이해가 안 돼'}", "이해가 안 돼"),
+        ("{'title': '이해가 안 돼", "이해가 안 돼"),
+        // 보통 제목은 그대로.
+        ("Don't Stop 'Til You Get Enough", "Don't Stop 'Til You Get Enough"),
+        ("\"Heroes\"", "\"Heroes\""),
+        ("Rockin': The Best", "Rockin': The Best"),
+        ("Title: Subtitle", "Title: Subtitle"),
+        ("The Artist", "The Artist"),
+        ("title: subtitle", "title: subtitle"),
+        ("the artist: live in seoul", "the artist: live in seoul"),
+        ("\"Low\", \"Heroes\" and more", "\"Low\", \"Heroes\" and more"),
+        ("[\"Heroes\"]", "[\"Heroes\"]"),
+        ("Hello, Goodbye", "Hello, Goodbye"),
+        ("뚜두뚜두 (DDU-DU DDU-DU)", "뚜두뚜두 (DDU-DU DDU-DU)"),
+        ("[리 미제라블] No.2", "[리 미제라블] No.2"),
+    ] {
+        assert_eq!(clean_field(raw), want, "{raw}");
+    }
+    let answer = json!({ "kind": "song", "title": "이해가 안 돼','artist':", "artist": "", "singer": "", "queries": ["신창섭 이해가 안 돼','x"], "confidence": "medium", "question": "", "note": "" });
+    let body = json!({ "stop_reason": "end_turn", "content": [{ "type": "text", "text": answer.to_string() }] }).to_string();
+    let (plan, _) = parse_plan_response(&body).unwrap();
+    assert_eq!((plan_label(&plan).as_str(), plan.queries[0].as_str()), ("이해가 안 돼", "신창섭 이해가 안 돼"));
+}
+
+/// 최근 요청은 계획과 고르기에 들어가고, 사람 번호는 없다. 없으면 칸도 없다.
+#[test]
+fn recent_requests_go_to_both_steps() {
+    let requests = recent::Requests::default();
+    let now = Instant::now();
+    requests.note(7, 123_456_789, "신창섭 이해가 안 돼", Some("이해가 안 돼 - 신창섭"), now);
+    requests.note(7, 987_654_321, "매소로 햄버거 사는 거", None, now);
+    let mut request = ask("매소로 주문할게", "");
+    let plan = song_plan("x", "", &["x"], Confidence::Low);
+    assert!(!build_plan_prompt(&request).contains("recent_requests"));
+    request.requests = requests.list(7, 123_456_789, now);
+    for sent in [build_plan_prompt(&request), build_choose_prompt(&request, &plan, &["후보".into()])] {
+        let data: Value = serde_json::from_str(&sent).unwrap();
+        assert_eq!(data["recent_requests"][0]["not_found"], true, "{sent}");
+        assert_eq!(data["recent_requests"][1]["same_person"], true, "{sent}");
+        assert!(!sent.contains("123456789") && !sent.contains("987654321"), "{sent}");
+    }
+}
+
+#[tokio::test]
+async fn judging_a_call_defaults_to_no() {
+    let body = build_calling_request("에이 음악부 밤편지 틀어줘", "음악봇");
+    let data: Value = serde_json::from_str(body["messages"][0]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(data, json!({ "heard": "에이 음악부 밤편지 틀어줘", "bot_name": "음악봇" }));
+    let reply = |text: &str| json!({ "stop_reason": "end_turn", "content": [{ "type": "text", "text": text }] }).to_string();
+    assert!(parse_calling_response(&reply("{\"calling\":true}")).unwrap().0);
+    assert!(parse_calling_response(&reply("{}")).is_err());
+    assert!(!SongInfer::disabled().is_calling("에이 음악부 밤편지 틀어줘", "음악봇").await.0);
+    assert!(!infer_with(unclear_brain()).0.is_calling("에이 음악부 밤편지 틀어줘", "음악봇").await.0);
+}
+
+/// 실제 Claude + 유튜브로 2026-12-28 사례와 예전부터 되던 곡을 본다. 비용이 든다.
+/// `MUSICBOT_ANTHROPIC_API_KEY_FILE=<키 파일> YTDLP=<yt-dlp> cargo test -p mc-app live_v505 -- --ignored --nocapture`
+#[tokio::test]
+#[ignore]
+async fn live_v505_songs() {
+    let (key, _) = crate::player::drift_filter::load_api_key(&std::env::temp_dir()).expect("키가 없어요");
+    let infer = SongInfer::with_brain(Arc::new(AnthropicBrain::new(key).unwrap()), HARD_CAP);
+    let ytdlp = crate::media::ytdlp::YtDlp {
+        exe: std::env::var("YTDLP").unwrap_or_else(|_| "yt-dlp".into()),
+        browser_profile: String::new(),
+        cookie_file: None,
+        retry_rounds: 1,
+    };
+    let past = |heard: &str, queued: Option<&str>| recent::Past { heard: heard.into(), queued: queued.map(str::to_string), same_person: true, minutes_ago: 2 };
+    let flow = vec![past("신창섭 이해가 안 돼", Some("신창섭 - 이해가 안 돼"))];
+    let cases: Vec<(&str, Vec<recent::Past>, &str)> = vec![
+        ("내 애플스토어 200만 지르면", vec![], TWO_MILLION),
+        ("내 애플스토어 200만 지르면", flow.clone(), TWO_MILLION),
+        ("매소로 햄버거 사는 거", vec![], MESO),
+        ("매소로 햄버거 사는 거", flow.clone(), MESO),
+        ("매소로 주문할게", vec![], MESO),
+        ("매소로 주문할게", flow.clone(), MESO),
+        ("보쿠노코토", flow.clone(), "僕のこと"),
+        ("복구노코토", vec![], "僕のこと"),
+        ("리제 멜트", vec![], "멜트"),
+        ("요르니카게로", flow.clone(), "夜に駆ける"),
+        ("배드 애플", flow.clone(), "Bad Apple"),
+        ("아이유 밤편지", flow, "밤편지"),
+        ("오늘 저녁 뭐 먹지", vec![], "-"),
+        ("매소로 주문할게", vec![], MESO),
+        ("내 애플스토어 200만 지르면", vec![], TWO_MILLION),
+        ("내 애플스토어 200만 지르면", vec![], TWO_MILLION),
+        ("그거 말고 다른 거", vec![], "-"),
+        ("리제 멜트", vec![], "멜트"),
+        ("리제 멜트", vec![], "멜트"),
+        ("리제 멜트", vec![], "멜트"),
+        ("리제 멜트", vec![], "멜트"),
+        ("리제 멜트", vec![], "멜트"),
+        ("내일 회사 가기 싫다", vec![], "-"),
+    ];
+    let only: Option<usize> = std::env::var("CASE").ok().and_then(|n| n.parse().ok());
+    let mut total = 0.0;
+    for (index, (heard, requests, want)) in cases.into_iter().enumerate() {
+        if only.is_some_and(|n| n != index % 3) || std::env::var("HEARD").is_ok_and(|part| !heard.contains(&part)) {
+            continue;
+        }
+        let mut request = ask(heard, &format!("{heard} 틀어줘"));
+        request.listen(&played_with_singers());
+        // 서버 기록에서 바로 찾는 길은 빼고 AI 길만 본다.
+        request.sure.clear();
+        request.requests = requests;
+        let report = infer.infer(&request, &ytdlp).await;
+        total += report.usage.cost_usd();
+        let (id, title) = match &report.outcome {
+            Outcome::Picked { track, .. } | Outcome::Fallback { baseline: PlainPick::Track(track), .. } => (track.content_id.clone(), track.display_title().to_string()),
+            other => (String::new(), format!("{other:?}")),
+        };
+        if (heard == "리제 멜트" && !title.contains("리제")) || (want == TWO_MILLION && id != want) {
+            println!("  검색어 {:?}\n  후보 {:#?}", report.queries, report.candidates);
+        }
+        println!(
+            "{heard} (흐름 {}) 바람 {want} → {id} {title} | 계획 {:?} | {:.1}초 {}회 ${:.5}",
+            request.requests.len(), report.plan.as_ref().map(|p| (&p.label, p.confidence)), report.elapsed.as_secs_f64(), report.calls, report.usage.cost_usd()
+        );
+    }
+    println!("합계 ${total:.5}");
+}
+
+#[tokio::test]
+#[ignore]
+async fn live_v505_calls() {
+    let (key, _) = crate::player::drift_filter::load_api_key(&std::env::temp_dir()).expect("키가 없어요");
+    let infer = SongInfer::with_brain(Arc::new(AnthropicBrain::new(key).unwrap()), HARD_CAP);
+    let cases = [
+        ("에이 음악부 신창섭 이해가 안 돼 틀어줘", true),
+        ("에이 음악부 아이유 밤편지 틀어줘", true),
+        ("헤이 음마구 밤편지 틀어줘", true),
+        ("해 음악도 아이유 밤편지 틀어줘", true),
+        ("에이 음악 별로다 다른 거 틀어줘", false),
+        ("에이 음악부 애들이 부른 거 틀어줘", false),
+        ("해외 음식 영상 틀어줘", false),
+        ("에이 음악부 윤하 사건의 지평선 틀어줘", true),
+        ("해 음악도 거짓말이야 틀어줘", true),
+        ("에이 음악도 안 나오는데 뭐 좀 틀어줘", false),
+        ("에이 음악도 별로다 조용한 노래 틀어줘", false),
+    ];
+    let asked = cases.map(|(heard, want)| {
+        let infer = &infer;
+        async move { (heard, want, infer.is_calling(heard, "음악봇").await) }
+    });
+    for (heard, want, (got, cost)) in futures_util::future::join_all(asked).await {
+        println!("{} {heard}: {got} (바람 {want}) ${cost:.5}", if got == want { "맞음" } else { "틀림" });
+    }
 }
