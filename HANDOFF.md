@@ -113,7 +113,7 @@ curl -s -b p2.txt http://127.0.0.1:8791/music/guilds/1 -o g.html
 `scripts\Deploy-Seamless.ps1` 이 전부 한다. **PowerShell 로 돌려야 한다** — Git Bash 의
 ssh 는 다른 에이전트를 봐서 `Permission denied (publickey)` 가 난다.
 
-**기본은 `-Stage` 다. 돌고 있는 봇을 건드리지 않는다.**
+**평소에는 `-Stage` 를 직접 붙인다(안 붙이면 이번 곡이 끝날 때 바꾼다). 돌고 있는 봇을 건드리지 않는다.**
 
 ```powershell
 scripts\Deploy-Seamless.ps1 -LocalExe target\release\mc-musicbot.exe -Version v4.19 -Stage
@@ -125,7 +125,11 @@ scripts\Deploy-Seamless.ps1 -LocalExe target\release\mc-musicbot.exe -Version v4
 `BUILD_ID.txt` 까지 옮겨 적는다.
 
 준비된 빌드가 있다는 이유만으로 듣고 있는 사람의 노래를 끊을 이유는 없다. 급한 고침이
-아니면 이쪽을 쓴다. `-Stage` 를 빼면 예전처럼 **지금 당장** 바꾼다(약 15초 멈춤).
+아니면 이쪽을 쓴다. `-Stage` 를 빼면 준비를 다 해 두고 **지금 나오는 곡이 끝날 때** 바꾼다(약 15초 멈춤, 12분 안에
+안 끝나면 그만둔다). `-NoWait` 를 더하면 곡을 기다리지 않는다. 새 빌드가 안 뜨면 옛 빌드로 되돌려 켠다.
+
+단계마다 무엇이 실패할 수 있고 그때 봇이 어떻게 되는지는 [`docs/DEPLOY-TOOL.md`](docs/DEPLOY-TOOL.md) 에 있다. 배포 도구를
+고치면 `scripts\Test-Deploy.ps1` 을 돌린다.
 
 **런처를 고칠 때는 반드시 파싱을 확인한다.** `START-MK2.cmd` 가 깨지면 봇이 다음에 아예
 안 켜진다. 임시 폴더에 복사해 `start` 줄만 `echo` 로 바꿔 돌려 보면 된다(종료코드 0).
@@ -247,19 +251,8 @@ cargo test --workspace --release   # 276 passed 여야 한다
 cargo build --release
 ```
 
-봇 호스트(별도 PC. 아래 `$remote` 는 ssh config 의 별칭)에 올리기:
-
-```powershell
-# 반드시 PowerShell 로. Git Bash 의 ssh 는 Windows ssh-agent 를 못 봐서 publickey 거부가 난다.
-$remote = "<ssh 별칭>"
-$root   = "<봇 호스트의 포터블 루트>"
-ssh $remote "powershell -NoProfile -Command \"Stop-ScheduledTask -TaskName 'MusicBot Portable'; Get-Process mc-musicbot -EA SilentlyContinue | Stop-Process -Force\""
-scp ".\target\release\mc-musicbot.exe" "${remote}:$root/bot-mk2/mc-musicbot.exe"
-# 양쪽 SHA256 을 대조한 뒤에만 기동한다
-ssh $remote "powershell -NoProfile -Command \"Start-ScheduledTask -TaskName 'MusicBot Portable'\""
-```
-
-**exe 를 덮어쓰기 전에 프로세스를 반드시 죽인다.** 잠긴 파일은 복사도 `cargo build` 도 실패한다.
+봇 호스트에 올리는 것은 위의 「배포 명령」(`scripts\Deploy-Seamless.ps1`)으로만 한다. **봇을 먼저 끄고 손으로 복사하지 않는다** —
+복사가 실패하면 봇이 꺼진 채 남는다.
 
 `scripts\Register-RemoteHosts.ps1` 이 `data\registrar.json` 을 읽어
 `musicbot.example.com` 과 `music.example.com` 을 현재 LAN 주소로 등록한다.
