@@ -568,6 +568,48 @@ impl PlayerManager {
         CancelOutcome::NotFound
     }
 
+    /// 없어진 영상을 대기열에서 **전부** 뺀다. 여러 번 담겼어도, 전체 반복으로 돌아온 곡이어도 다 뺀다.
+    /// 돌려주는 것은 뺀 개수.
+    ///
+    /// `failed` 는 방금 트는 데 실패한 항목의 id. 그 곡이 아직 지금 곡이면 그것도 빼고 다음 곡을 앉힌다 —
+    /// 지금 곡이 받아 둔 파일로 잘 나오는 중일 수도 있어서, 실패한 그 항목일 때만이다.
+    /// 나온 적이 없는 곡이라 재생 기록·순번에는 넣지 않는다.
+    pub async fn drop_video(&self, guild_id: u64, track: &TrackRef, failed: Option<&str>) -> usize {
+        let _g = self.gate.lock().await;
+        let eff = self.effective_settings(guild_id);
+        let mut state =
+            self.db
+                .load_guild_state(guild_id, eff.effective_volume, eff.autoplay_default);
+        // 저장된 순서는 최대 5초 낡았다. **화면에 보이는 순서**(`get_state` 와 같은 정렬)로 맞춘 뒤에 빼야
+        // 다음 곡으로 엉뚱한 곡이 앉지 않는다.
+        self.prepare_scored_queue(&mut state);
+        let (gone, kept): (Vec<QueueItem>, Vec<QueueItem>) = std::mem::take(&mut state.upcoming)
+            .into_iter()
+            .partition(|item| item.track.same_video(track));
+        state.upcoming = kept;
+        let mut dropped = gone.len();
+        for item in &gone {
+            let _ = self.remote.clear_item_runtime(&item.id);
+        }
+        if let Some(current) = state
+            .current_item
+            .take_if(|item| Some(item.id.as_str()) == failed && item.track.same_video(track))
+        {
+            dropped += 1;
+            let _ = self.remote.clear_item_runtime(&current.id);
+            // 자동 재생이 고른 곡이면 최근 곡에 남겨 다시 고르지 않게 한다.
+            if current.request_kind == PlaybackRequestKind::Autoplay {
+                push_recent(&mut state, current.track);
+            }
+            promote_if_idle(&mut state);
+        }
+        if dropped > 0 {
+            self.db.save_guild_state(&state);
+            self.note_queue_len(&state);
+        }
+        dropped
+    }
+
     pub async fn clear_queue(&self, guild_id: u64) -> GuildPlayerState {
         self.mutate(
             guild_id,
@@ -1571,11 +1613,11 @@ fn advance_unsafe(state: &mut GuildPlayerState) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// 실제 SQLite 두 개(레거시 Db + RemoteStore)를 같은 파일에 여는 운영 구성 그대로 만든다.
-    fn temp_player(tag: &str) -> (PlayerManager, Arc<RemoteStore>, std::path::PathBuf) {
+    pub(crate) fn temp_player(tag: &str) -> (PlayerManager, Arc<RemoteStore>, std::path::PathBuf) {
         let root = std::env::temp_dir().join(format!("macham-player-{tag}-{}", uuid_like()));
         std::fs::create_dir_all(&root).unwrap();
         let db_path = root.join("musicbot.sqlite");
@@ -1594,7 +1636,7 @@ mod tests {
         )
     }
 
-    fn cleanup(player: PlayerManager, remote: Arc<RemoteStore>, root: std::path::PathBuf) {
+    pub(crate) fn cleanup(player: PlayerManager, remote: Arc<RemoteStore>, root: std::path::PathBuf) {
         drop(player);
         drop(remote);
         let _ = std::fs::remove_dir_all(&root);
@@ -1721,25 +1763,25 @@ mod tests {
     }
 
     /// 대기열을 곡 이름으로. 돌아온 곡은 뒤에 `*` 를 붙인다.
-    fn names(state: &GuildPlayerState) -> Vec<String> {
+    pub(crate) fn names(state: &GuildPlayerState) -> Vec<String> {
         let mark = |item: &QueueItem| if item.returned { "*" } else { "" };
         state.upcoming.iter().map(|item| format!("{}{}", item.track.content_id, mark(item))).collect()
     }
 
-    fn now(state: &GuildPlayerState) -> &str {
+    pub(crate) fn now(state: &GuildPlayerState) -> &str {
         state.current_item.as_ref().map(|item| item.track.content_id.as_str()).unwrap_or("")
     }
 
-    fn now_id(state: &GuildPlayerState) -> String {
+    pub(crate) fn now_id(state: &GuildPlayerState) -> String {
         state.current_item.as_ref().map(|item| item.id.clone()).unwrap_or_default()
     }
 
     /// 항목 id 는 DB 전체에서 하나뿐이라 길드 번호를 붙인다.
-    fn ask(guild_id: u64, name: &str, user_id: u64) -> QueueItem {
+    pub(crate) fn ask(guild_id: u64, name: &str, user_id: u64) -> QueueItem {
         QueueItem { id: format!("{guild_id}-{name}"), ..user_item(name, user_id) }
     }
 
-    async fn repeating(player: &PlayerManager, guild_id: u64, ids: &[&str]) {
+    pub(crate) async fn repeating(player: &PlayerManager, guild_id: u64, ids: &[&str]) {
         for id in ids {
             player.enqueue(guild_id, ask(guild_id, id, 1), false).await;
         }

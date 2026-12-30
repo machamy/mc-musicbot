@@ -299,6 +299,120 @@ pub(crate) fn is_transient(error: &str) -> bool {
     TRANSIENT.iter().any(|needle| lower.contains(needle))
 }
 
+/// 로그인 쿠키가 만료됐을 때 yt-dlp 가 내는 경고(2026.12.12 에 가짜 만료 쿠키를 물려 확인).
+const STALE_LOGIN: &str = "account cookies are no longer valid";
+
+/// 영상이 **없어진 것이 확실할 때만** 그 이유. 조금이라도 애매하면 `None` 이고, 그 곡은 대기열에 남는다.
+///
+/// - 이 영상(`video_id`)을 가리키는 `ERROR:` 줄만 본다. 앞에 붙는 「asked to sign in」 경고는 판단에 안 쓴다.
+/// - 문구 **앞머리**가 맞아야 한다. `Video unavailable` 만으로는 모른다 — 지역 제한도, 요청이 너무 잦다는 말
+///   (`Video unavailable. This content isn't available, try again later`)도 똑같이 시작한다.
+/// - 로그인이 풀린 채로 본 「비공개」는 봇 계정에는 보이던 곡일 수 있어서 믿지 않는다.
+pub fn gone_reason(error: &str, video_id: &str) -> Option<&'static str> {
+    const GONE: [(&str, &str); 6] = [
+        ("Private video", "비공개 영상"),
+        ("This video is private", "비공개 영상"),
+        ("This video is no longer available because the YouTube account associated with this video has been terminated", "올린 계정이 없어짐"),
+        ("This video is no longer available because the uploader has closed their YouTube account", "올린 계정이 없어짐"),
+        ("This video has been removed by the uploader", "올린 사람이 지운 영상"),
+        ("This video has been removed for violating YouTube's", "유튜브가 지운 영상"),
+    ];
+    let head = format!("ERROR: [youtube] {video_id}: ");
+    let mut found = None;
+    for part in error.split(['|', '\n']).map(str::trim).filter(|part| part.starts_with("ERROR:")) {
+        let said = part.strip_prefix(&head)?;
+        let said = said.strip_prefix("Video unavailable. ").unwrap_or(said);
+        found = Some(GONE.iter().find(|(words, _)| said.starts_with(words))?.1);
+    }
+    found.filter(|reason| *reason != "비공개 영상" || !error.contains(STALE_LOGIN))
+}
+
+/// yt-dlp 의 stderr 를 오류 한 줄로 줄인다 — 마지막 세 줄. 앞선 창구에서라도 로그인이 풀려 있었으면 그 사실을 앞에 남긴다.
+fn failure_text(stderr: &str, stale_login: bool) -> String {
+    let lines: Vec<&str> = stderr.lines().collect();
+    let tail = lines[lines.len().saturating_sub(3)..].join(" | ");
+    if stale_login && !tail.contains(STALE_LOGIN) {
+        return format!("WARNING: The provided YouTube {STALE_LOGIN} | {tail}");
+    }
+    tail
+}
+
+#[cfg(test)]
+mod gone_tests {
+    use super::*;
+
+    const ID: &str = "l7erMnQlQF8";
+    /// 아래 문구는 보조 PC 의 yt-dlp 2026.12.12 로 직접 받은 것이다(2026-12-30).
+    const ASKED: &str = "WARNING: [youtube] l7erMnQlQF8: One or more player clients are being asked to sign in; some (or all) formats may be missing without authentication. Use --cookies-from-browser or --cookies for the authentication.";
+    const PRIVATE: &str = "ERROR: [youtube] l7erMnQlQF8: Private video. If the owner of this video has granted you access, please sign in. Use --cookies-from-browser or --cookies for the authentication. See  https://github.com/yt-dlp/yt-dlp/wiki/FAQ#how-do-i-pass-cookies-to-yt-dlp  for how to manually pass cookies.";
+    const EXPIRED: &str = "WARNING: [youtube] The provided YouTube account cookies are no longer valid. They have likely been rotated in the browser as a security measure.";
+
+    fn said(text: &str) -> Option<&'static str> {
+        gone_reason(&format!("ERROR: [youtube] {ID}: {text}"), ID)
+    }
+
+    #[test]
+    fn videos_that_are_really_gone_are_named() {
+        assert_eq!(gone_reason(&format!("{ASKED} | {PRIVATE}"), ID), Some("비공개 영상"));
+        assert_eq!(said("Video unavailable. This video is private"), Some("비공개 영상"));
+        assert_eq!(said("Video unavailable. This video is no longer available because the YouTube account associated with this video has been terminated."), Some("올린 계정이 없어짐"));
+        assert_eq!(said("Video unavailable. This video is no longer available because the uploader has closed their YouTube account."), Some("올린 계정이 없어짐"));
+        assert_eq!(said("Video unavailable. This video has been removed by the uploader"), Some("올린 사람이 지운 영상"));
+        assert_eq!(said("This video has been removed for violating YouTube's Terms of Service"), Some("유튜브가 지운 영상"));
+    }
+
+    /// 하나라도 여기서 걸리면 멀쩡한 곡이 대기열에서 사라진다.
+    #[test]
+    fn anything_short_of_gone_keeps_the_song() {
+        for text in [
+            "Video unavailable",
+            "Video unavailable. This video is not available",
+            "This video is unavailable",
+            "Video unavailable. This content isn't available, try again later. The current session has been rate-limited by YouTube for up to an hour.",
+            "Video unavailable. The uploader has not made this video available in your country",
+            "Video unavailable. This video contains content from X, who has blocked it in your country on copyright grounds",
+            "Sign in to confirm you\u{2019}re not a bot. Use --cookies-from-browser or --cookies for the authentication.",
+            "Sign in to confirm your age. This video may be inappropriate for some users.",
+            "Please sign in. Use --cookies-from-browser or --cookies for the authentication.",
+            "This video is only available to Music Premium members",
+            "Join this channel to get access to members-only content like this video, and other exclusive perks.",
+            "This live stream recording is not available.",
+            "Requested format is not available. Use --list-formats for a list of available formats",
+            "Unable to download API page: HTTP Error 429: Too Many Requests",
+            "Something nobody has seen before: Private video",
+        ] {
+            assert_eq!(said(text), None, "{text}");
+        }
+        for raw in [
+            "",
+            ASKED,
+            "ERROR: unable to download video data: HTTP Error 403: Forbidden",
+            "ERROR: Failed to decrypt with DPAPI. See  https://github.com/yt-dlp/yt-dlp/issues/10927",
+            "yt-dlp 다운로드가 10분을 초과해 중단했습니다.",
+            "ERROR: [youtube] AAAAAAAAAAA: Private video. If the owner of this video has granted you access, please sign in.",
+            "ERROR: [soundcloud] l7erMnQlQF8: Private video",
+        ] {
+            assert_eq!(gone_reason(raw, ID), None, "{raw}");
+        }
+        assert_eq!(gone_reason(&format!("{PRIVATE} | ERROR: unable to download video data: HTTP Error 403: Forbidden"), ID), None);
+    }
+
+    /// **로그인이 만료된 날.** 전에는 봇 계정으로 보이던 비공개 곡이 한꺼번에 「비공개」로 나온다.
+    #[test]
+    fn an_expired_login_never_empties_the_queue() {
+        // 만료된 쿠키로 한 번, 로그인 없이 한 번 — 마지막 답에는 만료 경고가 없다.
+        let last = failure_text(&format!("{ASKED}\n{PRIVATE}\n"), true);
+        assert_eq!(gone_reason(&last, ID), None);
+        // 경고가 마지막 세 줄 밖으로 밀려도 안다.
+        assert_eq!(gone_reason(&failure_text(&format!("{EXPIRED}\n{ASKED}\n{ASKED}\n{PRIVATE}"), true), ID), None);
+        // 로그인과 상관없이 없어진 영상은 그대로 안다.
+        let closed = format!("ERROR: [youtube] {ID}: This video has been removed for violating YouTube's Terms of Service");
+        assert_eq!(gone_reason(&failure_text(&closed, true), ID), Some("유튜브가 지운 영상"));
+        // 로그인이 멀쩡하면(또는 원래 없으면) 비공개도 안다.
+        assert_eq!(gone_reason(&failure_text(&format!("{ASKED}\n{PRIVATE}"), false), ID), Some("비공개 영상"));
+    }
+}
+
 /* ── yt-dlp 가 하는 말을 흘려듣지 않는다 ──────────────────────────
  *
  * yt-dlp 는 스스로 두 가지를 stderr 에 적어 보낸다. **낡았다** 는 잔소리와, 유튜브 서명을
@@ -1144,6 +1258,7 @@ impl YtDlp {
         remove_segments: bool,
     ) -> Result<(String, &'static str), String> {
         let mut last_err = String::new();
+        let mut stale_login = false;
         for (mode, auth_args) in self.auth_chain() {
             let mut args: Vec<String> = self.base_args();
             args.extend([
@@ -1192,6 +1307,7 @@ impl YtDlp {
             // 줄과 어떤 JS 런타임을 쓰는지가 있다. 버리기 전에 한 번 훑는다.
             let stderr = String::from_utf8_lossy(&out.stderr);
             observe_stderr(&stderr);
+            stale_login |= stderr.contains(STALE_LOGIN);
 
             if out.status.success() {
                 let stdout = String::from_utf8_lossy(&out.stdout);
@@ -1206,8 +1322,7 @@ impl YtDlp {
                 }
                 last_err = "yt-dlp 가 출력 파일 경로를 알려주지 않았습니다.".into();
             } else {
-                let tail: Vec<&str> = stderr.lines().rev().take(3).collect();
-                last_err = tail.into_iter().rev().collect::<Vec<_>>().join(" | ");
+                last_err = failure_text(&stderr, stale_login);
                 // 쿠키를 아예 못 읽는 창구면 접어 둔다 (곡을 못 받은 것과는 다르다).
                 if !source_key.is_empty() && is_cookie_source_failure(&last_err) {
                     dead_sources().lock().unwrap().insert(source_key.clone());

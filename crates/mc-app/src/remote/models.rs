@@ -1546,6 +1546,10 @@ pub fn audit_text(
             Some(name) => format!("**{name}** 을 못 틀어서 다음 곡으로 넘어갔어요"),
             None => "곡을 못 틀어서 다음 곡으로 넘어갔어요".to_string(),
         },
+        "playback.failed.removed" => match item {
+            Some(name) => format!("더는 들을 수 없는 **{name}** 을 대기열에서 뺐어요"),
+            None => "더는 들을 수 없는 곡을 대기열에서 뺐어요".to_string(),
+        },
         "playback.failed.stop" => match item {
             Some(name) => format!("재생이 연달아 실패해서 멈췄어요 (마지막: **{name}**)"),
             None => "재생이 연달아 실패해서 멈췄어요".to_string(),

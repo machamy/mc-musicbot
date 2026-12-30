@@ -40,14 +40,21 @@ impl Drop for InflightGuard {
 /// announce 채널에 짧은 안내 한 줄을 보낸다 (재생 실패/복구 등). 채널 미기록 시 무시.
 /// announce_now_playing 설정과 무관하게 항상 보낸다(오류/복구 통지이므로).
 pub async fn announce_text(app: &Arc<App>, guild_id: u64, content: &str) {
-    let Some(http) = app.http.get() else { return };
-    let Some(channel_id) = app.announce_channel(guild_id) else {
-        return;
-    };
-    let builder = serenity::builder::CreateMessage::new().content(content);
-    let _ = serenity::model::id::ChannelId::new(channel_id)
+    let _ = try_announce_text(app, guild_id, content).await;
+}
+
+/// [`announce_text`] 와 같고, 못 보냈으면 이유를 돌려준다. 곡 제목이 들어가므로 멘션은 울리지 않게 한다.
+pub async fn try_announce_text(app: &Arc<App>, guild_id: u64, content: &str) -> Result<(), String> {
+    let http = app.http.get().ok_or("디스코드에 아직 연결되지 않았어요")?;
+    let channel_id = app.announce_channel(guild_id).ok_or("알림을 쓸 채널을 몰라요")?;
+    let builder = serenity::builder::CreateMessage::new()
+        .content(content)
+        .allowed_mentions(serenity::builder::CreateAllowedMentions::new());
+    serenity::model::id::ChannelId::new(channel_id)
         .send_message(http, builder)
-        .await;
+        .await
+        .map(|_| ())
+        .map_err(|error| error.to_string())
 }
 
 /// 곡 시작 시 부수효과 일괄 시동.
@@ -453,7 +460,22 @@ pub async fn resolve_preview(app: Arc<App>, guild_id: u64) {
 const PREFETCH_DEPTH: usize = 2;
 
 /// 다음에 재생될 곡들을 미리 캐시에 받아 둔다.
-pub async fn prefetch_next(app: Arc<App>, _coordinator: Arc<Coordinator>, guild_id: u64) {
+pub async fn prefetch_next(app: Arc<App>, coordinator: Arc<Coordinator>, guild_id: u64) {
+    // 이번에 이미 받아 본 곡. 없어진 곡을 빼면 그 뒤의 곡이 앞으로 오므로 한 번 더 도는데, 그때 또 받지 않는다.
+    let mut tried: HashSet<String> = HashSet::new();
+    while prefetch_round(&app, &coordinator, guild_id, &mut tried).await {
+        // 대기열이 비었으면 자동 재생 후보를 골라 둔다. 안 그러면 곡이 끝난 뒤에야 고르기 시작한다.
+        resolve_preview(app.clone(), guild_id).await;
+    }
+}
+
+/// 앞의 몇 곡을 받아 본다. 없어진 곡을 대기열에서 뺐으면 `true`.
+async fn prefetch_round(
+    app: &Arc<App>,
+    coordinator: &Arc<Coordinator>,
+    guild_id: u64,
+    tried: &mut HashSet<String>,
+) -> bool {
     let state = app.player.get_state(guild_id).await;
     let mut targets: Vec<_> = state
         .upcoming
@@ -470,8 +492,9 @@ pub async fn prefetch_next(app: Arc<App>, _coordinator: Arc<Coordinator>, guild_
             }
         }
     }
+    targets.retain(|track| tried.insert(track.cache_key()));
     if targets.is_empty() {
-        return;
+        return false;
     }
     let global = app.db.load_global_settings();
     /* **미리 받기는 사다리를 안 돈다.**
@@ -480,6 +503,7 @@ pub async fn prefetch_next(app: Arc<App>, _coordinator: Arc<Coordinator>, guild_
      * 다시 해 본다. 백그라운드에서 30초씩 재시도를 도는 것은 사용자에게 아무것도 돌려주지
      * 않으면서 yt-dlp 프로세스만 배로 띄운다 — 그게 유튜브 쪽 속도 제한을 부른다. */
     let ytdlp = app.ytdlp().with_retry_rounds(1);
+    let mut dropped = false;
     for track in targets {
         /* **실패를 삼키지 않는다.**
          *
@@ -503,8 +527,10 @@ pub async fn prefetch_next(app: Arc<App>, _coordinator: Arc<Coordinator>, guild_
                     track.display_title()
                 ),
             );
+            dropped |= crate::player::gone::drop_if_gone(app, coordinator, guild_id, &track, &error, None).await;
         }
     }
+    dropped
 }
 
 /// 곡 종료/스킵 후 autoplay 후보를 큐에 채운다 (C# EnsureAutoplayCandidateAsync).

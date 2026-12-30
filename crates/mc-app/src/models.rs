@@ -258,6 +258,12 @@ impl TrackRef {
     pub fn display_title(&self) -> &str {
         self.title.as_deref().unwrap_or(&self.content_id)
     }
+
+    /// 같은 영상인가. `cache_key` 와 달리 대소문자를 가린다 — 유튜브 ID 는 대소문자만 다른 것이 서로 다른 영상이다.
+    pub fn same_video(&self, other: &TrackRef) -> bool {
+        let soundcloud = |track: &TrackRef| track.provider == ProviderKind::SoundCloud;
+        soundcloud(self) == soundcloud(other) && self.content_id == other.content_id
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

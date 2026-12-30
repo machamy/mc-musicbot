@@ -287,6 +287,8 @@ pub struct Coordinator {
     virtual_guilds: Arc<std::sync::Mutex<std::collections::HashSet<u64>>>,
     /// 지금 봇이 말하는 중인 길드 — 그동안 노래 소리를 낮춘다([`Self::speak_over`]).
     speaking: std::sync::Mutex<std::collections::HashSet<u64>>,
+    /// 없어진 곡을 뺀 기록과 아직 안 알린 것([`crate::player::gone`]).
+    pub(crate) gone: crate::player::gone::GoneSongs,
 }
 
 /// 말하는 동안의 노래 소리(원래의 몇 배, 약 -15 dB).
@@ -639,6 +641,7 @@ impl Coordinator {
             gen_counter: AtomicU64::new(1),
             play_fail: Mutex::new(HashMap::new()),
             speaking: std::sync::Mutex::default(),
+            gone: Default::default(),
         }
     }
 
@@ -846,7 +849,7 @@ impl Coordinator {
      * 사람 피드 노출은 이 값과 무관하다 — `is_human_visible()` 이 `user_id != 0` 도
      * 함께 요구하는데 봇이 남기는 행은 `user_id` 가 0이라 어차피 걸리지 않는다.
      */
-    fn record_playback_failure(
+    pub(crate) fn record_playback_failure(
         &self,
         app: &Arc<App>,
         guild_id: u64,
@@ -991,17 +994,7 @@ impl Coordinator {
         if !current.track.is_live && app.remote.load_stream_settings().enabled
             && app.cache.get(&current.track.cache_key()).is_none()
             && app.cache.begin_background_prepare(&current.track.cache_key()) {
-            let preparing = app.clone();
-            let track = current.track.clone();
-            // 다운로드 완료를 기다리면 임베드로 이미 듣는 사람의 시각표까지 밀린다.
-            tokio::spawn(async move {
-                let global = preparing.db.load_global_settings();
-                let ytdlp = preparing.ytdlp().with_retry_rounds(1);
-                if let Err(error) = preparing.cache.prepare(&track, &ytdlp,
-                    global.cache_limit_gb, global.sponsorblock_remove).await {
-                    preparing.log.warn("Download", &format!("웹 현재 곡을 준비하지 못했어요: {error}"));
-                }
-            });
+            self.clone().spawn_web_prepare(app.clone(), guild_id, current.clone());
         }
 
         // **길이를 모르면 시작하지 않는다.** 0 으로 두면 곡이 즉시 끝난 것으로 처리돼
@@ -1167,6 +1160,27 @@ impl Coordinator {
         self.clone()
             .spawn_virtual_timer(app.clone(), guild_id, generation, duration, start_offset, current.id.clone());
         VirtualOutcome::Handled
+    }
+
+    /// 웹 재생기로 듣는 지금 곡을 받아 둔다. 다 받기를 기다리면 임베드로 이미 듣는 사람의 시각표까지 밀려서 따로 돈다.
+    /// 없어진 영상이면 대기열에서 빼고 다음 곡으로 넘긴다.
+    fn spawn_web_prepare(self: Arc<Self>, app: Arc<App>, guild_id: u64, item: QueueItem) {
+        tokio::spawn(async move {
+            let global = app.db.load_global_settings();
+            let ytdlp = app.ytdlp().with_retry_rounds(1);
+            let Err(error) = app
+                .cache
+                .prepare(&item.track, &ytdlp, global.cache_limit_gb, global.sponsorblock_remove)
+                .await
+            else {
+                return;
+            };
+            app.log.warn("Download", &format!("웹 현재 곡을 준비하지 못했어요: {error}"));
+            if crate::player::gone::drop_if_gone(&app, &self, guild_id, &item.track, &error, Some(&item.id)).await {
+                crate::player::side_effects::ensure_autoplay(app.clone(), self.clone(), guild_id, true).await;
+                self.sync_guild(&app, guild_id).await;
+            }
+        });
     }
 
     /// 곡이 끝날 시각에 깨어나 다음 곡으로 넘긴다.
@@ -1401,6 +1415,22 @@ impl Coordinator {
                         return;
                     }
                     continue;
+                }
+                // 영상이 없어졌다. 다시 틀 일이 없으니 대기열에서 빼고 다음 곡으로 간다 — 봇이 고장 난 것이
+                // 아니라서 연속 실패에는 세지 않는다. 뺄 때마다 대기열이 줄어 끝이 있다.
+                Err(e)
+                    if crate::player::gone::drop_if_gone(
+                        app, self, guild_id, &current.track, &e, Some(&current.id),
+                    )
+                    .await =>
+                {
+                    crate::player::side_effects::ensure_autoplay(
+                        app.clone(),
+                        self.clone(),
+                        guild_id,
+                        true,
+                    )
+                    .await;
                 }
                 Err(e) => {
                     app.log.error(
