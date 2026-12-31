@@ -96,7 +96,7 @@ const OLD: &[&str] = &["옛날", "예전", "추억의", "올드", "옛 노래", 
 
 impl Scope {
     pub fn read(text: &str, today: NaiveDate) -> Self {
-        let text = spelled_years(&text.to_lowercase());
+        let text = spelled_decades(&spelled_years(&text.to_lowercase()));
         let has = |words: &[&str]| words.iter().any(|word| text.contains(word));
         let fresh = has(FRESH);
         let lately = has(LATELY);
@@ -150,9 +150,33 @@ fn spelled_years(text: &str) -> String {
     .into_owned()
 }
 
+/// 「구십년대」 → 「90년대」, 「2천년대」 → 「2000년대」.
+fn spelled_decades(text: &str) -> String {
+    let mut text = text.replace("2천년", "2000년").replace("2천 년", "2000년");
+    for (told, digits) in
+        [("구십", "90"), ("팔십", "80"), ("칠십", "70"), ("육십", "60"), ("오십", "50"), ("이십", "20"), ("공공", "00"), ("영영", "00")]
+    {
+        text = text.replace(&format!("{told}년대"), &format!("{digits}년대")).replace(&format!("{told} 년대"), &format!("{digits}년대"));
+    }
+    text
+}
+
 /// 말한 연도·연대. 여럿이면 그 사이 전부.
 fn named_period(text: &str, today: NaiveDate) -> Option<Period> {
     static DIGITS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\d+").expect("숫자 정규식"));
+    static LAST: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?:최근|지난)\s*(?P<n>\d{1,2}|일|이|삼|사|오|십)\s*년(?:\s*(?:간|동안|사이|이내|안))?(?P<after>\s*전|대|생)?").expect("최근 몇 년 정규식")
+    });
+    if let Some(found) = LAST.captures(text).filter(|found| found.name("after").is_none()) {
+        let told = &found["n"];
+        let count = told.parse().ok().or_else(|| {
+            [("일", 1), ("이", 2), ("삼", 3), ("사", 4), ("오", 5), ("십", 10)].iter().find(|(word, _)| *word == told).map(|(_, n)| *n)
+        })?;
+        if count > 0 {
+            let from = today.checked_sub_days(Days::new(365 * count))?;
+            return Some(Period { from, to: today, label: format!("최근 {count}년") });
+        }
+    }
     let this = today.year();
     let mut years: Vec<(i32, i32, String)> = Vec::new();
     for found in DIGITS.find_iter(text) {
@@ -887,7 +911,7 @@ fn original<'a>(pool: &'a [Candidate], found: &'a Candidate, title: &str, by: &s
     let mut best = found;
     for other in pool {
         let track = other.ranked.track();
-        if holds_title(track, title) && rank(other).0 && rank(other) > rank(best) {
+        if says_title(track, title) && rank(other).0 && rank(other) > rank(best) {
             best = other;
         }
     }
@@ -989,8 +1013,14 @@ fn holds_title(track: &TrackRef, title: &str) -> bool {
         return false;
     }
     let shown = track.display_title();
-    (title.chars().count() >= 3 && normalize(shown).contains(&title))
-        || sound::title_parts(shown)
+    (title.chars().count() >= 3 && normalize(shown).contains(&title)) || says_title(track, &title)
+}
+
+/// 제목의 한 토막이나 낱말이 바로 그 이름인가. 「Butter」는 「Butterfly」가 아니다.
+fn says_title(track: &TrackRef, title: &str) -> bool {
+    let title = normalize(title);
+    !title.is_empty()
+        && sound::title_parts(track.display_title())
             .iter()
             .any(|part| normalize(part) == title || part.split_whitespace().any(|word| normalize(word) == title))
 }

@@ -268,7 +268,7 @@ impl Hub {
                     return say("먼저 부탁한 곡들을 아직 찾고 있어요. 잠시 뒤에 다시 불러 주세요.".into()).await;
                 };
                 let _typing = app.http.get().map(|http| ChannelId::new(call.channel).start_typing(http));
-                self.pick(&session, &job, picks::PickAsk { pick, heard: call.text.clone(), bare, began: Instant::now() }).await;
+                self.pick(&session, &job, picks::PickAsk { pick, heard: call.text.clone(), title: None, bare, began: Instant::now() }).await;
             }
             Intent::Play(query) | Intent::PlayNow(query) => {
                 let Some(_seat) = self.finding.seat(guild_id) else {

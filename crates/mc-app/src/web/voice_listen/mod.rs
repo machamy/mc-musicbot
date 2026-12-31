@@ -872,6 +872,11 @@ impl Hub {
             .as_deref()
             .filter(|_| decision.ask.is_none())
             .and_then(picking::answer)
+            // 「음악봇 좋아」는 친구에게 한 말일 수 있다 — 또렷이 부르지 않았으면 담으라는 말이나 번호까지 있어야 대답이다.
+            .filter(|answer| {
+                intent::clear_call(&result.text, &words).is_some()
+                    || picking::firm(decision.rest.as_deref().unwrap_or_default(), answer)
+            })
             .filter(|answer| self.desk.waiting(key) || (!picked_again && self.desk.too_late(key, answer)));
         // 규칙이 뜻을 못 찾은 말 — 또렷이 부르고 바로 곡 이름만 말한 것일 수 있다. 곡 이름인지는 AI 가 가리므로 AI 를 켠 서버만.
         let named = (reply.is_none() && decision.intent.is_none())
@@ -1008,10 +1013,12 @@ impl Hub {
                 let Some(seat) = self.finding.seat(job.guild_id) else {
                     return self.no_seat(&session, &meta, handled, bare).await;
                 };
+                // 곡 이름이었으면(「별 다섯 개」) 한 곡 요청처럼 그 자리를 다시 받아쓴다.
+                let title = pick.whole.as_deref().and_then(|whole| intent::title_span(&result.text, whole)).map(|span| (pcm, span));
                 let hub = self.clone();
                 tokio::spawn(async move {
                     let _seat = seat;
-                    hub.pick(&session, &meta, picks::PickAsk { pick, heard, bare, began: handled }).await;
+                    hub.pick(&session, &meta, picks::PickAsk { pick, heard, title, bare, began: handled }).await;
                     hub.keep_record(&meta, handled);
                 });
                 return;
@@ -1113,7 +1120,7 @@ impl Hub {
         match pick {
             Some(pick) => {
                 let heard = play.heard;
-                self.pick(&session, &meta, picks::PickAsk { pick, heard, bare: false, began: Instant::now() }).await;
+                self.pick(&session, &meta, picks::PickAsk { pick, heard, title: play.title, bare: false, began: Instant::now() }).await;
             }
             None => self.play(&session, &meta, play).await,
         }

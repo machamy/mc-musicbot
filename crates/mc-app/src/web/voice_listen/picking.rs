@@ -307,6 +307,11 @@ pub fn answer(rest: &str) -> Option<Answer> {
         return None;
     }
     let lower = rest.to_lowercase();
+    // 「1004 틀어줘」, 「486」은 곡 이름이다. 목록 번호는 두 자리를 넘지 않는다.
+    static LONG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[0-9]{3}").expect("긴 숫자 정규식"));
+    if LONG.is_match(&lower) {
+        return None;
+    }
     let joined: String = lower.chars().filter(|c| c.is_alphanumeric()).collect();
     let shapes = &*RE;
     if shapes.cancel.is_match(&joined) {
@@ -346,7 +351,8 @@ pub fn answer(rest: &str) -> Option<Answer> {
     }
     left = shapes.numbered.replace_all(&left, " ").into_owned();
     for found in shapes.plain.find_iter(&left) {
-        picked.push(found.as_str().parse().ok()?);
+        // 「번」을 붙이지 않은 큰 수(「24 틀어줘」)도 곡 이름이다.
+        picked.push(found.as_str().parse().ok().filter(|n| *n <= crate::song_infer::pick::MAX_COUNT)?);
     }
     left = shapes.plain.replace_all(&left, " ").into_owned();
     if picked.is_empty() {
@@ -364,6 +370,12 @@ pub fn answer(rest: &str) -> Option<Answer> {
     picked.sort_unstable();
     picked.dedup();
     Some(if except { Answer::Except(picked) } else { Answer::Only(picked) })
+}
+
+/// 또렷이 부르지 않은 말에서도 목록의 대답으로 볼 만큼 분명한가 — 담으라는 말이나 「N번」이 있다. 닫는 말은 담지 않으니 괜찮다.
+pub fn firm(rest: &str, answer: &Answer) -> bool {
+    *answer == Answer::Cancel
+        || ["줘", "주세", "주라", "주십", "넣어", "담아", "추가", "틀어", "번"].iter().any(|word| rest.contains(word))
 }
 
 impl Answer {
@@ -546,5 +558,27 @@ mod tests {
         assert!(Answer::Only(vec![4]).places(3).unwrap_err().contains("4번"));
         assert!(Answer::Only(vec![0]).places(3).is_err());
         assert!(Answer::Except(vec![1]).places(1).is_err());
+    }
+
+    /// 숫자로 된 곡 이름을 목록 번호로 쪼개 읽지 않는다.
+    #[test]
+    fn numeric_titles_are_not_list_numbers() {
+        for title in ["1004 틀어줘", "2002 틀어줘", "486 틀어줘", "24 틀어줘", "100번 틀어줘"] {
+            assert_eq!(answer(title), None, "{title}");
+        }
+        assert_eq!(answer("1 3 넣어줘"), Some(Answer::Only(vec![1, 3])));
+        assert_eq!(answer("10번 틀어줘"), Some(Answer::Only(vec![10])));
+    }
+
+    /// 헤이 없이 들린 「음악봇 좋아」로 목록을 통째로 담지 않는다.
+    #[test]
+    fn a_mumbled_call_needs_a_firm_answer() {
+        for (rest, wanted) in [
+            ("좋아", false), ("그래", false), ("네", false), ("다", false), ("두 개", false), ("다른 거", false),
+            ("다 넣어줘", true), ("1번 3번만", true), ("좋아 담아줘", true), ("취소", true), ("다른 걸로 해줘", true),
+        ] {
+            let found = answer(rest).unwrap_or_else(|| panic!("{rest}"));
+            assert_eq!(firm(rest, &found), wanted, "{rest}");
+        }
     }
 }

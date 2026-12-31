@@ -1123,7 +1123,10 @@ fn parse_play_why(rest: &str) -> (Intent, &'static str) {
         return (Intent::AskTitle, "곡명 없음");
     }
     let q: String = q.chars().take(MAX_QUERY_CHARS).collect();
-    if let Some(pick) = picking::several(&q, queues_only(rest)) {
+    if let Some(pick) = picking::several(&q, queues_only(rest))
+        // 「별 다섯 개 바로 틀어줘」 — 곡 이름일 수 있는 말을 지금 틀라고 했으면 그 한 곡이다.
+        && !(now && !queues_only(rest) && pick.whole.is_some())
+    {
         return (Intent::Pick(pick), "여러 곡 담기");
     }
     // "바로 넣어줘·담아줘"는 대기열에 담으라는 말이다 — 지금 곡을 끊지 않는다
@@ -1405,6 +1408,8 @@ mod tests {
         assert_eq!((pick.words.as_str(), pick.count, pick.ask), ("요네즈 켄시 노래", Some(3), false));
         // 여러 곡은 지금 곡을 끊지 않는다.
         assert!(picked("헤이 음악봇 신나는 노래 5곡 바로 틀어줘").is_some_and(|pick| !pick.ask));
+        assert_eq!(parse_play_why("별 다섯 개 바로 틀어줘").0, Intent::PlayNow("별 다섯 개".into()));
+        assert!(matches!(parse_play_why("별 다섯 개 틀어줘").0, Intent::Pick(_)));
         for (text, title) in [
             ("헤이 음악봇 신나는 노래 틀어줘", "신나는 노래"),
             ("헤이 음악봇 아이유 노래 틀어줘", "아이유 노래"),

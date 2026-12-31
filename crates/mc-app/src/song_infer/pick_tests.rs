@@ -36,6 +36,11 @@ fn years_and_periods() {
         ("98년 노래", year(1998)),
         ("2010년대 노래", Some((day(2010, 1, 1), day(2019, 12, 31)))),
         ("90년대 노래", Some((day(1990, 1, 1), day(1999, 12, 31)))),
+        ("구십년대 노래", Some((day(1990, 1, 1), day(1999, 12, 31)))),
+        ("가요 98년 노래", Some((day(1998, 1, 1), day(1998, 12, 31)))),
+        ("2천년대 노래", Some((day(2000, 1, 1), day(2009, 12, 31)))),
+        ("최근 3년 노래", Some((day(2023, 12, 27), day(2026, 12, 26)))),
+        ("최근 삼년 동안 나온 노래", Some((day(2023, 12, 27), day(2026, 12, 26)))),
         ("2000년대 발라드", Some((day(2000, 1, 1), day(2009, 12, 31)))),
         ("2020년부터 2023년까지 나온 노래", Some((day(2020, 1, 1), day(2023, 12, 31)))),
         ("2020~2023 노래", Some((day(2020, 1, 1), day(2023, 12, 31)))),
@@ -637,6 +642,7 @@ fn answers_outside_the_list_are_dropped() {
 fn short_titles_match_whole_words_only() {
     let track = |title: &str| song("t", title, "채널", 1, 1).track;
     assert!(holds_title(&track("가수 - 봄 MV"), "봄"));
+    assert!(says_title(&track("BTS 'Butter' MV"), "Butter") && !says_title(&track("BTS - Butterfly MV"), "Butter"));
     assert!(!holds_title(&track("방탄소년단 - 봄날 MV"), "봄"));
     assert!(holds_title(&track("[MV] IU(아이유) _ Through the Night(밤편지)"), "밤편지"));
     assert_eq!(own_title(&track("채널 - 어떤 노래 MV")), "어떤 노래 MV");

@@ -525,6 +525,8 @@ pub(super) struct PickAsk {
     pub pick: Pick,
     /// 호출어 뒤 말(곡 이름이었을 때 한 곡 찾기로 넘긴다).
     pub heard: String,
+    /// 곡 이름이었을 때 다시 받아쓸 소리와 자리(음성만).
+    pub title: Option<(Vec<i16>, (usize, usize))>,
     /// 「담아줘」 없이 부른 말이다(「미쿠 노래 5곡」).
     pub bare: bool,
     pub began: Instant,
@@ -546,7 +548,7 @@ impl Hub {
             job.set("result", json!({ "kind": "dropped", "why": "받아쓰는 사이 끄기·퇴장·채널 이동" }));
             return self.answer_chat(job, MOVED).await;
         }
-        let PickAsk { pick, heard, bare, began } = ask;
+        let PickAsk { pick, heard, title, bare, began } = ask;
         // 말로 「별 다섯 개」라고만 했으면 곡인지 잡담인지 알 때까지 아무 말도 하지 않는다.
         let quiet = bare && job.chat.is_none() && pick.whole.is_some();
         let app = &self.state.app;
@@ -589,7 +591,7 @@ impl Hub {
             policy.take_back(guild_id, user_id, claim);
             // 곡 이름일 수도 있는 말이면 예전처럼 한 곡을 찾는다.
             return match pick.whole {
-                Some(whole) => self.one_song(&turn, whole, heard, bare).await,
+                Some(whole) => self.one_song(&turn, whole, heard, title, bare).await,
                 None => self.tell(&turn, "hint", why).await,
             };
         }
@@ -624,7 +626,7 @@ impl Hub {
             Picked::OneSong | Picked::Failed if pick.whole.is_some() => {
                 policy.take_back(guild_id, user_id, claim);
                 self.erase(early).await;
-                return self.one_song(&turn, pick.whole.unwrap_or_default(), heard, bare).await;
+                return self.one_song(&turn, pick.whole.unwrap_or_default(), heard, title, bare).await;
             }
             other => {
                 policy.release_recent(guild_id, user_id, claim);
@@ -721,10 +723,17 @@ impl Hub {
     }
 
     /// 곡 이름이었다 — 한 곡 찾기로.
-    async fn one_song(self: &Arc<Self>, turn: &Turn<'_>, query: String, heard: String, bare: bool) {
+    async fn one_song(
+        self: &Arc<Self>,
+        turn: &Turn<'_>,
+        query: String,
+        heard: String,
+        title: Option<(Vec<i16>, (usize, usize))>,
+        bare: bool,
+    ) {
         let began = Instant::now();
         let deadline = began + crate::song_infer::WHOLE_LIMIT;
-        self.play(turn.session, turn.job, PlayAsk { query, heard, title: None, now: false, bare, began, deadline }).await;
+        self.play(turn.session, turn.job, PlayAsk { query, heard, title, now: false, bare, began, deadline }).await;
     }
 
     async fn offer(self: &Arc<Self>, job: &JobMeta, spot: Option<Spot>, list: List) {
