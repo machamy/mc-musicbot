@@ -57,10 +57,15 @@ pub struct PlayerManager {
     /// **몇 번째 tick 인지가 아니라 시각으로 재야 한다.** tick 번호로 세면 길드가 중간에
     /// 늘어나거나 루프가 밀렸을 때 주기가 통째로 어긋난다.
     last_sorted: StdMutex<HashMap<u64, Instant>>,
+    /// 길드마다 사람이 마지막으로 골라 나오게 한 곡 — 「바로」 튼 곡, 넘겨서 나온 곡 (항목 id, 그 사람, 때). [`Self::cut_in`].
+    last_cut: StdMutex<HashMap<u64, (String, Option<u64>, Instant)>>,
     /// 통계 기록기 (v3 §22). 통계 DB가 안 열렸거나 아직 안 붙었으면 `None` 이고
     /// 그때는 **조용히 건너뛴다** — 통계 한 줄 때문에 음악이 멈추면 본말전도다.
     stats: StdMutex<Option<Arc<Stats>>>,
 }
+
+/// 「바로」 튼 곡과 넘겨서 막 나온 곡을 다른 사람의 「바로」가 끊지 못하는 시간.
+const CUT_HOLD: Duration = Duration::from_secs(8);
 
 /// `/재생` 응답의 ✖ 취소 버튼 결과 — 호출 측이 코디네이터를 어떻게 정리할지 결정한다.
 pub enum CancelOutcome {
@@ -93,6 +98,7 @@ impl PlayerManager {
             virtual_guilds,
             queue_lens: StdMutex::new(HashMap::new()),
             last_sorted: StdMutex::new(HashMap::new()),
+            last_cut: StdMutex::new(HashMap::new()),
             stats: StdMutex::new(None),
         }
     }
@@ -289,14 +295,18 @@ impl PlayerManager {
     /// 스킵이 다시 정렬하면서 다른 곡이 먼저 나올 수 있어, 한 잠금 안에서 바로 현재 곡으로 바꾼다.
     /// 이미 대기열에 있는 곡이면 새로 담지 않고 그 항목을 올린다(신청자도 그대로).
     ///
-    /// `check` 의 두 번째 값은 「이미 대기열에 있는 곡인가」. 거절하면 아무것도 바뀌지 않는다.
-    /// 돌려주는 값은 (바뀐 상태, 지금 곡이 된 항목 id).
+    /// **방금 다른 사람이 「바로」 틀었거나 넘겨서 나온 곡이면 끊지 않는다**([`CUT_HOLD`]) — 거의 동시에 부른
+    /// 두 사람 중 먼저 것이 나오지도 못하고 사라지지 않게, 뒤의 곡은 대기열 맨 앞에 둔다. 같은 사람이 다시 부르면 바로 바꾼다.
+    ///
+    /// `check` 의 두 번째 값은 「이미 대기열에 있는 곡인가」, 세 번째는 「끊지 않고 맨 앞에 두는가」.
+    /// 거절하면 아무것도 바뀌지 않는다. 돌려주는 값은 (바뀐 상태, 그 항목 id) — 지금 곡이 됐는지는 상태를 본다.
     pub async fn cut_in<E>(
         &self,
         guild_id: u64,
         item: QueueItem,
-        check: impl FnOnce(&GuildPlayerState, bool) -> Result<(), E>,
+        check: impl FnOnce(&GuildPlayerState, bool, bool) -> Result<(), E>,
     ) -> Result<(GuildPlayerState, String), E> {
+        let asker = item.requested_by_user_id;
         let _g = self.gate.lock().await;
         let eff = self.effective_settings(guild_id);
         let mut state =
@@ -308,7 +318,12 @@ impl PlayerManager {
             .upcoming
             .iter()
             .position(|queued| queued.track.cache_key() == key);
-        check(&state, waiting.is_some())?;
+        let held = state.current_item.as_ref().is_some_and(|current| {
+            self.last_cut.lock().unwrap().get(&guild_id).is_some_and(|(id, by, at)| {
+                *id == current.id && (by.is_none() || *by != asker) && at.elapsed() < CUT_HOLD
+            })
+        });
+        check(&state, waiting.is_some(), held)?;
         self.clear_preview(guild_id);
         let item = match waiting {
             Some(index) => state.upcoming.remove(index),
@@ -317,6 +332,9 @@ impl PlayerManager {
                 item
             }
         };
+        if held {
+            return Ok(self.put_first(state, item));
+        }
         if let Some(current) = state.current_item.take() {
             // 스킵과 같은 기록 — 밀려난 곡은 끝까지 나오지 않았다.
             self.mark_played(guild_id, &current);
@@ -330,6 +348,7 @@ impl PlayerManager {
         let item_id = item.id.clone();
         state.current_item = Some(item);
         state.is_paused = false;
+        self.hold_current(&state, asker);
         self.prepare_scored_queue(&mut state);
         self.db.save_guild_state(&state);
         self.log
@@ -337,6 +356,42 @@ impl PlayerManager {
         self.attach_preview(&mut state);
         self.attach_virtual_flag(&mut state);
         Ok((state, item_id))
+    }
+
+    /// 지금 곡을 방금 `by` 가 나오게 한 곡으로 적는다. 잠금은 부르는 쪽이 쥐고 있다.
+    fn hold_current(&self, state: &GuildPlayerState, by: Option<u64>) {
+        if let Some(current) = &state.current_item {
+            self.last_cut
+                .lock()
+                .unwrap()
+                .insert(state.guild_id, (current.id.clone(), by, Instant::now()));
+        }
+    }
+
+    /// 곡을 대기열 맨 앞에 둔다. 잠금은 부르는 쪽이 쥐고 있다. 넣기만 하면 정렬이 뒤로 보내므로
+    /// 리모컨의 「맨 앞 고정」과 같은 우선순위를, 이미 고정된 곡보다 하나 높게 준다.
+    fn put_first(&self, mut state: GuildPlayerState, item: QueueItem) -> (GuildPlayerState, String) {
+        let guild_id = state.guild_id;
+        let (item_id, title) = (item.id.clone(), item.track.display_title().to_string());
+        state.upcoming.insert(0, item);
+        // 점수 행이 먼저 있어야 우선순위를 적을 수 있다.
+        self.prepare_scored_queue(&mut state);
+        let scores = self.remote.queue_scores(guild_id);
+        let top = state
+            .upcoming
+            .iter()
+            .filter(|queued| queued.id != item_id)
+            .filter_map(|queued| scores.get(&queued.id)?.manual_priority)
+            .max()
+            .unwrap_or(0);
+        let _ = self.remote.set_manual_priority(guild_id, &item_id, Some(top.max(999_999).saturating_add(1)));
+        self.sort_scored_queue(&mut state);
+        self.db.save_guild_state(&state);
+        self.log
+            .info("Queue", &format!("Put {title} first in the queue for guild {guild_id} (another song was just cut in)."));
+        self.attach_preview(&mut state);
+        self.attach_virtual_flag(&mut state);
+        (state, item_id)
     }
 
     /// `한 번에 담기`로 들어온 곡. 곡 수는 같이 세지만 `queued_bulk` 로 갈라 남는다 (§22.3).
@@ -388,6 +443,7 @@ impl PlayerManager {
             self.clear_preview(guild_id);
         }
         let title = item.track.display_title().to_string();
+        let asker = item.requested_by_user_id;
         self.mutate(
             guild_id,
             "Queue",
@@ -414,6 +470,8 @@ impl PlayerManager {
                 s.is_paused = false;
                 s.upcoming.insert(0, item);
                 promote_if_idle(s);
+                // 뒤이은 음성·멘션 「바로」가 이 곡도 끊지 않게 한다([`Self::cut_in`]).
+                self.hold_current(s, asker);
             },
         )
         .await
@@ -522,23 +580,14 @@ impl PlayerManager {
     /// 특정 QueueItem 을 id 로 취소한다. 대기열에 있으면 제거, 현재 재생 중이면 끈다.
     /// **넘기기와 다르다** — 전체 반복이어도 취소한 곡은 대기열로 돌아오지 않는다.
     /// (✖ 취소 버튼 전용 — 순번 대신 id 로 찾으므로 그 사이 큐가 바뀌어도 정확히 그 곡만 취소.)
-    pub async fn cancel_by_id(&self, guild_id: u64, item_id: &str) -> CancelOutcome {
+    pub async fn cancel_by_id(&self, guild_id: u64, item_id: &str, by: u64) -> CancelOutcome {
         let _g = self.gate.lock().await;
         let eff = self.effective_settings(guild_id);
         let mut state =
             self.db
                 .load_guild_state(guild_id, eff.effective_volume, eff.autoplay_default);
 
-        if let Some(pos) = state.upcoming.iter().position(|i| i.id == item_id) {
-            let removed = state.upcoming.remove(pos);
-            let _ = self.remote.clear_item_runtime(&removed.id);
-            self.db.save_guild_state(&state);
-            self.note_queue_len(&state);
-            let title = removed.track.display_title().to_string();
-            self.log.info(
-                "Queue",
-                &format!("Cancelled queued {title} for guild {guild_id}."),
-            );
+        if let Some(title) = self.take_queued(&mut state, item_id) {
             return CancelOutcome::RemovedUpcoming(title);
         }
 
@@ -556,6 +605,7 @@ impl PlayerManager {
                 push_recent(&mut state, cur.track.clone());
             }
             promote_if_idle(&mut state);
+            self.hold_current(&state, Some(by));
             self.db.save_guild_state(&state);
             self.note_queue_len(&state);
             self.log.info(
@@ -566,6 +616,29 @@ impl PlayerManager {
         }
 
         CancelOutcome::NotFound
+    }
+
+    /// **대기열에 있을 때만** 뺀다 — 그사이 지금 곡이 됐으면 나오던 노래는 그대로 두고 `None`. 돌려주는 것은 제목.
+    pub async fn remove_queued(&self, guild_id: u64, item_id: &str) -> Option<String> {
+        let _g = self.gate.lock().await;
+        let eff = self.effective_settings(guild_id);
+        let mut state =
+            self.db
+                .load_guild_state(guild_id, eff.effective_volume, eff.autoplay_default);
+        self.take_queued(&mut state, item_id)
+    }
+
+    /// 잠금은 부르는 쪽이 쥐고 있다.
+    fn take_queued(&self, state: &mut GuildPlayerState, item_id: &str) -> Option<String> {
+        let pos = state.upcoming.iter().position(|item| item.id == item_id)?;
+        let removed = state.upcoming.remove(pos);
+        let _ = self.remote.clear_item_runtime(&removed.id);
+        self.db.save_guild_state(state);
+        self.note_queue_len(state);
+        let title = removed.track.display_title().to_string();
+        self.log
+            .info("Queue", &format!("Cancelled queued {title} for guild {}.", state.guild_id));
+        Some(title)
     }
 
     /// 없어진 영상을 대기열에서 **전부** 뺀다. 여러 번 담겼어도, 전체 반복으로 돌아온 곡이어도 다 뺀다.
@@ -622,7 +695,7 @@ impl PlayerManager {
         .await
     }
 
-    pub async fn previous(&self, guild_id: u64) -> GuildPlayerState {
+    pub async fn previous(&self, guild_id: u64, by: u64) -> GuildPlayerState {
         self.mutate(
             guild_id,
             "Playback",
@@ -647,15 +720,20 @@ impl PlayerManager {
                 s.current_item = Some(
                     back.unwrap_or_else(|| QueueItem::new_user(prev, "(이전 곡)".into(), None)),
                 );
+                self.hold_current(s, Some(by));
             },
         )
         .await
     }
 
+    /// 지금 곡이 아직 `current` 일 때만 대기열 `position` 번으로 건너뛴다. 그사이 곡이 바뀌었으면 순번이
+    /// 가리키는 곡도 바뀌어서, 고르지 않은 곡으로 가지 않게 거절한다.
     pub async fn skip_to(
         &self,
         guild_id: u64,
         position: usize,
+        current: Option<&str>,
+        by: u64,
     ) -> Result<GuildPlayerState, String> {
         {
             let _g = self.gate.lock().await;
@@ -663,6 +741,9 @@ impl PlayerManager {
             let mut state =
                 self.db
                     .load_guild_state(guild_id, eff.effective_volume, eff.autoplay_default);
+            if state.current_item.as_ref().map(|item| item.id.as_str()) != current {
+                return Err("그사이 곡이 바뀌어서 건너뛰지 않았어요. 대기열을 보고 다시 골라 주세요.".into());
+            }
             if position < 1 || position > state.upcoming.len() {
                 return Err(format!(
                     "대기열에 없는 순번이에요. 1~{}번 중에서 골라 주세요.",
@@ -683,6 +764,7 @@ impl PlayerManager {
                 give_back(&mut state, item);
             }
             promote_if_idle(&mut state);
+            self.hold_current(&state, Some(by));
             self.db.save_guild_state(&state);
             self.log.info(
                 "Queue",
@@ -778,33 +860,25 @@ impl PlayerManager {
         (state, advanced)
     }
 
+    #[cfg(test)]
     pub async fn skip(&self, guild_id: u64) -> GuildPlayerState {
-        self.skip_when(guild_id, |_| true).await.0
+        let current = self.get_state(guild_id).await.current_item;
+        self.skip_item(guild_id, current.as_ref().map(|item| item.id.as_str()), None).await;
+        self.get_state(guild_id).await
     }
 
-    /// 지금 곡이 **아직 그 곡일 때만** 넘긴다. 권한·투표를 판정한 뒤 곡이 바뀌었으면 아무것도 하지 않고
+    /// 지금 곡이 **아직 `expected` 일 때만** 넘긴다. 권한·투표를 판정한 뒤 곡이 바뀌었으면 아무것도 하지 않고
     /// `false` — 판정하지 않은 다음 곡이 넘어가지 않게 한다.
-    pub async fn skip_item(&self, guild_id: u64, item_id: &str) -> bool {
-        self.skip_when(guild_id, |s| {
-            s.current_item.as_ref().is_some_and(|item| item.id == item_id)
-        })
-        .await
-        .1
-    }
-
-    async fn skip_when(
-        &self,
-        guild_id: u64,
-        wanted: impl FnOnce(&GuildPlayerState) -> bool,
-    ) -> (GuildPlayerState, bool) {
+    /// `by` 는 넘긴 사람(못 틀어서 넘기는 것이면 `None`) — 새로 나온 곡을 다른 사람의 「바로」가 끊지 않게 적는다.
+    pub async fn skip_item(&self, guild_id: u64, expected: Option<&str>, by: Option<u64>) -> bool {
         let mut skipped = false;
         // C#: Skip = Advance 와 동일 전이 (Track 반복이어도 강제 전진).
-        let state = self.mutate(
+        self.mutate(
             guild_id,
             "Playback",
             &format!("Advanced playback for guild {guild_id}."),
             |s| {
-                if !wanted(s) {
+                if s.current_item.as_ref().map(|item| item.id.as_str()) != expected {
                     return;
                 }
                 skipped = true;
@@ -821,10 +895,13 @@ impl PlayerManager {
                     push_recent(s, cur.track.clone());
                 }
                 promote_if_idle(s);
+                if by.is_some() {
+                    self.hold_current(s, by);
+                }
             },
         )
         .await;
-        (state, skipped)
+        skipped
     }
 
     #[cfg(test)]
@@ -957,11 +1034,15 @@ impl PlayerManager {
         .await
     }
 
-    pub async fn set_current_start_offset(
+    /// `item_id` 곡을 어디서부터 틀지 적는다. 지금 곡이 그 곡이 아니면 적지 않고 `false` —
+    /// 앞 곡의 위치로 새 곡이 중간부터 나오지 않게 한다.
+    pub async fn set_start_offset_of(
         &self,
         guild_id: u64,
+        item_id: &str,
         offset: CsTimeSpan,
-    ) -> GuildPlayerState {
+    ) -> bool {
+        let mut set = false;
         self.mutate(
             guild_id,
             "Playback",
@@ -970,38 +1051,14 @@ impl PlayerManager {
                 offset.display()
             ),
             |s| {
-                if let Some(cur) = s.current_item.as_mut() {
+                if let Some(cur) = s.current_item.as_mut().filter(|cur| cur.id == item_id) {
                     cur.start_offset = offset;
+                    set = true;
                 }
             },
         )
-        .await
-    }
-
-    /// 뒤늦게 알아낸 곡 길이를 현재 곡에 적어 둔다.
-    ///
-    /// 검색 결과로 담긴 곡은 길이가 비어 있는 경우가 있다. 웹 재생은 길이를 알아야
-    /// 곡이 언제 끝나는지 알 수 있어서, 한 번 알아내면 여기 적어 둔다 —
-    /// 안 적으면 동기화가 돌 때마다 같은 것을 다시 물어본다.
-    pub async fn set_current_duration(
-        &self,
-        guild_id: u64,
-        duration: CsTimeSpan,
-    ) -> GuildPlayerState {
-        self.mutate(
-            guild_id,
-            "Playback",
-            &format!(
-                "Learned track duration {} for guild {guild_id}.",
-                duration.display()
-            ),
-            |s| {
-                if let Some(cur) = s.current_item.as_mut() {
-                    cur.track.duration = Some(duration);
-                }
-            },
-        )
-        .await
+        .await;
+        set
     }
 
     pub async fn apply_configured_settings(&self, guild_id: u64) -> GuildPlayerState {
@@ -1694,9 +1751,9 @@ pub(crate) mod tests {
         for id in ["a", "b", "c"] {
             player.enqueue(79, user_item(id, 1), false).await;
         }
-        assert!(player.skip_item(79, "a").await);
+        assert!(player.skip_item(79, Some("a"), None).await);
         assert_eq!(current_id(&player.get_state(79).await), "b");
-        assert!(!player.skip_item(79, "a").await, "판정한 곡은 이미 지나갔다");
+        assert!(!player.skip_item(79, Some("a"), None).await, "판정한 곡은 이미 지나갔다");
         assert_eq!(current_id(&player.get_state(79).await), "b");
         cleanup(player, remote, root);
     }
@@ -1713,7 +1770,7 @@ pub(crate) mod tests {
         let before = player.get_state(guild_id).await;
 
         let refused = player
-            .cut_in(guild_id, user_item("new", 3), |_, _| Err::<(), _>("no"))
+            .cut_in(guild_id, user_item("new", 3), |_, _, _| Err::<(), _>("no"))
             .await;
         assert_eq!(refused.err(), Some("no"));
         let same = player.get_state(guild_id).await;
@@ -1723,8 +1780,8 @@ pub(crate) mod tests {
 
         // 새 곡 — 대기열 순서는 그대로, 멈춰 있었으면 풀린다
         let (state, id) = player
-            .cut_in(guild_id, user_item("new", 3), |_, waiting| {
-                assert!(!waiting);
+            .cut_in(guild_id, user_item("new", 3), |_, waiting, held| {
+                assert!(!waiting && !held);
                 Ok::<(), ()>(())
             })
             .await
@@ -1737,10 +1794,11 @@ pub(crate) mod tests {
         assert_eq!(state.recent_tracks.last().map(|t| t.content_id.as_str()), Some("now"));
 
         // 이미 대기열에 있는 곡 — 그 항목을 올리고 두 번 담지 않는다(신청자 유지)
+        forget_cut(&player, guild_id);
         let mut again = user_item("b", 9);
         again.id = "other-id".into();
         let (state, id) = player
-            .cut_in(guild_id, again, |_, waiting| {
+            .cut_in(guild_id, again, |_, waiting, _| {
                 assert!(waiting);
                 Ok::<(), ()>(())
             })
@@ -1754,8 +1812,9 @@ pub(crate) mod tests {
 
         // 전체 반복이면 밀려난 곡은 대기열 맨 뒤로 간다
         player.set_repeat(guild_id, RepeatMode::Queue).await;
+        forget_cut(&player, guild_id);
         let (state, _) = player
-            .cut_in(guild_id, user_item("z", 3), |_, _| Ok::<(), ()>(()))
+            .cut_in(guild_id, user_item("z", 3), |_, _, _| Ok::<(), ()>(()))
             .await
             .unwrap();
         assert_eq!(names(&state).last().map(String::as_str), Some("b*"));
@@ -1806,7 +1865,8 @@ pub(crate) mod tests {
             let guild_id = 80 + mode as u64;
             player.set_sort_mode(guild_id, mode);
             repeating(&player, guild_id, &["a", "b", "c"]).await;
-            player.set_current_start_offset(guild_id, CsTimeSpan::from_secs_f64(50.0)).await;
+            let current = now_id(&player.get_state(guild_id).await);
+            player.set_start_offset_of(guild_id, &current, CsTimeSpan::from_secs_f64(50.0)).await;
             let state = player.advance(guild_id).await;
             assert_eq!((now(&state), names(&state)), ("b", vec!["c".to_string(), "a*".into()]), "{mode:?}");
             assert_eq!(state.upcoming[1].start_offset.as_secs_f64(), 0.0);
@@ -1927,8 +1987,8 @@ pub(crate) mod tests {
         assert!(player.remove_upcoming(guild_id, 3).await.is_err());
         assert_eq!(names(&player.remove_upcoming(guild_id, 1).await.unwrap()), ["d", "b*"]);
         let listed = state.upcoming[2].id.clone();
-        assert!(matches!(player.cancel_by_id(guild_id, &listed).await, CancelOutcome::RemovedUpcoming(_)));
-        assert!(matches!(player.cancel_by_id(guild_id, &listed).await, CancelOutcome::NotFound));
+        assert!(matches!(player.cancel_by_id(guild_id, &listed, 1).await, CancelOutcome::RemovedUpcoming(_)));
+        assert!(matches!(player.cancel_by_id(guild_id, &listed, 1).await, CancelOutcome::NotFound));
         let mut played = Vec::new();
         for _ in 0..4 {
             played.push(now(&player.advance(guild_id).await).to_string());
@@ -1936,7 +1996,7 @@ pub(crate) mod tests {
         assert_eq!(played, ["d", "c", "d", "c"]);
         // 나오는 곡을 취소하면 꺼지고 돌아오지도 않는다. 비우면 지금 곡만 남아 혼자 돈다.
         let current = now_id(&player.get_state(guild_id).await);
-        assert!(matches!(player.cancel_by_id(guild_id, &current).await, CancelOutcome::SkippedCurrent(_)));
+        assert!(matches!(player.cancel_by_id(guild_id, &current, 1).await, CancelOutcome::SkippedCurrent(_)));
         assert_eq!(now(&player.advance(guild_id).await), "d");
         player.enqueue(guild_id, ask(guild_id, "e", 1), false).await;
         player.advance(guild_id).await;
@@ -2020,9 +2080,9 @@ pub(crate) mod tests {
             let id = now_id(&player.get_state(guild_id).await);
             if end_first {
                 assert!(player.advance_item(guild_id, &id).await.1);
-                assert!(!player.skip_item(guild_id, &id).await);
+                assert!(!player.skip_item(guild_id, Some(&id), None).await);
             } else {
-                assert!(player.skip_item(guild_id, &id).await);
+                assert!(player.skip_item(guild_id, Some(&id), None).await);
                 assert!(!player.advance_item(guild_id, &id).await.1);
             }
             let state = player.get_state(guild_id).await;
@@ -2030,7 +2090,7 @@ pub(crate) mod tests {
         }
         // 정말 동시에 와도 그렇다. 혼자 도는 곡은 항목이 새로 만들어져 끝 신호가 두 번 먹지 않는다.
         let id = now_id(&player.get_state(124).await);
-        let (end, skip) = tokio::join!(player.advance_item(124, &id), player.skip_item(124, &id));
+        let (end, skip) = tokio::join!(player.advance_item(124, &id), player.skip_item(124, Some(&id), None));
         assert!(end.1 ^ skip);
         let state = player.get_state(124).await;
         assert_eq!((now(&state), names(&state)), ("c", vec!["a*".to_string(), "b*".into()]));
@@ -2049,7 +2109,7 @@ pub(crate) mod tests {
         let guild_id = 126;
         repeating(&player, guild_id, &["a", "b", "c"]).await;
         player.advance(guild_id).await;
-        let state = player.previous(guild_id).await;
+        let state = player.previous(guild_id, 1).await;
         assert_eq!((now(&state), names(&state)), ("a", vec!["b".to_string(), "c".into()]));
         let state = player.advance(guild_id).await;
         assert_eq!((now(&state), names(&state)), ("b", vec!["c".to_string(), "a*".into()]));
@@ -2058,7 +2118,7 @@ pub(crate) mod tests {
         let state = player.advance(guild_id).await;
         assert_eq!((now(&state), names(&state)), ("a", vec!["b*".to_string(), "c*".into()]));
         player.enqueue(guild_id, ask(guild_id, "x", 1), false).await;
-        let state = player.previous(guild_id).await;
+        let state = player.previous(guild_id, 1).await;
         assert_eq!((now(&state), names(&state)), ("c", vec!["a*".to_string(), "x".into(), "b*".into()]));
         cleanup(player, remote, root);
     }
@@ -2069,7 +2129,8 @@ pub(crate) mod tests {
         let (player, remote, root) = temp_player("repeat-jump");
         let guild_id = 127;
         repeating(&player, guild_id, &["a", "b", "c", "d"]).await;
-        let state = player.skip_to(guild_id, 3).await.unwrap();
+        let current = now_id(&player.get_state(guild_id).await);
+        let state = player.skip_to(guild_id, 3, Some(&current), 1).await.unwrap();
         let want: Vec<String> = ["a*", "b*", "c*"].map(String::from).to_vec();
         assert_eq!((now(&state), names(&state)), ("d", want));
         let state = player.play_now(guild_id, user_item("now", 2)).await;
@@ -2130,7 +2191,8 @@ pub(crate) mod tests {
             assert_eq!(names(&again.get_state(guild_id).await), want);
         }
         let again = restarted(&player, &root);
-        again.set_current_start_offset(guild_id, CsTimeSpan::from_secs_f64(33.0)).await; // 여기서 저장된다
+        let current = now_id(&again.get_state(guild_id).await);
+        assert!(again.set_start_offset_of(guild_id, &current, CsTimeSpan::from_secs_f64(33.0)).await); // 여기서 저장된다
         assert_eq!(hidden(), "[]");
         // 저장 뒤에 옛 목록이 다시 나타나도(되돌렸다 다시 올린 경우) 같은 항목은 안 겹친다.
         hide("Queue");
@@ -2173,6 +2235,101 @@ pub(crate) mod tests {
         let saved = serde_json::to_string(&back).unwrap();
         assert_eq!(serde_json::from_str::<Old>(&saved).unwrap().id, "a");
         assert_eq!(serde_json::from_str::<QueueItem>(&saved).unwrap().repeat_lap, 3);
+    }
+
+    /// 마지막 「바로」가 오래전인 것처럼.
+    fn forget_cut(player: &PlayerManager, guild_id: u64) {
+        if let Some(cut) = player.last_cut.lock().unwrap().get_mut(&guild_id) {
+            cut.2 = Instant::now().checked_sub(CUT_HOLD).unwrap();
+        }
+    }
+
+    /// 거의 동시에 온 「바로」 두 건 — 먼저 튼 곡은 끊기지 않고, 뒤의 곡은 정렬 방식·고정한 곡과 상관없이 맨 앞이다.
+    #[tokio::test]
+    async fn a_second_cut_in_waits_at_the_front() {
+        let (player, remote, root) = temp_player("cut-twice");
+        let guild_id = 80;
+        for (id, user) in [("now", 1), ("a", 1), ("b", 2)] {
+            player.enqueue(guild_id, user_item(id, user), false).await;
+        }
+        player.set_manual_priority(guild_id, "b", Some(1_000_000)).await.unwrap();
+        let cut = async |id: &str, user: u64| {
+            let mut waited = false;
+            let (state, item) = player
+                .cut_in(guild_id, user_item(id, user), |_, _, held| {
+                    waited = held;
+                    Ok::<(), ()>(())
+                })
+                .await
+                .unwrap();
+            (state, item, waited)
+        };
+        cut("first", 3).await;
+        let (state, item, waited) = cut("second", 4).await;
+        assert!(waited);
+        assert_eq!((current_id(&state), item.as_str()), ("first", "second"));
+        assert_eq!(queue_ids(&state), ["second", "b", "a"]);
+        assert!(state.recent_tracks.iter().all(|track| track.content_id != "first"), "넘긴 곡으로 남기지 않는다");
+        // 다시 읽고 정렬해도 그대로다
+        assert_eq!(queue_ids(&player.refresh_scored_order(guild_id).await), ["second", "b", "a"]);
+
+        // 같은 사람이 다시 부르면 바로 바꾼다
+        let (state, _, waited) = cut("again", 3).await;
+        assert!(!waited);
+        assert_eq!(current_id(&state), "again");
+        assert_eq!(queue_ids(&state), ["second", "b", "a"]);
+
+        // 몇 초가 지나면 다른 사람도 바로 튼다
+        forget_cut(&player, guild_id);
+        let (state, _, waited) = cut("later", 4).await;
+        assert!(!waited);
+        assert_eq!(current_id(&state), "later");
+
+        // 방금 튼 곡이 이미 넘어갔으면 지킬 것이 없다
+        player.skip(guild_id).await;
+        assert!(!cut("next", 5).await.2);
+
+        // `/바로재생` 으로 튼 곡도 똑같이 지킨다
+        player.play_now(guild_id, user_item("slash", 6)).await;
+        let (state, _, waited) = cut("voice", 7).await;
+        assert!(waited);
+        assert_eq!((current_id(&state), queue_ids(&state)), ("slash", vec!["voice"]));
+        assert!(!cut("mine", 6).await.2, "같은 사람은 바로 바꾼다");
+        cleanup(player, remote, root);
+    }
+
+    /// 전체 반복 — 맨 앞에 두는 「바로」가 돌아온 곡이어도 하나로 앞에 서고, 다른 돌아온 곡의 차례는 그대로다.
+    #[tokio::test]
+    async fn waiting_at_the_front_keeps_the_repeat_order() {
+        let (player, remote, root) = temp_player("cut-repeat");
+        let guild_id = 81;
+        repeating(&player, guild_id, &["a", "b", "c", "d"]).await;
+        let current = now_id(&player.get_state(guild_id).await);
+        assert!(player.skip_item(guild_id, Some(&current), Some(1)).await);
+        let again = QueueItem { id: "81-again".into(), ..ask(guild_id, "a", 2) };
+        let (state, _) = player.cut_in(guild_id, again, |_, _, held| if held { Ok(()) } else { Err(()) }).await.unwrap();
+        assert_eq!((now(&state), names(&state)), ("b", vec!["a*".to_string(), "c".into(), "d".into()]));
+        let mut order = Vec::new();
+        for _ in 0..5 {
+            order.push(now(&player.advance(guild_id).await).to_string());
+        }
+        assert_eq!(order, ["a", "c", "d", "b", "a"]);
+        assert_eq!(player.get_state(guild_id).await.upcoming.len(), 3, "곡이 늘거나 줄지 않는다");
+        cleanup(player, remote, root);
+    }
+
+    /// 대기열에서 빼려던 곡이 그사이 지금 곡이 됐으면 나오던 노래를 끄지 않는다.
+    #[tokio::test]
+    async fn removing_from_the_queue_never_stops_the_current_song() {
+        let (player, remote, root) = temp_player("remove-queued");
+        for id in ["now", "a"] {
+            player.enqueue(82, user_item(id, 1), false).await;
+        }
+        assert_eq!(player.remove_queued(82, "now").await, None);
+        assert_eq!(current_id(&player.get_state(82).await), "now");
+        assert!(player.remove_queued(82, "a").await.is_some());
+        assert!(player.get_state(82).await.upcoming.is_empty());
+        cleanup(player, remote, root);
     }
 
     fn queue_ids(state: &GuildPlayerState) -> Vec<&str> {

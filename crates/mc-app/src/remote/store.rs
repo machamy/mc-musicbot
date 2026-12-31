@@ -16,7 +16,7 @@ use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// 마참뮤직 전용 스키마 버전. `PRAGMA user_version`에 기록된다.
 /// 레거시(C# 공용) 테이블은 이 러너가 절대 건드리지 않는다.
@@ -837,9 +837,32 @@ fn is_valid_json_pref(value: &str, max_bytes: usize) -> bool {
         && serde_json::from_str::<serde_json::Value>(value).is_ok()
 }
 
+/// `base` → `edited` 에서 바뀐 칸만 `latest` 에 옮긴다. 묶음은 안의 칸끼리 견준다.
+fn merge_changes(latest: &mut serde_json::Value, base: &serde_json::Value, edited: &serde_json::Value) {
+    if base == edited {
+        return;
+    }
+    let (Some(base), Some(edited_map), true) = (base.as_object(), edited.as_object(), latest.is_object()) else {
+        *latest = edited.clone();
+        return;
+    };
+    let Some(latest) = latest.as_object_mut() else { return };
+    for (key, value) in edited_map {
+        let old = base.get(key).unwrap_or(&serde_json::Value::Null);
+        if base.get(key) != Some(value) {
+            merge_changes(latest.entry(key.clone()).or_insert(serde_json::Value::Null), old, value);
+        }
+    }
+    for key in base.keys().filter(|key| !edited_map.contains_key(*key)) {
+        latest.remove(key);
+    }
+}
+
 /// 마참뮤직 전용 테이블 저장소. 기존 음악봇 테이블과 같은 SQLite 파일을 WAL로 공유한다.
 pub struct RemoteStore {
     conn: Mutex<Connection>,
+    /// **서버별** 설정 잠금 — 읽고 고쳐 저장하는 동안 쥔다([`Self::update_guild_settings`]).
+    settings_locks: Mutex<HashMap<u64, Arc<Mutex<()>>>>,
     /// 지금 yt-dlp 로 펼치는 중인 차트 (§15.1). 같은 차트를 여러 사람이 동시에 눌러도
     /// **하나만 돌리고 나머지는 그 결과를 기다린다** — 안 그러면 yt-dlp 가 줄줄이 선다.
     ///
@@ -867,6 +890,7 @@ impl RemoteStore {
         migrate(&mut conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
+            settings_locks: Mutex::default(),
             chart_inflight: Mutex::new(HashMap::new()),
             super_like_cooldowns: Mutex::new(HashMap::new()),
         })
@@ -959,6 +983,45 @@ impl RemoteStore {
             params![key, json],
         )?;
         Ok(())
+    }
+
+    /// 설정을 **서버별 잠금 안에서** 최신 값으로 읽어 고치고 저장한다. (고치기 전, 저장한 뒤).
+    /// 콘솔·멘션·`/보이스` 가 모두 이 길로 저장한다 — 동시에 바꿔도 서로의 값을 지우지 않는다.
+    pub fn update_guild_settings(
+        &self,
+        guild_id: u64,
+        edit: impl FnOnce(&mut RemoteGuildSettings),
+    ) -> rusqlite::Result<(RemoteGuildSettings, RemoteGuildSettings)> {
+        let lock = self.settings_locks.lock().unwrap().entry(guild_id).or_default().clone();
+        // 지키는 값이 없는 잠금이라, 쥔 쪽이 죽었어도 이어서 쓴다.
+        let _held = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let before = self.load_guild_settings(guild_id);
+        let mut after = before.clone();
+        edit(&mut after);
+        after.sanitize();
+        self.save_guild_settings(&after)?;
+        Ok((before, after))
+    }
+
+    /// 화면이 `base` 를 보고 `edited` 로 고친 것을 저장한다 — **바뀐 항목만** 최신 값 위에 얹는다.
+    /// 요청을 검사하는 사이 다른 길이 바꾼 항목은 남는다.
+    pub fn merge_guild_settings(
+        &self,
+        base: &RemoteGuildSettings,
+        edited: &RemoteGuildSettings,
+    ) -> rusqlite::Result<(RemoteGuildSettings, RemoteGuildSettings)> {
+        self.update_guild_settings(edited.guild_id, |latest| {
+            let mut base = base.clone();
+            if edited.voice_listen.is_some() && latest.voice_listen.is_some() {
+                // 저장한 적 없는 듣기 설정은 화면이 보여 준 값(지금 하는 일)을 보고 고친 것이다.
+                base.voice_listen.get_or_insert_with(super::voice_acl::legacy_listen);
+            }
+            let json = |settings: &RemoteGuildSettings| serde_json::to_value(settings).unwrap_or_default();
+            let mut merged = json(latest);
+            merge_changes(&mut merged, &json(&base), &json(edited));
+            // 같은 형식끼리 합친 것이라 읽지 못할 일은 없다. 그래도 못 읽으면 전처럼 고친 값을 통째로 쓴다.
+            *latest = serde_json::from_value(merged).unwrap_or_else(|_| edited.clone());
+        })
     }
 
     // ───────── 봇 주인 전역 강제값 ─────────
@@ -6640,6 +6703,52 @@ mod tests {
     }
 
     // ───────── 봇 주인 전역 강제값 ─────────
+
+    /// 화면이 옛 값을 보고 고쳐 저장해도 바뀐 항목만 얹는다 — 그사이 바뀐 다른 항목, 묶음 안의 다른 칸, 지운 칸까지.
+    #[test]
+    fn saving_keeps_what_others_changed_meanwhile() {
+        let (store, path) = temp_store("merge");
+        with_legacy_settings_table(&store);
+        let mut first = store.load_guild_settings(77);
+        first.rule_role_ids.insert("skip".into(), vec![1]);
+        store.save_guild_settings(&first).unwrap();
+        let seen = store.load_guild_settings(77);
+
+        store
+            .update_guild_settings(77, |now| {
+                now.voice_reply = !seen.voice_reply;
+                now.rule_role_ids.insert("search".into(), vec![2]);
+            })
+            .unwrap();
+        let mut edited = seen.clone();
+        edited.max_queue_per_user = seen.max_queue_per_user + 1;
+        edited.rule_role_ids.remove("skip");
+        edited.rule_role_ids.insert("vote".into(), vec![3]);
+        let (before, after) = store.merge_guild_settings(&seen, &edited).unwrap();
+        assert_eq!(before.voice_reply, !seen.voice_reply);
+        let now = store.load_guild_settings(77);
+        assert_eq!(serde_json::to_value(&now).unwrap(), serde_json::to_value(&after).unwrap());
+        assert_eq!((now.voice_reply, now.max_queue_per_user), (!seen.voice_reply, seen.max_queue_per_user + 1));
+        assert_eq!(now.rule_role_ids.get("search"), Some(&vec![2]));
+        assert_eq!(now.rule_role_ids.get("vote"), Some(&vec![3]));
+        assert!(!now.rule_role_ids.contains_key("skip"));
+
+        // 듣기 설정을 저장한 적 없는 서버 — 화면은 「켜짐」을 보여 줬으니, 끈 것은 그사이의 켜기보다 나중 변경이다.
+        use crate::remote::voice_acl::{VoiceListenSettings, legacy_listen};
+        let seen = store.load_guild_settings(78);
+        assert!(seen.voice_listen.is_none());
+        store
+            .update_guild_settings(78, |now| {
+                now.voice_listen = Some(VoiceListenSettings { enabled: true, direct: true, ..Default::default() });
+            })
+            .unwrap();
+        let mut edited = seen.clone();
+        edited.voice_listen = Some(VoiceListenSettings { enabled: false, ..legacy_listen() });
+        store.merge_guild_settings(&seen, &edited).unwrap();
+        let listen = store.load_guild_settings(78).voice_listen.unwrap();
+        assert!(!listen.enabled && listen.direct, "끄기는 남고, 화면이 안 건드린 직접 듣기는 그대로: {listen:?}");
+        cleanup(store, path);
+    }
 
     /// **강제값이 하나도 없으면 도입 전과 완전히 같아야 한다.**
     /// 이게 깨지면 모든 서버의 동작이 조용히 바뀐다.

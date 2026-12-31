@@ -165,11 +165,12 @@ async fn speak_in_turn(hub: Arc<Hub>, guild_id: u64, mut lines: mpsc::Receiver<L
             Ok(Some((provider, ms, spoken))) => log.info(
                 "VoiceReply",
                 &format!(
-                    "Spoke a reply in guild {guild_id} ({provider}, synth {ms} ms, {chars} chars, played {:.1}/{:.1} s, level {:.1} dBFS as made → {:.1} dBFS sent, song at {:.0}%).",
+                    "Spoke a reply in guild {guild_id} ({provider}, synth {ms} ms, {chars} chars, played {:.1}/{:.1} s, speech {:.1} dBFS as made; calculated, not measured from the mix: speech {:.1} dBFS, song {} at {:.0}%).",
                     spoken.played.as_secs_f32(),
                     spoken.length.as_secs_f32(),
                     spoken.made_db,
                     spoken.sent_db,
+                    spoken.song_db.map_or("none".into(), |level| format!("{level:.1} dBFS")),
                     spoken.song_gain * 100.0,
                 ),
             ),

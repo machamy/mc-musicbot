@@ -5565,6 +5565,9 @@ async fn on_web_listeners_changed(state: &Arc<WebState>, guild_id: u64) {
     coordinator.sync_guild(&app, guild_id).await;
 }
 
+/// 누른 사이 그 곡이 지나갔을 때의 답.
+const MOVED_ON: &str = "재생 상태가 그새 바뀌었어요. 화면을 새로 받아 볼게요.";
+
 async fn api_control(
     State(state): State<Arc<WebState>>,
     cookies: Cookies,
@@ -5654,10 +5657,7 @@ async fn api_control(
     if matches!(request.action.as_str(), "skip" | "seek") {
         let current_id = player.current_item.as_ref().map(|item| item.id.clone());
         if request.expected_item_id.as_deref() != current_id.as_deref() {
-            return json_error(
-                StatusCode::CONFLICT,
-                "재생 상태가 그새 바뀌었어요. 화면을 새로 받아 볼게요.",
-            );
+            return json_error(StatusCode::CONFLICT, MOVED_ON);
         }
     }
     // 투표 스킵이 켜져 있으면 스킵은 "투표를 연다"는 뜻이 된다 (V3 §10.5).
@@ -5688,12 +5688,16 @@ async fn api_control(
             Ok("resumed".into())
         }
         "skip" => {
-            if !session.is_developer {
-                state.app.coordinator.cancel_current(guild_id).await;
-            }
-            // 위에서 확인한 바로 그 곡만 넘긴다. 그새 끝났으면 이미 다음 곡이라 또 넘기지 않는다.
-            if let Some(item) = &player.current_item {
-                state.app.player.skip_item(guild_id, &item.id).await;
+            // 위에서 확인한 그 곡만 넘긴다. 그사이 끝났거나 누가 넘겼으면 다음 곡은 두고 화면만 새로 받게 한다.
+            let current = player.current_item.as_ref().map(|item| item.id.as_str());
+            let skip = state.app.player.skip_item(guild_id, current, Some(session.user_id));
+            let skipped = if session.is_developer {
+                skip.await
+            } else {
+                state.app.coordinator.swap(&state.app, guild_id, skip).await
+            };
+            if !skipped {
+                return json_error(StatusCode::CONFLICT, MOVED_ON);
             }
             if !session.is_developer {
                 let lead = Duration::from_millis(ctx.settings.skip_lead_ms as u64);
@@ -5744,13 +5748,17 @@ async fn api_control(
                     lockout.round() as i64
                 ))
             } else {
-                state
-                    .app
-                    .player
-                    .set_current_start_offset(guild_id, CsTimeSpan::from_secs_f64(seconds))
-                    .await;
+                let item_id = player.current_item.as_ref().map_or("", |item| &item.id);
+                let target = CsTimeSpan::from_secs_f64(seconds);
+                let moved = if session.is_developer {
+                    state.app.player.set_start_offset_of(guild_id, item_id, target).await
+                } else {
+                    state.app.coordinator.seek_item(&state.app, guild_id, item_id, target).await
+                };
+                if !moved {
+                    return json_error(StatusCode::CONFLICT, MOVED_ON);
+                }
                 if !session.is_developer {
-                    state.app.coordinator.cancel_current(guild_id).await;
                     state.app.coordinator.sync_guild(&state.app, guild_id).await;
                     // 모두가 같은 순간에 같은 지점을 시작하게 조금 미래로 잡는다 (§31).
                     state
@@ -6550,10 +6558,7 @@ async fn apply_boomtta(
     let remove = ctx.settings.boomtta_action == crate::remote::BoomttaAction::Remove;
     let title = item.track.display_title().to_string();
     let done = if remove {
-        matches!(
-            state.app.player.cancel_by_id(guild_id, &item.id).await,
-            crate::player::manager::CancelOutcome::RemovedUpcoming(_)
-        )
+        state.app.player.remove_queued(guild_id, &item.id).await.is_some()
     } else {
         // 맨 뒤로 — 음수 우선순위를 주면 정렬이 알아서 꼬리로 보낸다.
         state
@@ -6702,14 +6707,8 @@ async fn api_queue_action(
                 return json_error(StatusCode::FORBIDDEN, "이 곡을 뺄 권한이 없어요.");
             }
             let title = item.track.display_title().to_string();
-            if !matches!(
-                state
-                    .app
-                    .player
-                    .cancel_by_id(guild_id, item_id)
-                    .await,
-                crate::player::manager::CancelOutcome::RemovedUpcoming(_)
-            ) {
+            // 그사이 지금 곡이 됐으면 끄지 않는다 — 빼기는 대기열만이다.
+            if state.app.player.remove_queued(guild_id, item_id).await.is_none() {
                 return json_error(
                     StatusCode::CONFLICT,
                     "대기열이 그새 바뀌었어요. 화면을 새로 받아 볼게요.",
@@ -8779,9 +8778,11 @@ async fn api_autoplay_put(
         || settings.autoplay_policy != ctx.settings.autoplay_policy
         || settings.autoplay_recent_count != ctx.settings.autoplay_recent_count
         || settings.autoplay_genres != ctx.settings.autoplay_genres;
-    if let Err(error) = state.app.remote.save_guild_settings(&settings) {
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
-    }
+    // 확인하는 사이 멘션·`/보이스`·다른 화면이 바꾼 값을 지우지 않게, 바뀐 항목만 최신 값에 얹는다.
+    let (_, settings) = match state.app.remote.merge_guild_settings(&ctx.settings, &settings) {
+        Ok(saved) => saved,
+        Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    };
     audit_ok(
         &state,
         guild_id,
@@ -9433,7 +9434,6 @@ async fn api_settings(
         return response;
     }
 
-    let before = serde_json::to_string(&settings).unwrap_or_default();
     settings.min_volume = request.min_volume;
     settings.max_volume = request.max_volume;
     settings.default_volume = request.default_volume;
@@ -9455,9 +9455,12 @@ async fn api_settings(
     settings.max_track_seconds = request.max_track_seconds;
     settings.audit_retention_days = request.audit_retention_days;
     settings.sanitize();
-    if let Err(error) = state.app.remote.save_guild_settings(&settings) {
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
-    }
+    // 확인하는 사이 멘션·`/보이스`·다른 화면이 바꾼 값을 지우지 않게, 바뀐 항목만 최신 값에 얹는다.
+    let (before, settings) = match state.app.remote.merge_guild_settings(&ctx.settings, &settings) {
+        Ok(saved) => saved,
+        Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    };
+    let before = serde_json::to_string(&before).unwrap_or_default();
     // **설정 캐시를 통째로 버린다.** `PlayerManager` 는 길드 설정을 캐시하는데 TTL 이 없어서
     // 한 번 채워지면 무효화 전까지 영구다. 예전에는 여기서 정렬 모드만 갈아 끼웠는데,
     // 그 방식은 **나머지 필드의 낡은 값을 오히려 되살려 놓는다** — `set_sort_mode` 가
@@ -9831,7 +9834,6 @@ async fn admin_settings_put(
     }
 
     let mut settings = ctx.settings.clone();
-    let before = serde_json::to_string(&settings).unwrap_or_default();
     let mut sort_mode_changed = false;
     let mut web_player_mode_changed = false;
 
@@ -10309,9 +10311,12 @@ async fn admin_settings_put(
     // `0 = 무제한` 규약과 각 범위를 저장 직전에 한 번 더 못 박는다 (§23.1).
     // 어떤 라우트를 거쳐 들어와도 서버가 실제로 그 규약대로 동작해야 한다.
     settings.sanitize();
-    if let Err(error) = state.app.remote.save_guild_settings(&settings) {
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
-    }
+    // 확인하는 사이 멘션·`/보이스`·다른 화면이 바꾼 값을 지우지 않게, 바뀐 항목만 최신 값에 얹는다.
+    let (before, settings) = match state.app.remote.merge_guild_settings(&ctx.settings, &settings) {
+        Ok(saved) => saved,
+        Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    };
+    let before = serde_json::to_string(&before).unwrap_or_default();
     // **정책을 바꾸면 지금 잡혀 있는 다음 추천곡을 다시 뽑는다** (V3 §8.5).
     // 관리 콘솔이 "바꾸면 바로 다시 뽑아요"라고 적어 놓고 실제로는 안 뽑고 있었다.
     if settings.autoplay_mode != ctx.settings.autoplay_mode
@@ -12344,6 +12349,20 @@ pub(super) enum VoiceSwitch {
 }
 
 impl VoiceSwitch {
+    /// 콘솔이 보냈다면 이랬을 본문 — 봇 주인이 잠근 값인지 같은 판정으로 본다.
+    fn body(self, now: &RemoteGuildSettings) -> serde_json::Map<String, Value> {
+        let mut settings = now.clone();
+        self.apply(&mut settings);
+        let (key, value) = match self {
+            Self::Reply(on) => ("voiceReply", json!(on)),
+            Self::Listen(_) => (
+                "voiceListen",
+                settings.voice_listen.as_ref().map(crate::remote::voice_acl::listen_to_json).unwrap_or_default(),
+            ),
+        };
+        serde_json::Map::from_iter([(key.to_string(), value)])
+    }
+
     fn apply(self, settings: &mut RemoteGuildSettings) {
         match self {
             Self::Reply(on) => settings.voice_reply = on,
@@ -12366,22 +12385,16 @@ pub(super) fn save_voice_switch(
     name: &str,
     switch: VoiceSwitch,
 ) -> Result<(), String> {
-    let mut settings = state.app.remote.load_guild_settings(guild_id);
-    let before = serde_json::to_string(&settings).unwrap_or_default();
-    switch.apply(&mut settings);
-    let mut body = serde_json::Map::new();
-    match switch {
-        VoiceSwitch::Reply(on) => body.insert("voiceReply".into(), json!(on)),
-        VoiceSwitch::Listen(_) => body.insert(
-            "voiceListen".into(),
-            settings.voice_listen.as_ref().map(crate::remote::voice_acl::listen_to_json).unwrap_or_default(),
-        ),
-    };
+    let body = switch.body(&state.app.remote.load_guild_settings(guild_id));
     if !attempted_locked_keys(&state.app.remote.load_global_overrides(), &body).is_empty() {
         return Err(crate::remote::OVERRIDE_LOCK_REASON.to_string());
     }
-    settings.sanitize();
-    state.app.remote.save_guild_settings(&settings).map_err(|_| "설정을 저장하지 못했어요. 잠시 뒤 다시 해 주세요.".to_string())?;
+    let (before, settings) = state
+        .app
+        .remote
+        .update_guild_settings(guild_id, |settings| switch.apply(settings))
+        .map_err(|_| "설정을 저장하지 못했어요. 잠시 뒤 다시 해 주세요.".to_string())?;
+    let before = serde_json::to_string(&before).unwrap_or_default();
     state.app.player.invalidate_settings(guild_id);
     super::voice_listen::invalidate(guild_id);
     let after = serde_json::to_string(&settings).unwrap_or_default();
@@ -13564,7 +13577,7 @@ async fn seed_dev_guild(state: &WebState, guild_id: u64, user_id: u64) {
 // ───────────────────────── 테스트 ─────────────────────────
 
 #[cfg(test)]
-mod tests {
+pub(in crate::web) mod tests {
     use super::*;
 
     /// 이 파일의 소스 자체. **핸들러 안쪽을 지켜야 하는데 부를 수가 없을 때** 쓴다.
@@ -13652,7 +13665,7 @@ mod tests {
     /// 무겁지만 대안이 없다 — 이벤트를 내보내는 함수들은 전부 `&WebState` 를 받고,
     /// 손으로 채널만 흉내 내면 **검사하는 것이 그 흉내**가 되어 정작 서버가 어떻게
     /// 내보내는지는 아무도 안 보게 된다. `emit_skip_vote` 가 정확히 그랬다.
-    fn test_web_state() -> (Arc<WebState>, PathBuf) {
+    pub(in crate::web) fn test_web_state() -> (Arc<WebState>, PathBuf) {
         let root = std::env::temp_dir().join(format!(
             "mc-musicbot-remote-test-{}-{}",
             std::process::id(),

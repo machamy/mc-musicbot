@@ -2242,12 +2242,102 @@ async fn a_written_title_beats_the_guess() {
     assert_eq!(picked_id(&report).map(|(id, _)| id), Some("written"));
 }
 
+/// AI 가 먼저 다른 곡을 골라도, 늦게 오는 적힌 말 그대로의 검색을 기다려 견준다.
+#[tokio::test]
+async fn a_late_written_title_still_beats_the_guess() {
+    struct Slow(FakeSearch);
+    impl SongSearch for Slow {
+        fn search<'a>(&'a self, query: &'a str, count: usize) -> BoxFuture<'a, Vec<SearchHit>> {
+            Box::pin(async move {
+                if query == "보쿠노코토" {
+                    tokio::time::sleep(Duration::from_secs(4)).await;
+                }
+                self.0.search(query, count).await
+            })
+        }
+    }
+    let search = Slow(FakeSearch::with(&[
+        ("보쿠노코토", vec![hit("written", "보쿠노코토 - 다른 가수", "다른 가수", 250.0, 1_000, false)]),
+        ("복구노코토", vec![hit("guess", "복구노코토", "딴 가수", 250.0, 9_000_000, true)]),
+    ]));
+    let (infer, _) = infer_with(FakeBrain::new(song_plan("복구노코토", "", &["복구노코토"], Confidence::High)));
+    let typed = SongAsk { typed: true, ..ask("보쿠노코토", "보쿠노코토 틀어줘") };
+    assert_eq!(picked_id(&infer.infer(&typed, &search).await).map(|p| p.0), Some("written"));
+}
+
+/// AI 없이 고를 때도(꺼짐·예산 소진·실패) 적은 이름이 있는 결과가 조회수 많은 다른 곡보다 먼저다.
+#[tokio::test]
+async fn plain_search_puts_the_written_title_first() {
+    let search = FakeSearch::with(&[(
+        "멜트",
+        vec![
+            hit("famous", "유명 가수 - 마그네틱", "유명 가수", 200.0, 90_000_000, true),
+            hit("longer", "멜트다운", "다른 가수", 200.0, 5_000_000, false),
+            hit("written", "가수 - 멜트", "가수", 200.0, 100, false),
+        ],
+    ), (
+        "멜트 노래",
+        vec![
+            hit("longer", "다른 가수 - 멜트다운", "다른 가수", 200.0, 90_000_000, true),
+            hit("written", "가수 - 멜트", "가수", 200.0, 100, false),
+        ],
+    )]);
+    let id = |pick: PlainPick| match pick {
+        PlainPick::Track(track) => track.content_id,
+        other => panic!("{other:?}"),
+    };
+    for (typed, expected) in [(true, "written"), (false, "famous")] {
+        let request = SongAsk { typed, ..ask("멜트", "멜트 틀어줘") };
+        assert_eq!(id(plain_pick(&request, &search).await), expected);
+        let (any, song) = plain_pick_pair(&request, &search, &tokio::sync::watch::Sender::new(None)).await;
+        assert_eq!((id(any).as_str(), id(song).as_str()), (expected, expected));
+    }
+    // 1위 제목에 그 글자가 토막으로 들어 있을 뿐이면 1위가 아니다.
+    let request = SongAsk { typed: true, ..ask("멜트 노래", "멜트 노래 틀어줘") };
+    assert_eq!(id(plain_pick(&request, &search).await), "written");
+}
+
+/// 글로 적은 이름이 검색 결과에 없고 AI 도 못 정했으면, 비슷하게 들릴 뿐인 한글 제목의 곡은 담지 않는다.
+/// 외국어 제목을 한글로 적은 것은 담는다. 음성은 전처럼 비슷하게 들리는 곡도 담는다.
+#[tokio::test]
+async fn a_typed_title_is_never_replaced_by_a_sound_alike() {
+    for case in ["늦음", "모르겠음"] {
+        for (title, typed, picked) in [
+            ("딴 가수 - 복구노코토", true, false),
+            ("딴 가수 - 복구노코토", false, true),
+            ("Mrs. GREEN APPLE - 僕のこと", false, true),
+            ("Mrs. GREEN APPLE - 僕のこと", true, true),
+        ] {
+            let search = FakeSearch::with(&[("보쿠노코토", vec![hit("only", title, "채널", 250.0, 1_000, false)])]);
+            let mut brain = if case == "늦음" {
+                FakeBrain::new(song_plan("보쿠노코토", "", &["없는 검색어"], Confidence::High))
+            } else {
+                unclear_brain()
+            };
+            if case == "늦음" {
+                brain.plan_delay = Duration::from_secs(60);
+            }
+            let request = SongAsk { typed, ..ask("보쿠노코토", "보쿠노코토 틀어줘") };
+            let infer = SongInfer::with_brain(Arc::new(brain), Duration::from_millis(300));
+            let outcome = infer.infer(&request, &search).await.outcome;
+            let got = matches!(&outcome, Outcome::Picked { .. } | Outcome::Fallback { baseline: PlainPick::Track(_), .. });
+            assert_eq!(got, picked, "{case}, {title}, typed={typed}: {outcome:?}");
+        }
+    }
+}
+
 #[test]
 fn written_words_must_all_be_there() {
     let track = hit("a", "Melt (メルト) ㅣ아카네 리제 【Cover】", "아카네 리제", 250.0, 1, false).track;
     let written = |query: &str| SongAsk { typed: true, ..ask(query, query) }.written_in(&track);
     assert!(written("리제 melt") && written("아카네 리제 メルト 노래"));
     assert!(!written("리제 밤편지") && !written("노래"));
+    // 다른 낱말의 토막은 그 이름이 아니다. 띄어쓰기만 다른 것은 같다.
+    let named = |query: &str, title: &str| {
+        SongAsk { typed: true, ..ask(query, query) }.written_in(&hit("b", title, "가수", 250.0, 1, false).track)
+    };
+    assert!(!named("멜트", "멜트다운") && named("멜트", "가수 - 멜트(MELT)"));
+    assert!(named("좋은날", "[MV] 가수 _ 좋은 날") && named("밤 편지", "가수(밤편지)"));
 }
 
 /// 글로 쓴 요청에만 「받아쓰기 오류가 없다」는 규칙이 붙는다.
@@ -2764,5 +2854,37 @@ async fn live_v505_calls() {
     });
     for (heard, want, (got, cost)) in futures_util::future::join_all(asked).await {
         println!("{} {heard}: {got} (바람 {want}) ${cost:.5}", if got == want { "맞음" } else { "틀림" });
+    }
+}
+
+/// AI 가 실패하거나 늦거나 자신이 없어도, 글로 적은 이름의 곡이 서버 기록의 비슷하게 들리는 곡보다 먼저다.
+/// 같은 상황의 음성 요청은 전처럼 기록에서 고른다.
+#[tokio::test]
+async fn a_written_title_beats_a_song_that_only_sounds_alike() {
+    let history = vec![hit("alike", "복구노코토", "딴 가수", 250.0, 0, false).track];
+    let search = || FakeSearch::with(&[
+        ("보쿠노코토", vec![hit("written", "보쿠노코토 - 다른 가수", "다른 가수", 250.0, 1_000, false)]),
+    ]);
+    for case in ["실패", "늦음", "자신 없음", "모르겠음"] {
+        let plan = |confidence| song_plan("보쿠노코토", "", &["없는 검색어"], confidence);
+        for typed in [true, false] {
+            let mut brain = match case {
+                "모르겠음" => unclear_brain(),
+                "자신 없음" => FakeBrain::new(plan(Confidence::Low)),
+                _ => FakeBrain::new(plan(Confidence::High)),
+            };
+            match case {
+                "실패" => brain.plan = Err("HTTP 500".into()),
+                "늦음" => brain.plan_delay = Duration::from_secs(60),
+                _ => {}
+            }
+            let mut request = SongAsk { typed, ..ask("보쿠노코토", "보쿠노코토 틀어줘") };
+            request.listen(&history);
+            assert_eq!(request.sure.is_empty(), typed, "{case}: {:?}", request.sure);
+            let infer = SongInfer::with_brain(Arc::new(brain), Duration::from_millis(300));
+            let report = infer.infer(&request, &search()).await;
+            let expected = if typed { "written" } else { "alike" };
+            assert_eq!(picked_id(&report).map(|p| p.0), Some(expected), "{case}, typed={typed}: {:?}", report.outcome);
+        }
     }
 }

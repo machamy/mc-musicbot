@@ -119,7 +119,7 @@ async fn drain(app: &Arc<App>) {
         // 음성에서 빠지기 **전에** 읽어야 한다. 빠진 뒤에는 위치를 알 수 없다.
         let position = app
             .coordinator
-            .current_position(guild_id)
+            .position_of(guild_id, &item.id)
             .await
             .map(|d| d.as_secs_f64())
             .unwrap_or(0.0);
@@ -235,8 +235,9 @@ pub async fn resume_after_restart(app: &Arc<App>) {
         );
         let _ = app
             .player
-            .set_current_start_offset(
+            .set_start_offset_of(
                 guild_id,
+                &saved.item_id.unwrap_or_default(),
                 crate::models::CsTimeSpan::from_secs_f64(saved.position_seconds),
             )
             .await;

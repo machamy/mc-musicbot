@@ -543,6 +543,8 @@ pub struct Queued {
     pub note: Option<String>,
     /// 지금 곡 자리에 바로 넣었다(「바로 틀어줘」).
     pub now: bool,
+    /// 「바로」였지만 방금 다른 사람이 바로 틀었거나 넘겨서 나온 곡이 있어 끊지 않고 대기열 맨 앞에 두었다.
+    pub held: bool,
 }
 
 // ───────────────────────── 문지기 ─────────────────────────
@@ -1343,12 +1345,20 @@ impl AppVoiceHost {
         self.member_context(guild_id, user_id, &settings).0.is_admin
     }
 
-    /// 「바로 틀어줘」로 `player` 의 지금 곡을 끊어도 되나.
+    /// [`Self::is_manager`] 와 같되, 캐시가 아니라 디스코드가 이번 상호작용에 실어 보낸 **지금 역할**로 본다.
+    pub(super) fn is_manager_with(&self, guild_id: u64, user_id: u64, roles: &[u64]) -> bool {
+        let settings = self.state.app.remote.load_guild_settings(guild_id);
+        self.context_of(guild_id, user_id, &settings, roles.to_vec()).is_admin
+    }
+
+    /// 「바로 틀어줘」로 `player` 의 지금 곡을 끊어도 되나. `held` 면 끊지 않고 맨 앞에 두는 것이라 이 곡을 두고
+    /// 투표할 일은 없지만, 넘기기 권한은 똑같이 있어야 한다(끊을 자격은 찾기 전에 [`VoiceHost::may_cut`] 으로도 봤다).
     fn cut_check(
         &self,
         guild_id: u64,
         user_id: u64,
         player: &crate::models::GuildPlayerState,
+        held: bool,
     ) -> Result<(), VoiceError> {
         let settings = self.state.app.remote.load_guild_settings(guild_id);
         let (member, _) = self.member_context(guild_id, user_id, &settings);
@@ -1364,6 +1374,9 @@ impl AppVoiceHost {
         // 그룹은 위에서 `/바로재생` 으로 봤다. 여기서는 넘기기 규칙만(멈춰 둔 곡이면 재생 규칙도).
         control_rule(&settings, &member, "playnow", Some(("skip", settings.skip_rule)))
             .map_err(denied)?;
+        if held {
+            return Ok(());
+        }
         if player.is_paused {
             control_rule(&settings, &member, "playnow", Some(("playback", settings.playback_rule)))
                 .map_err(denied)?;
@@ -1388,19 +1401,19 @@ impl AppVoiceHost {
         if !super::remote::bot_in_guild(&self.state, guild_id) {
             return Err(VoiceError::GuildUnavailable("봇이 이 Discord 서버에 없어요.".into()));
         }
-        if !super::remote::is_owner_user(&self.state, user_id) {
-            let approval = self
-                .state
-                .app
-                .remote
-                .guild_approval(guild_id)
-                .map(|row| row.status)
-                .unwrap_or_default();
-            if !approval.is_usable() {
-                return Err(VoiceError::GuildUnavailable(approval.reason().into()));
-            }
-        }
-        Ok(())
+        if super::remote::is_owner_user(&self.state, user_id) { Ok(()) } else { self.approved(guild_id) }
+    }
+
+    /// 봇을 쓰기로 승인된 서버인가. 봇 주인이어도 예외가 없다.
+    pub(super) fn approved(&self, guild_id: u64) -> Result<(), VoiceError> {
+        let approval = self
+            .state
+            .app
+            .remote
+            .guild_approval(guild_id)
+            .map(|row| row.status)
+            .unwrap_or_default();
+        if approval.is_usable() { Ok(()) } else { Err(VoiceError::GuildUnavailable(approval.reason().into())) }
     }
 
     fn check_not_suspended(&self, guild_id: u64, user_id: u64) -> Result<(), VoiceError> {
@@ -1436,13 +1449,23 @@ impl AppVoiceHost {
         user_id: u64,
         settings: &crate::remote::RemoteGuildSettings,
     ) -> (super::remote::MemberContext, bool) {
-        use serenity::all::{GuildId, Permissions, RoleId};
         let member = self.member(guild_id, user_id);
         let roles_known = member.is_some();
         let role_ids: Vec<u64> = member
             .as_ref()
             .map(|member| member.roles.iter().map(|role| role.get()).collect())
             .unwrap_or_default();
+        (self.context_of(guild_id, user_id, settings, role_ids), roles_known)
+    }
+
+    fn context_of(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        settings: &crate::remote::RemoteGuildSettings,
+        role_ids: Vec<u64>,
+    ) -> super::remote::MemberContext {
+        use serenity::all::{GuildId, Permissions, RoleId};
         let guild_admin = self
             .state
             .app
@@ -1463,16 +1486,13 @@ impl AppVoiceHost {
             || role_ids
                 .iter()
                 .any(|role| settings.manager_roles().contains(role));
-        (
-            super::remote::MemberContext {
-                is_admin,
-                // 요청자 채널 = 봇 채널(또는 봇이 곧 그 채널로 들어간다)은 위에서 이미 확인했다.
-                same_voice_channel: true,
-                bot_in_voice: true,
-                role_ids,
-            },
-            roles_known,
-        )
+        super::remote::MemberContext {
+            is_admin,
+            // 요청자 채널 = 봇 채널(또는 봇이 곧 그 채널로 들어간다)은 위에서 이미 확인했다.
+            same_voice_channel: true,
+            bot_in_voice: true,
+            role_ids,
+        }
     }
 }
 
@@ -1582,7 +1602,7 @@ impl VoiceHost for AppVoiceHost {
     fn may_cut(&self, guild_id: u64, user_id: u64) -> BoxFuture<'_, Result<(), VoiceError>> {
         Box::pin(async move {
             let player = self.state.app.player.get_state(guild_id).await;
-            self.cut_check(guild_id, user_id, &player)
+            self.cut_check(guild_id, user_id, &player, false)
         })
     }
 
@@ -1732,13 +1752,12 @@ impl VoiceHost for AppVoiceHost {
             let item_id = item.id.clone();
             let title = item.track.display_title().to_string();
             let queued = if now {
-                app.player
-                    .cut_in(guild_id, item, |player, _| {
+                let cut_in = app.player.cut_in(guild_id, item, |player, _, held| {
                         // 검색하는 사이 곡이 바뀌었을 수 있다 — 지금 나오는 곡으로 다시 판정한다.
-                        self.cut_check(guild_id, user_id, player)?;
+                        self.cut_check(guild_id, user_id, player, held)?;
                         admission(&track, player, user_id, &settings, true)
-                    })
-                    .await
+                    });
+                app.coordinator.swap(app, guild_id, cut_in).await
             } else {
                 app.player
                     .enqueue_checked(guild_id, item, |player| {
@@ -1755,6 +1774,8 @@ impl VoiceHost for AppVoiceHost {
                     return Err(error);
                 }
             };
+            let held = now && queued.current_item.as_ref().is_none_or(|current| current.id != item_id);
+            let now = now && !held;
             super::remote::audit_ok_as(
                 &self.state,
                 guild_id,
@@ -1776,6 +1797,7 @@ impl VoiceHost for AppVoiceHost {
                 joined: false,
                 note: None,
                 now,
+                held,
             })
         })
     }
@@ -1788,7 +1810,7 @@ impl VoiceHost for AppVoiceHost {
         tokio::spawn(async move {
             let app = state.app.clone();
             if now {
-                // 넘기기와 같은 뒤처리 — 옛 곡 소리를 끊고 새 곡으로 맞춘다. 무엇을 틀었는지는 직접 듣기가 알린다.
+                // 넘기기와 같은 뒤처리 — 옛 곡 소리는 곡을 바꿀 때 이미 끊었다. 무엇을 틀었는지는 직접 듣기가 알린다.
                 crate::commands::handlers::settle_manual_skip(&app, guild_id).await;
                 super::remote::broadcast_playback(&state, guild_id, true).await;
                 return;
@@ -2289,6 +2311,7 @@ mod tests {
                     joined: false,
                     note: None,
                     now,
+                    held: false,
                 })
             })
         }

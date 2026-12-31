@@ -347,22 +347,7 @@ static HUB: OnceLock<Arc<Hub>> = OnceLock::new();
 /// 웹이 뜰 때 한 번. 직접 듣기를 아무 서버도 안 켜면 받아쓰기 서버도 두드리지 않는다.
 pub fn spawn(state: Arc<WebState>) {
     let (tx, rx) = mpsc::channel(QUEUE_CAPACITY);
-    let hub = Arc::new(Hub {
-        state,
-        http: reqwest::Client::new(),
-        stt_base: stt::base_url(),
-        health: Mutex::new((Health::Unknown, None)),
-        sessions: Mutex::new(HashMap::new()),
-        registered: Mutex::new(HashMap::new()),
-        next_epoch: AtomicU64::new(1),
-        jobs: tx,
-        finding: Seats::new(PER_GUILD_FINDING),
-        judging: Seats::new(PER_GUILD_JUDGING),
-        skips: Mutex::default(),
-        mentions: Mutex::default(),
-        speaker: speak::Speaker::default(),
-        wake_up: Notify::new(),
-    });
+    let hub = Arc::new(Hub::new(state, tx));
     if HUB.set(hub.clone()).is_err() {
         return;
     }
@@ -466,6 +451,25 @@ pub async fn status_json(
 }
 
 impl Hub {
+    fn new(state: Arc<WebState>, jobs: mpsc::Sender<Job>) -> Self {
+        Self {
+            state,
+            http: reqwest::Client::new(),
+            stt_base: stt::base_url(),
+            health: Mutex::new((Health::Unknown, None)),
+            sessions: Mutex::new(HashMap::new()),
+            registered: Mutex::new(HashMap::new()),
+            next_epoch: AtomicU64::new(1),
+            jobs,
+            finding: Seats::new(PER_GUILD_FINDING),
+            judging: Seats::new(PER_GUILD_JUDGING),
+            skips: Mutex::default(),
+            mentions: Mutex::default(),
+            speaker: speak::Speaker::default(),
+            wake_up: Notify::new(),
+        }
+    }
+
     fn session(&self, guild_id: u64) -> Option<Arc<Session>> {
         self.sessions.lock().unwrap().get(&guild_id).cloned()
     }
@@ -1060,7 +1064,7 @@ impl Hub {
         );
     }
 
-    /// 「헤이 음악봇 넘겨줘」 — 디스코드 `/스킵`과 같은 길(`player.skip` → `settle_manual_skip`).
+    /// 「헤이 음악봇 넘겨줘」 — 디스코드 `/스킵`과 같은 길(`skip_item` → `settle_manual_skip`).
     /// 말한 사람은 이미 봇과 같은 채널에 있고 음성 곡 담기 권한이 있다(틱에서 거름). 거기에 명령 그룹 끄기·
     /// 넘기기 권한 규칙을 보고, 투표로 넘기는 서버면 리모컨과 같은 투표에 한 표를 던진다.
     /// 두 사람이 동시에 말해 두 곡이 넘어가지 않게, 서버마다 [`SKIP_COOLDOWN`] 안의 두 번째 넘기기는 버린다.
@@ -1113,7 +1117,8 @@ impl Hub {
             }
         };
         // 판정한 그 곡만 넘긴다 — 그사이 끝났거나 누가 넘겼으면 다음 곡은 건드리지 않는다.
-        if !app.player.skip_item(job.guild_id, &current.id).await {
+        let skip = app.player.skip_item(job.guild_id, Some(&current.id), Some(job.user_id));
+        if !app.coordinator.swap(app, job.guild_id, skip).await {
             job.set("result", serde_json::json!({ "kind": "dropped", "why": "그 곡은 이미 지나갔어요" }));
             self.answer_chat(job, "그 곡은 이미 지나갔어요.").await;
             return;
@@ -1329,7 +1334,11 @@ impl Hub {
                 session.inner.lock().unwrap().counters.queued += 1;
                 if job.chat.is_some() {
                     let note = queued.note.as_deref().map(|n| format!(" ({})", clip_said(n))).unwrap_or_default();
-                    let done = if queued.now { "⏯ 바로 틀어요" } else { "🎵 담았어요" };
+                    let done = match placed(&queued) {
+                        Placed::Now => "⏯ 바로 틀어요",
+                        Placed::First => "⏭ 방금 나오기 시작한 곡이 있어서 대기열 맨 앞에 담았어요",
+                        Placed::Queue => "🎵 담았어요",
+                    };
                     if queued.now {
                         self.skips.lock().unwrap().insert(job.guild_id, Instant::now());
                     }
@@ -1362,12 +1371,12 @@ impl Hub {
                     &format!("Direct voice request queued '{}'.", queued.title),
                 );
                 // 무엇을 담았는지 **늘** 채팅에 남긴다(넘기기 ⏭ 처럼, 30초 제한 없이). 2026-12-17 오너 요청.
-                self.say_to(job, &queued_line(&queued.title, queued.now));
+                self.say_to(job, &queued_line(&queued.title, placed(&queued)));
                 let sent = notice(
                     &state.app,
                     job.guild_id,
                     job.channel_id,
-                    &queued_notice(job.user_id, &queued.title, &said, queued.note.as_deref(), queued.now),
+                    &queued_notice(job.user_id, &queued.title, &said, queued.note.as_deref(), placed(&queued)),
                 )
                 .await;
                 job.note_notice(sent);
@@ -1671,18 +1680,45 @@ fn track_result(kind: &str, track: &crate::models::TrackRef) -> serde_json::Valu
 }
 
 /// 「🎵 @사람 음성으로 담았어요: 곡명 (들은 말 「…」)」 — 들은 말과 고른 곡을 나란히 본다.
-fn queued_notice(user_id: u64, title: &str, said: &str, note: Option<&str>, now: bool) -> String {
+fn queued_notice(user_id: u64, title: &str, said: &str, note: Option<&str>, placed: Placed) -> String {
     let note = note
         .map(|n| format!(" · {}", clip_said(n)))
         .unwrap_or_default();
-    let done = if now { "⏯ <@{id}> 음성으로 바로 틀어요" } else { "🎵 <@{id}> 음성으로 담았어요" }
-        .replace("{id}", &user_id.to_string());
+    let done = match placed {
+        Placed::Now => "⏯ <@{id}> 음성으로 바로 틀어요",
+        Placed::First => "⏭ <@{id}> 방금 나오기 시작한 곡이 있어서 대기열 맨 앞에 담았어요",
+        Placed::Queue => "🎵 <@{id}> 음성으로 담았어요",
+    }
+    .replace("{id}", &user_id.to_string());
     format!("{done}: **{title}** (들은 말 「{said}」{note})")
 }
 
 /// 담은 곡을 말로 — 「밤편지, 담았어요.」
-fn queued_line(title: &str, now: bool) -> String {
-    format!("{}, {}", speak::spoken_title(title), if now { "바로 틀게요." } else { "담았어요." })
+fn queued_line(title: &str, placed: Placed) -> String {
+    let done = match placed {
+        Placed::Now => "바로 틀게요.",
+        Placed::First => "방금 나온 곡 다음에 틀게요.",
+        Placed::Queue => "담았어요.",
+    };
+    format!("{}, {done}", speak::spoken_title(title))
+}
+
+/// 담은 곡이 간 자리 — 답하는 말이 달라진다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Placed {
+    Queue,
+    /// 지금 곡이 됐다.
+    Now,
+    /// 「바로」였지만 방금 다른 사람이 바로 틀었거나 넘겨서 나온 곡 뒤, 대기열 맨 앞.
+    First,
+}
+
+fn placed(queued: &super::voice_api::Queued) -> Placed {
+    match (queued.now, queued.held) {
+        (true, _) => Placed::Now,
+        (false, true) => Placed::First,
+        (false, false) => Placed::Queue,
+    }
 }
 
 /// 「🔎 @사람 못 찾았어요: 「들은 말」 — 까닭」
@@ -1867,13 +1903,13 @@ mod tests {
     #[test]
     fn chat_notices() {
         assert_eq!(
-            queued_notice(7, "僕のこと", "복구노코토", None, false),
+            queued_notice(7, "僕のこと", "복구노코토", None, Placed::Queue),
             "🎵 <@7> 음성으로 담았어요: **僕のこと** (들은 말 「복구노코토」)"
         );
-        assert!(queued_notice(7, "アイドル", "신나는 노래", Some("신나는 노래로 골랐어"), false)
+        assert!(queued_notice(7, "アイドル", "신나는 노래", Some("신나는 노래로 골랐어"), Placed::Queue)
             .ends_with("(들은 말 「신나는 노래」 · 신나는 노래로 골랐어)"));
         assert_eq!(
-            queued_notice(7, "밤편지", "밤편지", None, true),
+            queued_notice(7, "밤편지", "밤편지", None, Placed::Now),
             "⏯ <@7> 음성으로 바로 틀어요: **밤편지** (들은 말 「밤편지」)"
         );
         assert_eq!(

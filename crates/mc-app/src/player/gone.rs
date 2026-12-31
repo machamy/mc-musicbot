@@ -144,7 +144,10 @@ pub async fn drop_if_gone(
 ) -> bool {
     let title = track.display_title();
     let video = &track.content_id;
-    let (count, reason) = match coordinator.gone.judge(&app.player, guild_id, track, error, failed, Instant::now()).await {
+    let judged = coordinator.gone.judge(&app.player, guild_id, track, error, failed, Instant::now());
+    // 지금 곡까지 뺄 수 있으면 넘기기와 같은 차례에 한다 — 옛 소리가 새 곡 위에 남지 않게.
+    let verdict = if failed.is_some() { coordinator.swap(app, guild_id, judged).await } else { judged.await };
+    let (count, reason) = match verdict {
         Verdict::NotGone => return false,
         Verdict::TooMany(reason) => {
             app.log.warn(
@@ -260,7 +263,7 @@ mod tests {
             let after = names(&player.get_state(guild_id).await);
 
             player.enqueue(guild_id, QueueItem { id: format!("{guild_id}-again"), ..dead }, false).await;
-            player.cancel_by_id(guild_id, &format!("{guild_id}-again")).await;
+            player.cancel_by_id(guild_id, &format!("{guild_id}-again"), 1).await;
             assert_eq!(after, names(&player.get_state(guild_id).await), "{mode:?} 손으로 뺀 것과 달라요");
             if mode != QueueSortMode::Fair {
                 seen.retain(|name| name != "dead");

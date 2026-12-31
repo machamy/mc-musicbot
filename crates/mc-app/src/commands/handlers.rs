@@ -729,9 +729,8 @@ async fn respond_queue_summary(
     let _ = cmd.create_followup(&ctx.http, followup).await;
 }
 
+/// 곡을 넘기고 옛 소리를 끊은(`Coordinator::swap`) 다음의 일 — 자동 재생을 채우고 새 곡을 튼다.
 pub(crate) async fn settle_manual_skip(app: &Arc<App>, guild_id: u64) {
-    // 스킵된 곡의 오디오를 즉시 중단.
-    app.coordinator.cancel_current(guild_id).await;
     let state = app.player.get_state(guild_id).await;
     // 다음 곡이 이미 큐에 있어 바로 넘어간 경우엔 이전 곡 기준의 preview 를 버린다
     // (새 현재 곡이 자기 preview 를 따로 채우도록). 큐가 비었으면 preview 는 살려서 재사용.
@@ -1160,16 +1159,19 @@ async fn dispatch(
             Ok(())
         }
         "skip" => {
+            // 부른 순간의 곡만 넘긴다 — 그사이 저절로 끝났거나 누가 넘겼으면 다음 곡은 건드리지 않는다.
+            let current = app.player.get_state(guild_id).await.current_item.map(|item| item.id);
             ensure_playback_allowed(app, ctx, cmd, false).await?;
-            app.player.skip(guild_id).await;
-            settle_manual_skip(app, guild_id).await;
+            let skip = app.player.skip_item(guild_id, current.as_deref(), Some(cmd.user.id.get()));
+            if app.coordinator.swap(app, guild_id, skip).await {
+                settle_manual_skip(app, guild_id).await;
+            }
             respond_queue_summary(app, ctx, cmd, guild_id).await;
             Ok(())
         }
         "stop" => {
             ensure_playback_allowed(app, ctx, cmd, false).await?;
-            app.player.stop(guild_id).await;
-            app.coordinator.cancel_current(guild_id).await;
+            app.coordinator.swap(app, guild_id, app.player.stop(guild_id)).await;
             respond_text(
                 ctx,
                 cmd,
@@ -1238,8 +1240,11 @@ async fn dispatch(
         }
         "leave" => {
             ensure_playback_allowed(app, ctx, cmd, false).await?;
-            app.player.stop(guild_id).await;
-            app.player.disconnect_voice(guild_id).await;
+            let stop = async {
+                app.player.stop(guild_id).await;
+                app.player.disconnect_voice(guild_id).await;
+            };
+            app.coordinator.swap(app, guild_id, stop).await;
             app.coordinator.leave_voice(app, guild_id).await;
             respond_text(ctx, cmd, "👋 음성 채널에서 나갔어요.", false).await;
             Ok(())
@@ -1257,17 +1262,17 @@ async fn dispatch(
             app.player
                 .prune_recent_tracks(guild_id, move |t| bl.is_blocked(gid, t))
                 .await;
-            app.player.previous(guild_id).await;
+            let previous = app.player.previous(guild_id, cmd.user.id.get());
+            app.coordinator.swap(app, guild_id, previous).await;
             app.coordinator.sync_guild(app, guild_id).await;
             respond_queue_summary(app, ctx, cmd, guild_id).await;
             Ok(())
         }
         "replay" => {
             ensure_playback_allowed(app, ctx, cmd, true).await?;
-            app.player
-                .set_current_start_offset(guild_id, CsTimeSpan::zero())
-                .await;
-            app.coordinator.cancel_current(guild_id).await;
+            if let Some(item) = app.player.get_state(guild_id).await.current_item {
+                app.coordinator.seek_item(app, guild_id, &item.id, CsTimeSpan::zero()).await;
+            }
             app.coordinator.sync_guild(app, guild_id).await;
             respond_queue_summary(app, ctx, cmd, guild_id).await;
             Ok(())
@@ -1289,10 +1294,9 @@ async fn dispatch(
             if target.as_secs_f64() >= total.as_secs_f64() {
                 return Err(format!("곡 길이({})보다 뒤예요.", total.display()));
             }
-            app.player
-                .set_current_start_offset(guild_id, CsTimeSpan(target))
-                .await;
-            app.coordinator.cancel_current(guild_id).await;
+            if !app.coordinator.seek_item(app, guild_id, &current.id, CsTimeSpan(target)).await {
+                return Err("그사이 곡이 바뀌어서 옮기지 않았어요.".into());
+            }
             app.coordinator.sync_guild(app, guild_id).await;
             respond_text(
                 ctx,
@@ -1304,9 +1308,11 @@ async fn dispatch(
             Ok(())
         }
         "skipto" => {
+            let current = app.player.get_state(guild_id).await.current_item.map(|item| item.id);
             ensure_playback_allowed(app, ctx, cmd, false).await?;
             let position = opt_int(cmd, "position").unwrap_or(1).max(1) as usize;
-            app.player.skip_to(guild_id, position).await?;
+            let skip = app.player.skip_to(guild_id, position, current.as_deref(), cmd.user.id.get());
+            app.coordinator.swap(app, guild_id, skip).await?;
             settle_manual_skip(app, guild_id).await;
             respond_queue_summary(app, ctx, cmd, guild_id).await;
             Ok(())
@@ -1364,7 +1370,7 @@ async fn dispatch(
         "playlist" => handle_playlist(app, ctx, cmd, guild_id).await,
         "remote" => handle_remote(app, ctx, cmd, guild_id).await,
         "voice" => {
-            let panel = crate::web::voice_listen::switches::panel(guild_id, cmd.user.id.get())?;
+            let panel = crate::web::voice_listen::switches::panel(guild_id, cmd.user.id.get(), &roles_now(cmd.member.as_deref()))?;
             let _ = cmd
                 .create_followup(
                     &ctx.http,
@@ -1416,8 +1422,7 @@ async fn handle_play(
             let item = QueueItem::new_user(track, requester, user_id);
             let item_id = item.id.clone();
             if play_now {
-                let state = app.player.play_now(guild_id, item).await;
-                app.coordinator.cancel_current(guild_id).await;
+                let state = app.coordinator.swap(app, guild_id, app.player.play_now(guild_id, item)).await;
                 app.coordinator.sync_guild(app, guild_id).await;
                 let mode = if state.repeat_mode != RepeatMode::Queue {
                     "대기열을 비웠어요"
@@ -1469,8 +1474,7 @@ async fn handle_play(
                 let first = allowed.remove(0);
                 let title = first.display_title().to_string();
                 let item = QueueItem::new_user(first, requester, user_id);
-                let state = app.player.play_now(guild_id, item).await;
-                app.coordinator.cancel_current(guild_id).await;
+                let state = app.coordinator.swap(app, guild_id, app.player.play_now(guild_id, item)).await;
                 app.coordinator.sync_guild(app, guild_id).await;
                 let mode = if state.repeat_mode != RepeatMode::Queue {
                     "대기열을 비웠어요"
@@ -2046,6 +2050,11 @@ async fn handle_search_select(
     });
 }
 
+/// 디스코드가 상호작용에 실어 보낸 그 사람의 지금 역할.
+fn roles_now(member: Option<&serenity::all::Member>) -> Vec<u64> {
+    member.map(|member| member.roles.iter().map(|role| role.get()).collect()).unwrap_or_default()
+}
+
 /// `/보이스` 아래 버튼 — 지금과 반대로 바꾸는 것만.
 fn voice_buttons(panel: &crate::web::voice_listen::switches::Panel) -> Vec<CreateActionRow> {
     let button = |key: &str, label: &str, on: bool| {
@@ -2068,7 +2077,7 @@ pub async fn handle_button(app: Arc<App>, ctx: Context, comp: ComponentInteracti
     // `/보이스` 켜기·끄기. 누를 때마다 권한과 명령 그룹을 다시 본다.
     if let Some(ask) = id.strip_prefix("mbv:") {
         use crate::web::voice_listen::switches;
-        match switches::flip(guild_id, comp.user.id.get(), ask) {
+        match switches::flip(guild_id, comp.user.id.get(), &roles_now(comp.member.as_ref()), ask) {
             Ok(panel) => {
                 let _ = comp
                     .create_response(
@@ -2121,7 +2130,8 @@ pub async fn handle_button(app: Arc<App>, ctx: Context, comp: ComponentInteracti
             .await;
             return;
         }
-        let outcome = app.player.cancel_by_id(guild_id, &item_id).await;
+        let cancel = app.player.cancel_by_id(guild_id, &item_id, comp.user.id.get());
+        let outcome = app.coordinator.swap(&app, guild_id, cancel).await;
         let (text, skipped) = match outcome {
             CancelOutcome::RemovedUpcoming(t) => {
                 (format!("✖ '{t}' 을(를) 대기열에서 뺐어요."), false)
@@ -2282,12 +2292,15 @@ pub async fn handle_button(app: Arc<App>, ctx: Context, comp: ComponentInteracti
             }
         }
         "skip" => {
-            app.player.skip(guild_id).await;
-            settle_manual_skip(&app, guild_id).await;
+            // 누른 순간의 곡만 넘긴다. 이미 지나갔으면 카드만 새로 그린다.
+            let current = state_before.current_item.as_ref().map(|item| item.id.as_str());
+            let skip = app.player.skip_item(guild_id, current, Some(comp.user.id.get()));
+            if app.coordinator.swap(&app, guild_id, skip).await {
+                settle_manual_skip(&app, guild_id).await;
+            }
         }
         "stop" => {
-            app.player.stop(guild_id).await;
-            app.coordinator.cancel_current(guild_id).await;
+            app.coordinator.swap(&app, guild_id, app.player.stop(guild_id)).await;
         }
         "shuffle" => {
             app.player
@@ -2317,8 +2330,8 @@ pub async fn handle_button(app: Arc<App>, ctx: Context, comp: ComponentInteracti
         }
         // 옛 버튼 세트의 이전곡 — 현재 버튼엔 없지만 호환 처리.
         "previous" => {
-            app.player.previous(guild_id).await;
-            app.coordinator.cancel_current(guild_id).await;
+            let previous = app.player.previous(guild_id, comp.user.id.get());
+            app.coordinator.swap(&app, guild_id, previous).await;
             need_sync = true;
         }
         "autoplay" => {
@@ -2330,10 +2343,9 @@ pub async fn handle_button(app: Arc<App>, ctx: Context, comp: ComponentInteracti
             }
         }
         "replay" => {
-            app.player
-                .set_current_start_offset(guild_id, CsTimeSpan::zero())
-                .await;
-            app.coordinator.cancel_current(guild_id).await;
+            if let Some(item) = &state_before.current_item {
+                app.coordinator.seek_item(&app, guild_id, &item.id, CsTimeSpan::zero()).await;
+            }
             need_sync = true;
         }
         "queue" => {}

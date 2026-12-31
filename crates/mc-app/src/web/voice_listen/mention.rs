@@ -28,6 +28,13 @@ pub struct Call {
     first: bool,
 }
 
+impl Call {
+    /// 대화 중에 봇 이야기를 한 것 — 끼어들지 않는다.
+    fn is_chatter(&self) -> bool {
+        !self.first && intent::decide_typed(&self.text) == Typed::Command(Intent::NotCommand)
+    }
+}
+
 /// 사람이 봇을 직접 멘션한 글이면 꺼낸다.
 ///
 /// 답장을 달면 저절로 붙는 멘션은 글 안에 `<@봇>` 이 없어서 걸러진다. @everyone·@here·역할 멘션, 봇·웹훅·
@@ -78,21 +85,24 @@ fn plain(text: &str) -> String {
     text.trim_start_matches([',', '.', ':', '~', '!', ' ']).chars().take(MAX_TEXT).collect()
 }
 
-/// 답장한다. 아무도 다시 부르지 않는다.
-pub(super) async fn answer(app: &Arc<crate::app::App>, channel: u64, message: u64, text: &str) {
+/// 답장 글. 아무도 다시 부르지 않는다.
+fn reply_to(channel: ChannelId, message: u64, text: &str) -> serenity::builder::CreateMessage {
     use serenity::builder::{CreateAllowedMentions, CreateMessage};
     use serenity::model::channel::{MessageReference, MessageReferenceKind};
-    let Some(http) = app.http.get() else { return };
-    let to = ChannelId::new(channel);
-    let reply = CreateMessage::new()
+    CreateMessage::new()
         .content(text.chars().take(1900).collect::<String>())
         .reference_message(
-            MessageReference::new(MessageReferenceKind::Default, to)
+            MessageReference::new(MessageReferenceKind::Default, channel)
                 .message_id(MessageId::new(message))
                 .fail_if_not_exists(false),
         )
-        .allowed_mentions(CreateAllowedMentions::new().replied_user(false));
-    if let Err(error) = to.send_message(http, reply).await {
+        .allowed_mentions(CreateAllowedMentions::new().replied_user(false))
+}
+
+pub(super) async fn answer(app: &Arc<crate::app::App>, channel: u64, message: u64, text: &str) {
+    let Some(http) = app.http.get() else { return };
+    let to = ChannelId::new(channel);
+    if let Err(error) = to.send_message(http, reply_to(to, message, text)).await {
         app.log.warn("Mention", &format!("Could not answer a mention in channel {channel} ({error})."));
     }
 }
@@ -131,9 +141,13 @@ fn rate(hits: &mut VecDeque<Instant>, now: Instant) -> Rate {
 }
 
 /// 멘션 한 건.
-pub async fn handle(call: Call) {
-    let Some(hub) = HUB.get() else { return };
-    hub.answer_mention(call).await;
+pub async fn handle(app: &Arc<crate::app::App>, call: Call) {
+    match HUB.get() {
+        Some(hub) => hub.answer_mention(call).await,
+        // 봇이 막 켜지는 중이다.
+        None if !call.is_chatter() => answer(app, call.channel, call.message, switches::NOT_READY).await,
+        None => {}
+    }
 }
 
 impl Hub {
@@ -141,8 +155,7 @@ impl Hub {
         let app = &self.state.app;
         let (guild_id, user_id) = (call.guild_id, call.user_id);
         let typed = intent::decide_typed(&call.text);
-        // 대화 중에 봇 이야기를 한 것에는 끼어들지 않는다.
-        if typed == Typed::Command(Intent::NotCommand) && !call.first {
+        if call.is_chatter() {
             return;
         }
         let turn = {
@@ -164,7 +177,7 @@ impl Hub {
         }
         let kind = match typed {
             Typed::VoiceReply(on) => {
-                let text = match self.switch(guild_id, user_id, VoiceSwitch::Reply(on)) {
+                let text = match self.switch(guild_id, user_id, None, VoiceSwitch::Reply(on)) {
                     Ok(()) if on => "🔊 목소리 대답을 켰어요. 음성으로 부르면 말로도 답할게요.".to_string(),
                     Ok(()) => "🔇 목소리 대답을 껐어요. 이제 글로만 답할게요.".to_string(),
                     Err(why) => why,
@@ -172,8 +185,7 @@ impl Hub {
                 return say(text).await;
             }
             Typed::VoiceReplyStatus => {
-                let on = app.remote.load_guild_settings(guild_id).voice_reply;
-                return say(format!("목소리 대답은 지금 {} 있어요.", if on { "켜져" } else { "꺼져" })).await;
+                return say(self.reply_status(guild_id, user_id).unwrap_or_else(|why| why)).await;
             }
             Typed::BadLink => return say("유튜브나 사운드클라우드 링크만 담을 수 있어요.".into()).await,
             Typed::Command(Intent::AskTitle | Intent::NotCommand) => return say(HOW.into()).await,
@@ -288,6 +300,27 @@ mod tests {
         ] {
             assert!(direct_call(&ignored, BOT).is_none(), "{why}");
         }
+    }
+
+    /// 곡 제목이나 사람이 쓴 글에 멘션이 있어도, 답장은 누구도 다시 울리지 않는다.
+    #[test]
+    fn replies_ping_nobody() {
+        let sent = serde_json::to_value(reply_to(ChannelId::new(20), 10, "@everyone <@41> <@&5>")).unwrap();
+        assert_eq!(sent["allowed_mentions"]["parse"], json!([]));
+        assert_eq!(sent["allowed_mentions"]["replied_user"], json!(false));
+        for who in ["users", "roles"] {
+            assert!(sent["allowed_mentions"][who].as_array().is_none_or(Vec::is_empty), "{sent}");
+        }
+        assert_eq!(sent["message_reference"]["message_id"], json!("10"));
+    }
+
+    /// 봇이 막 켜지는 동안에도 부른 글에는 답하고, 잡담에는 끼어들지 않는다.
+    #[test]
+    fn chatter_is_told_from_calls() {
+        let call = |text: &str| direct_call(&message(text, |_| {}), BOT).unwrap();
+        assert!(!call("<@999> 멈춰").is_chatter() && !call("멜트 틀어줘 <@999>").is_chatter());
+        assert!(!call("<@999> 안녕").is_chatter());
+        assert!(call("어제 <@999> 재밌더라").is_chatter());
     }
 
     #[test]

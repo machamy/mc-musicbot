@@ -31,6 +31,13 @@ use songbird::SerenityInit;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+/// 디스코드에 보내는 모든 글의 기본값을 「아무도 울리지 않음」으로 한다. 곡 제목·사람 이름처럼 밖에서 온 말에
+/// `@everyone` 이나 멘션이 적혀 있어도 울리지 않게 — 알림마다 따로 막으면 빠뜨리는 곳이 생긴다.
+fn quiet_http(token: &str) -> serenity::http::HttpBuilder {
+    serenity::http::HttpBuilder::new(token)
+        .default_allowed_mentions(serenity::builder::CreateAllowedMentions::new())
+}
+
 /// 개발자 포털에서 특권 인텐트가 꺼져 있어 게이트웨이가 IDENTIFY 를 거부한 경우인가.
 /// (undocumented 인텐트를 보낸 경우도 같은 처방 — 특권 인텐트를 빼고 다시 붙는다.)
 fn is_intent_rejection(error: &serenity::Error) -> bool {
@@ -263,7 +270,7 @@ pub async fn run() {
             app: app.clone(),
             ready_once: AtomicBool::new(false),
         };
-        let client = serenity::Client::builder(&app.config.token, intents)
+        let client = serenity::client::ClientBuilder::new_with_http(quiet_http(&app.config.token).build(), intents)
             .event_handler(handler)
             .register_songbird_with(manager.clone())
             .await;
@@ -297,6 +304,102 @@ pub async fn run() {
             }
         }
         tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+    }
+}
+
+/// 곡 제목에 멘션이 적혀 있어도 아무도 울리지 않는지, 디스코드로 나가는 **본문 그대로** 본다.
+#[cfg(test)]
+mod quiet_tests {
+    use serenity::all::*;
+    use std::io::{Read, Write};
+    use std::sync::Arc;
+
+    /// 디스코드인 척하며 받은 본문을 하나씩 넘긴다.
+    fn fake_discord() -> (String, std::sync::mpsc::Receiver<serde_json::Value>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let (bodies, received) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut seen = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let body = loop {
+                    let got = stream.read(&mut chunk).unwrap();
+                    assert!(got > 0, "본문이 끝나기 전에 끊김");
+                    seen.extend_from_slice(&chunk[..got]);
+                    let Some(head) = seen.windows(4).position(|w| w == b"\r\n\r\n") else { continue };
+                    let length: usize = String::from_utf8_lossy(&seen[..head])
+                        .lines()
+                        .find_map(|line| line.to_ascii_lowercase().strip_prefix("content-length:")?.trim().parse().ok())
+                        .unwrap_or(0);
+                    if seen.len() >= head + 4 + length {
+                        break seen[head + 4..head + 4 + length].to_vec();
+                    }
+                };
+                let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+                if bodies.send(serde_json::from_slice(&body).unwrap()).is_err() {
+                    return;
+                }
+            }
+        });
+        (address, received)
+    }
+
+    fn silent(body: &serde_json::Value) {
+        let body = body.get("data").unwrap_or(body);
+        assert!(body["content"].as_str().is_some_and(|text| text.contains("@everyone")), "{body}");
+        let allowed = &body["allowed_mentions"];
+        assert_eq!(allowed["parse"], serde_json::json!([]), "{body}");
+        for who in ["users", "roles"] {
+            assert!(allowed[who].as_array().is_none_or(Vec::is_empty), "{body}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_song_title_never_pings_anyone() {
+        const TITLE: &str = "@everyone <@1> <@&2> 노래";
+        let (address, bodies) = fake_discord();
+        let next = || bodies.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        let http = Arc::new(
+            super::quiet_http("시험").proxy(address).ratelimiter_disabled(true).application_id(ApplicationId::new(3)).build(),
+        );
+
+        // 재생 실패·복구·연속 실패·재연결 알림은 모두 이 길로 나간다.
+        let root = std::env::temp_dir().join(format!("mc-quiet-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let app = crate::app::App::new(crate::config::Config {
+            token: String::new(),
+            register_guild_id: None,
+            bot_owner_user_id: 0,
+            data_root: root.clone(),
+            tools_root: root.join("tools"),
+            yt_dlp_path: "none".into(),
+            ffmpeg_path: "none".into(),
+            config_dir: root.clone(),
+            portable_root: root.clone(),
+            profile_about: Default::default(),
+        });
+        // 알림 자체도 막는지 보려고, 기본값이 없는 연결을 쓴다.
+        let plain = serenity::http::HttpBuilder::new("시험").proxy(http.proxy.clone().unwrap()).ratelimiter_disabled(true).build();
+        assert!(app.http.set(Arc::new(plain)).is_ok());
+        app.set_announce_channel(4, 5);
+        crate::player::side_effects::announce_text(&app, 4, &format!("⚠️ 재생에 실패해서 다음 곡으로 넘어가요: {TITLE}")).await;
+        silent(&next());
+
+        // 명령의 답·버튼의 답·그냥 글 — 따로 막지 않아도 기본값이 막는다.
+        let http = &*http;
+        let _ = ChannelId::new(5).send_message(http, CreateMessage::new().content(TITLE)).await;
+        silent(&next());
+        let _ = CreateInteractionResponseFollowup::new().content(TITLE).execute(http, (None, "t")).await;
+        silent(&next());
+        for reply in [CreateInteractionResponse::Message, CreateInteractionResponse::UpdateMessage] {
+            let reply = reply(CreateInteractionResponseMessage::new().content(TITLE));
+            let _ = reply.execute(http, (InteractionId::new(6), "t")).await;
+            silent(&next());
+        }
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
     }
 }
 

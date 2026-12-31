@@ -208,27 +208,53 @@ impl SongAsk {
         self.near = near;
         self.sure = sure;
         if self.typed {
-            // 「비슷하게 들리는 것」은 받아쓰기 오류를 고치는 단서다 — 글로 쓴 요청에는 주지 않는다.
+            // 「비슷하게 들리는 것」은 받아쓰기 오류를 고치는 단서다 — 글로 쓴 요청에는 힌트로도, 답으로도 쓰지 않는다.
             self.near.clear();
+            self.sure.clear();
             self.singers.clear();
         }
     }
 
-    /// 적은 낱말이 **모두** 이 영상의 제목·채널에 글자 그대로 있나.
+    /// 적은 낱말이 **모두** 이 영상의 제목·채널에 있나 — 다른 낱말의 토막은 아니다(「멜트」는 「멜트다운」이 아니다).
+    /// 띄어쓰기만 다른 것은 같게 본다(「좋은날」 = 「좋은 날」).
     fn written_in(&self, track: &TrackRef) -> bool {
-        let shown = normalize(&format!("{} {}", track.display_title(), track.artist.as_deref().unwrap_or("")));
-        let words: Vec<String> = self
-            .query
-            .split_whitespace()
-            .map(normalize)
-            .filter(|word| !word.is_empty() && !["노래", "곡", "음악", "좀", "원곡"].contains(&word.as_str()))
-            .collect();
+        let tokens = |text: &str| -> Vec<String> {
+            text.split(|c: char| !c.is_alphanumeric()).map(normalize).filter(|word| !word.is_empty()).collect()
+        };
+        let shown = tokens(&format!("{} {}", track.display_title(), track.artist.as_deref().unwrap_or("")));
+        // 이어진 낱말 몇 개를 붙인 것이 그 말인가.
+        let has = |word: &str| {
+            (0..shown.len()).any(|from| {
+                let mut rest = word;
+                for token in &shown[from..] {
+                    match rest.strip_prefix(token.as_str()) {
+                        Some("") => return true,
+                        Some(left) => rest = left,
+                        None => return false,
+                    }
+                }
+                false
+            })
+        };
+        let mut words = tokens(&self.query);
+        words.retain(|word| !["노래", "곡", "음악", "좀", "원곡"].contains(&word.as_str()));
         words.iter().map(|word| word.chars().count()).sum::<usize>() >= 2
-            && words.iter().all(|word| shown.contains(word))
+            && (words.iter().all(|word| has(word)) || has(&words.concat()))
+    }
+
+    /// 순위대로의 후보 중 담을 것 — 글로 쓴 요청은 적은 이름이 있는 곡이 먼저다. 없으면 1위.
+    fn best<'a>(&self, kept: &'a [Ranked]) -> Option<&'a Ranked> {
+        kept.iter().find(|ranked| self.typed && self.written_in(ranked.track())).or(kept.first())
     }
 
     /// 이 곡이 들은 말처럼 들리나(제목·가수에 그 말이 글자로 들어 있어도 된다).
+    ///
+    /// 글로 쓴 요청은 소리로 다른 곡을 찾지 않는다 — 적힌 이름이거나, **외국어 제목**을 한글로 적은 것(「멜트」 = 「メルト」)만.
     fn sounds_like(&self, track: &TrackRef) -> bool {
+        if self.typed {
+            return self.written_in(track)
+                || foreign_title(track).and_then(|title| sound::track_distance(&self.heard(), &title)).is_some_and(|d| sound::is_same(&self.heard(), d));
+        }
         let said = normalize(&self.query);
         let title = normalize(&format!(
             "{} {}",
@@ -245,7 +271,9 @@ impl SongAsk {
     /// AI 가 끝까지 못 간 때 받아쓴 말 그대로의 검색 결과를 담아도 되나 — 통째로 비슷하게 들리거나,
     /// 제목과 같게 들리는 토막 말고 남는 낱말이 모두 그 영상의 가수 이름이어야 한다.
     fn fits(&self, track: &TrackRef) -> bool {
-        self.sounds_like(track) || self.heard().iter().any(|heard| sound::title_and_names(heard, track))
+        let named = |track: &TrackRef| self.heard().iter().any(|heard| sound::title_and_names(heard, track));
+        self.sounds_like(track)
+            || if self.typed { foreign_title(track).is_some_and(|title| named(&title)) } else { named(track) }
     }
 }
 
@@ -254,6 +282,13 @@ impl SongAsk {
     fn unlike(&self, track: &TrackRef) -> bool {
         !self.sounds_like(track) && sound::track_distance(&self.heard(), track).is_none_or(|d| d > UNLIKE)
     }
+}
+
+/// 제목에서 한글이 든 토막을 뺀 것. 한글로 적은 이름은 한글 제목과 글자로 견줄 수 있으니 소리로 견주지 않는다.
+fn foreign_title(track: &TrackRef) -> Option<TrackRef> {
+    let mut parts = sound::title_parts(track.display_title());
+    parts.retain(|part| !part.chars().any(|c| matches!(c, '가'..='힣')));
+    (!parts.is_empty()).then(|| TrackRef { title: Some(parts.join(" - ")), ..track.clone() })
 }
 
 /// 소리로 다시 추측한 곡 하나.
@@ -623,7 +658,7 @@ pub async fn plain_pick(ask: &SongAsk, search: &dyn SongSearch) -> PlainPick {
     let wants = ask.wants();
     let first = search.search(&ask.query, SEARCH_COUNT).await;
     let ranking = rank::rank_literal(&first, std::slice::from_ref(&first), wants, ask.max_minutes);
-    if let Some(best) = ranking.kept.first() {
+    if let Some(best) = ask.best(&ranking.kept) {
         return PlainPick::Track(best.track().clone());
     }
     let wide = if first.is_empty() {
@@ -632,7 +667,7 @@ pub async fn plain_pick(ask: &SongAsk, search: &dyn SongSearch) -> PlainPick {
         search.search(&ask.query, WIDE_SEARCH_COUNT).await
     };
     let ranking = rank::rank_literal(&first, &[first.clone(), wide], wants, ask.max_minutes);
-    match (ranking.kept.first(), ranking.long_only.first()) {
+    match (ask.best(&ranking.kept), ranking.long_only.first()) {
         (Some(best), _) => PlainPick::Track(best.track().clone()),
         (None, Some(long)) => PlainPick::LongOnly(long.track().clone()),
         (None, None) => PlainPick::NotFound,
@@ -665,7 +700,7 @@ async fn plain_pick_pair(
     heard_hits.send_replace(Some(first.clone()));
     let pick = |lists: &[Vec<SearchHit>]| -> PlainPick {
         let ranking = rank::rank_literal(&first, lists, wants, ask.max_minutes);
-        match (ranking.kept.first(), ranking.long_only.first()) {
+        match (ask.best(&ranking.kept), ranking.long_only.first()) {
             (Some(best), _) => PlainPick::Track(best.track().clone()),
             (None, Some(long)) => PlainPick::LongOnly(long.track().clone()),
             (None, None) => PlainPick::NotFound,
@@ -953,9 +988,11 @@ impl SongInfer {
                 done = &mut smart_fut => {
                     break match done {
                         Ok(outcome) if ask.typed => {
-                            if baseline.is_none() {
-                                let until = deadline.min(tokio::time::Instant::now() + WRITTEN_WAIT);
-                                baseline = tokio::time::timeout_at(until, &mut baseline_fut).await.ok();
+                            // AI 가 고른 곡에 적은 이름이 없으면, 적힌 말 그대로의 검색을 마감까지 기다려 견준다.
+                            let named = matches!(&outcome, Outcome::Picked { track, .. } if ask.written_in(track));
+                            let song = progress.lock().unwrap().plan.as_ref().is_some_and(|plan| plan.kind == "song");
+                            if baseline.is_none() && song && !named {
+                                baseline = tokio::time::timeout_at(deadline, &mut baseline_fut).await.ok();
                             }
                             baseline
                                 .as_ref()
@@ -964,6 +1001,9 @@ impl SongInfer {
                         }
                         Ok(outcome) => outcome,
                         Err(Trouble::Unsure(reason)) => {
+                            if let Some(found) = written_by(ask, &mut baseline, &mut baseline_fut, deadline, &progress).await {
+                                break found;
+                            }
                             // 모델이 무슨 곡인지 모르겠다고 했다 — 소리로 다시 찾는다.
                             let found = {
                                 let rescue = by_sound(brain.as_ref(), ask, search, &progress);
@@ -1012,6 +1052,9 @@ impl SongInfer {
                             if let Some(found) = played_now(ask, &progress) {
                                 break found;
                             }
+                            if let Some(found) = written_by(ask, &mut baseline, &mut baseline_fut, deadline, &progress).await {
+                                break found;
+                            }
                             let any = match baseline.take() {
                                 Some((any, _)) => any,
                                 None => tokio::time::timeout_at(deadline, &mut baseline_fut)
@@ -1035,7 +1078,11 @@ impl SongInfer {
         // 서버가 튼 같은 소리의 곡, AI 가 이미 찾아 둔 후보, 받아쓴 말 그대로의 검색 순서. 없으면 못 찾음.
         let outcome = match late {
             None => outcome,
-            Some(reason) => match played_now(ask, &progress).or_else(|| found_already(ask, &progress)) {
+            Some(reason) => match written_by(ask, &mut baseline, &mut baseline_fut, deadline, &progress)
+                .await
+                .or_else(|| played_now(ask, &progress))
+                .or_else(|| found_already(ask, &progress))
+            {
                 Some(found) => found,
                 None => {
                     let song = match baseline.take() {
@@ -1087,15 +1134,37 @@ struct Progress {
     planned: Arc<tokio::sync::Notify>,
 }
 
-/// AI 가 먼저 끝났을 때, 적힌 말 그대로의 검색을 이만큼은 더 기다린다.
-const WRITTEN_WAIT: Duration = Duration::from_secs(3);
-
 /// 글로 쓴 요청 — 적힌 말 그대로 찾은 노래에 그 낱말이 모두 적혀 있으면 AI 의 추측보다 그 곡이다.
 /// 곡을 말하지 않은 요청(「신나는 노래」)은 AI 의 추천을 따른다.
 fn written_pick(ask: &SongAsk, song: &PlainPick, progress: &std::sync::Mutex<Progress>) -> Option<Outcome> {
-    let PlainPick::Track(track) = song else { return None };
     let is_song = progress.lock().unwrap().plan.as_ref().is_some_and(|plan| plan.kind == "song");
-    (ask.typed && is_song && ask.written_in(track)).then(|| Outcome::Picked {
+    if is_song { written_match(ask, song) } else { None }
+}
+
+/// AI 가 끝까지 못 간 글 요청 — 적힌 말 그대로의 검색을 마감까지 기다려, 적힌 이름과 맞는 곡이면 그 곡이다.
+/// AI 가 계획도 못 냈으면(호출 실패) 곡 이름을 적은 것으로 본다. 추천을 바란 요청은 건드리지 않는다.
+async fn written_by(
+    ask: &SongAsk,
+    baseline: &mut Option<(PlainPick, PlainPick)>,
+    search: &mut BoxFuture<'_, (PlainPick, PlainPick)>,
+    deadline: tokio::time::Instant,
+    progress: &std::sync::Mutex<Progress>,
+) -> Option<Outcome> {
+    let named = progress.lock().unwrap().plan.as_ref().is_none_or(|plan| plan.kind != "recommend");
+    if !ask.typed || !named {
+        return None;
+    }
+    if baseline.is_none() {
+        *baseline = tokio::time::timeout_at(deadline, search).await.ok();
+        // 마감까지 안 왔다 — 뒤에서 또 기다리지 않게 못 찾은 것으로 둔다.
+        baseline.get_or_insert((PlainPick::NotFound, PlainPick::NotFound));
+    }
+    baseline.as_ref().and_then(|(_, song)| written_match(ask, song))
+}
+
+fn written_match(ask: &SongAsk, song: &PlainPick) -> Option<Outcome> {
+    let PlainPick::Track(track) = song else { return None };
+    (ask.typed && ask.written_in(track)).then(|| Outcome::Picked {
         track: track.clone(),
         confident: true,
         reason: "적은 이름 그대로의 곡".into(),

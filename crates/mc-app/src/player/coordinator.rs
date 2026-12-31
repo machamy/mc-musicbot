@@ -230,6 +230,10 @@ pub struct Session {
     ///
     /// 스킵처럼 서버가 앞으로 잡아 두는 경우 이 값이 미래일 수 있다 — 그때는 아직 시작 전이다.
     pub started_utc: chrono::DateTime<chrono::Utc>,
+    /// 지금 나가는 노래의 크기 — 말할 때 얼마나 낮출지 정한다.
+    meter: Arc<SongMeter>,
+    /// 마지막으로 맞춘 볼륨(%).
+    volume: i32,
 }
 
 /// 웹이 따라갈 재생 일정 (§31).
@@ -270,7 +274,17 @@ impl VirtualSession {
     }
 }
 
+/// 틀 준비가 끝난 곡.
+enum Source {
+    Call { call: Arc<Mutex<songbird::Call>>, file_path: String },
+    #[cfg(test)]
+    Fake(Arc<playback_tests::FakeSongs>),
+}
+
 pub struct Coordinator {
+    /// 시험에서 디스코드·다운로드 대신 쓰는 곡 공급.
+    #[cfg(test)]
+    pub(crate) fake: std::sync::Mutex<Option<Arc<playback_tests::FakeSongs>>>,
     sessions: Mutex<HashMap<u64, Session>>,
     /// 시각표만 도는 가상 세션. 물리 세션과 **같은 길드에 동시에 있지 않는다.**
     virtual_sessions: Mutex<HashMap<u64, VirtualSession>>,
@@ -286,13 +300,39 @@ pub struct Coordinator {
     /// 통계가 재생을 `plays_virtual` 로 가를 때 이 값을 읽는다.
     virtual_guilds: Arc<std::sync::Mutex<std::collections::HashSet<u64>>>,
     /// 지금 봇이 말하는 중인 길드 — 그동안 노래 소리를 낮춘다([`Self::speak_over`]).
-    speaking: std::sync::Mutex<std::collections::HashSet<u64>>,
+    speaking: std::sync::Mutex<HashMap<u64, Talk>>,
+    /// 길드마다 하나 — [`Turn`].
+    turns: std::sync::Mutex<HashMap<u64, Arc<Mutex<()>>>>,
+    /// 길드마다 지금 틀 준비를 하는 곡 (항목 id, 자물쇠) — [`Coordinator::flight`].
+    flights: std::sync::Mutex<HashMap<u64, (String, Arc<Mutex<()>>)>>,
     /// 없어진 곡을 뺀 기록과 아직 안 알린 것([`crate::player::gone`]).
     pub(crate) gone: crate::player::gone::GoneSongs,
 }
 
-/// 말하는 동안의 노래 소리(원래의 몇 배, 약 -15 dB).
+/// 한 서버에서 **지금 곡과 나오는 소리를 함께 바꾸는 차례.**
+///
+/// 곡이 저절로 끝나는 것, 넘기기, 「바로」, 멈추기, 새 곡의 소리 내기가 겹치면 — 하나가 곡을 바꾸고 소리를
+/// 끊는 사이에 다른 하나가 끼어들어 — 한 곡이 더 넘어가거나 방금 나온 곡이 끊겼다. 그래서 「지금 곡을 확인하고
+/// 바꾼다 + 그 소리를 끊거나 낸다」는 모두 이 차례를 쥐고 한다. 소리를 끊는 [`Coordinator::cancel_current`] 가
+/// 이것을 받으므로 차례 없이 끊는 길은 컴파일되지 않는다.
+///
+/// - **오래 쥐지 않는다.** 곡 받기·음성 합류·추천·트랙에 상태 묻기는 차례 밖에서 하고, 차례를 쥔 뒤 지금 곡을
+///   다시 확인한다. 그래야 받는 중에도 넘기기가 바로 된다.
+/// - 자물쇠 순서는 음성 연결(`Call`) → 차례 → 대기열·세션이다. 차례를 쥐고 음성 연결을 기다리지 않는다.
+pub struct Turn {
+    guild_id: u64,
+    _held: tokio::sync::OwnedMutexGuard<()>,
+}
+
+/// 끝난 트랙의 「끝났다」 신호를 기다려 주는 시간 — [`Coordinator::is_playing`].
+const END_GRACE: Duration = Duration::from_millis(500);
+
+/// 말하는 동안의 노래 소리(원래의 몇 배, 약 -15 dB). 큰 노래는 [`SPEECH_LEAD_DB`] 만큼 벌어지게 더 낮춘다.
 const DUCK: f32 = 0.18;
+/// 말하는 동안 노래를 말소리보다 이만큼은 작게 한다. 알아듣는 데 6 dB 가 필요하고, 나머지는 노래가 갑자기 커질 몫이다.
+const SPEECH_LEAD_DB: f32 = 9.0;
+/// 말하는 동안 노래가 커졌는지 보는 간격.
+const FOLLOW_EVERY: Duration = Duration::from_millis(100);
 /// 말소리를 맞출 크기(말하는 구간의 RMS, dBFS). `dynaudnorm` 을 거친 노래가 이 근처라 볼륨이 같으면 노래만큼 들린다.
 /// 목소리마다 만들어지는 크기가 8 dB 넘게 달라서(supertonic 은 작다) 재서 맞춘다.
 const SPEECH_LEVEL_DB: f32 = -14.0;
@@ -301,14 +341,96 @@ const SPEECH_MAX_BOOST_DB: f32 = 20.0;
 /// 이보다 작은 소리는 말이 없는 것으로 본다.
 const SPEECH_FLOOR_DB: f32 = -60.0;
 /// 이 위로는 둥글게 눌러 찢어지지 않게 한다.
-const SPEECH_KNEE: f32 = 0.7;
+const SPEECH_KNEE: f32 = 0.6;
+/// 눌러도 이 위로는 안 간다 — 낮춘 노래([`DUCK`] 까지)를 더해도 1을 넘지 않는다.
+const SPEECH_CEILING: f32 = 0.8;
 /// 말소리가 끝났다는 신호가 안 와도 이만큼 더 기다린 뒤에는 되돌린다.
 const SPEECH_SLACK: Duration = Duration::from_secs(2);
 
+/// 지금 하는 말 하나.
+#[derive(Debug, Clone, Copy)]
+struct Talk {
+    id: u64,
+    /// 내보내는 말소리의 크기(dBFS, 계산값).
+    speech_db: f32,
+    /// 말하는 동안 나온 노래 중 가장 큰 곳의 크기(볼륨을 먹이기 전, dBFS).
+    song_db: Option<f32>,
+}
+
 /// 노래 핸들에 줄 소리 크기. 말하는 동안은 100% 를 넘게 튼 서버도 100% 로 보고 낮춘다 — 말소리는 더 키울 수 없다.
-fn song_gain(volume_percent: i32, speaking: bool) -> f32 {
+/// 그래도 노래가 크면 말소리보다 [`SPEECH_LEAD_DB`] 작아질 때까지 더 낮춘다.
+fn song_gain(volume_percent: i32, talk: Option<Talk>) -> f32 {
     let gain = (volume_percent.clamp(0, 200) as f32) / 100.0;
-    if speaking { gain.min(1.0) * DUCK } else { gain }
+    let Some(talk) = talk else { return gain };
+    let ducked = gain.min(1.0) * DUCK;
+    talk.song_db.map_or(ducked, |song| ducked.min(10f32.powf((talk.speech_db - SPEECH_LEAD_DB - song) / 20.0)))
+}
+
+/// 노래가 지금 얼마나 큰가 — ffmpeg 이 내놓은 소리(48 kHz f32 스테레오)가 지나갈 때 잰다.
+#[derive(Default)]
+struct SongMeter(std::sync::Mutex<Metering>);
+
+#[derive(Default)]
+struct Metering {
+    /// 읽기가 표본 가운데서 끊겼을 때 남은 바이트.
+    rest: Vec<u8>,
+    power: f64,
+    samples: usize,
+    /// 최근 100ms 토막들의 평균 제곱.
+    blocks: std::collections::VecDeque<f32>,
+}
+
+impl SongMeter {
+    const BLOCK: usize = 48_000 * 2 / 10;
+    /// 최근 3초를 본다 — 박자 사이 잠깐 작아진 것에 속지 않게.
+    const KEEP: usize = 30;
+    /// 0.4초씩 묶어 본다. 드럼 한 번이 아니라 이어지는 크기다.
+    const WINDOW: usize = 4;
+
+    fn feed(&self, bytes: &[u8]) {
+        let mut now = self.0.lock().unwrap();
+        now.rest.extend_from_slice(bytes);
+        let whole = now.rest.len() / 4 * 4;
+        let taken: Vec<u8> = now.rest.drain(..whole).collect();
+        for sample in taken.chunks_exact(4) {
+            let x = f32::from_le_bytes([sample[0], sample[1], sample[2], sample[3]]);
+            if x.is_finite() {
+                now.power += f64::from(x * x);
+            }
+            now.samples += 1;
+            if now.samples == Self::BLOCK {
+                let mean = (now.power / Self::BLOCK as f64) as f32;
+                now.blocks.push_back(mean);
+                if now.blocks.len() > Self::KEEP {
+                    now.blocks.pop_front();
+                }
+                (now.power, now.samples) = (0.0, 0);
+            }
+        }
+    }
+
+    /// 최근 가장 컸던 곳의 크기(RMS, dBFS). 아직 잰 것이 없으면 `None`.
+    fn level(&self) -> Option<f32> {
+        let blocks: Vec<f32> = self.0.lock().unwrap().blocks.iter().copied().collect();
+        blocks
+            .windows(Self::WINDOW.min(blocks.len()).max(1))
+            .map(|part| to_db((part.iter().sum::<f32>() / part.len() as f32).sqrt()))
+            .reduce(f32::max)
+    }
+}
+
+/// 읽어 가는 소리를 [`SongMeter`] 에도 보여 준다. 소리는 그대로 지나간다.
+struct Metered<R> {
+    inner: R,
+    meter: Arc<SongMeter>,
+}
+
+impl<R: std::io::Read> std::io::Read for Metered<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let got = self.inner.read(buf)?;
+        self.meter.feed(&buf[..got]);
+        Ok(got)
+    }
 }
 
 /// 말소리 크기 — 노래 볼륨을 따르되 들릴 만큼은 남기고, 크게 튼 서버에서도 원래보다 키우지 않는다.
@@ -346,7 +468,8 @@ fn level_speech(pcm: &[u8]) -> Option<(Vec<u8>, f32, f32)> {
         let soft = if loud <= SPEECH_KNEE {
             loud
         } else {
-            SPEECH_KNEE + (1.0 - SPEECH_KNEE) * ((loud - SPEECH_KNEE) / (1.0 - SPEECH_KNEE)).tanh()
+            let room = SPEECH_CEILING - SPEECH_KNEE;
+            SPEECH_KNEE + room * ((loud - SPEECH_KNEE) / room).tanh()
         };
         *x = soft.copysign(*x);
     }
@@ -360,11 +483,14 @@ pub struct Spoken {
     /// 믹서가 실제로 섞어 보낸 말소리 길이.
     pub played: Duration,
     pub length: Duration,
-    /// 만들어진 크기 / 볼륨까지 먹여 내보낸 크기(dBFS).
+    /// 만들어진 크기(잰 값, dBFS).
     pub made_db: f32,
+    /// 볼륨까지 먹여 내보낸 말소리의 크기(**계산값**, dBFS) — 최종 믹스를 잰 것이 아니다.
     pub sent_db: f32,
-    /// 말하는 동안의 노래 배율.
+    /// 말하는 동안 가장 낮췄을 때의 노래 배율.
     pub song_gain: f32,
+    /// 그때 노래의 가장 큰 곳(**계산값**, dBFS). 노래가 없었으면 `None`.
+    pub song_db: Option<f32>,
 }
 
 /// 말소리 트랙.
@@ -394,15 +520,6 @@ async fn mix_speech(call: Arc<Mutex<songbird::Call>>, pcm: Vec<u8>, length: Dura
     let _ = handle.stop();
     let played = *played.lock().unwrap();
     played
-}
-
-/// 말하기가 어떻게 끝나든(중간에 죽어도) 「말하는 중」 표시를 지운다.
-struct Speaking<'a>(&'a Coordinator, u64);
-
-impl Drop for Speaking<'_> {
-    fn drop(&mut self) {
-        self.0.speaking.lock().unwrap().remove(&self.1);
-    }
 }
 
 /// 말소리가 끝나면(오류 포함) 깨운다.
@@ -634,6 +751,8 @@ impl Coordinator {
         virtual_guilds: Arc<std::sync::Mutex<std::collections::HashSet<u64>>>,
     ) -> Coordinator {
         Coordinator {
+            #[cfg(test)]
+            fake: std::sync::Mutex::default(),
             virtual_guilds,
             sessions: Mutex::new(HashMap::new()),
             virtual_sessions: Mutex::new(HashMap::new()),
@@ -642,18 +761,68 @@ impl Coordinator {
             play_fail: Mutex::new(HashMap::new()),
             speaking: std::sync::Mutex::default(),
             gone: Default::default(),
+            turns: std::sync::Mutex::default(),
+            flights: std::sync::Mutex::default(),
         }
     }
 
+    async fn turn(&self, guild_id: u64) -> Turn {
+        let lock = self.turns.lock().unwrap().entry(guild_id).or_default().clone();
+        Turn { guild_id, _held: lock.lock_owned().await }
+    }
+
+    /// 대기열을 바꾸고(`change`), 그래서 지금 곡이 달라졌으면 옛 소리를 끊는다 — 한 차례 안에서.
+    /// 새 곡을 트는 것은 부르는 쪽이 이어서 [`Self::sync_guild`] 로 한다. `change` 안에서 이 코디네이터를 부르지 않는다.
+    pub async fn swap<T>(&self, app: &Arc<App>, guild_id: u64, change: impl Future<Output = T>) -> T {
+        let turn = self.turn(guild_id).await;
+        let out = change.await;
+        let now = app.player.get_state(guild_id).await.current_item.map(|item| item.id);
+        let physical = self.sessions.lock().await.get(&guild_id).map(|s| s.item_id.clone());
+        let virtual_song = self.virtual_sessions.lock().await.get(&guild_id).map(|s| s.item_id.clone());
+        if [physical, virtual_song].iter().flatten().any(|sounding| Some(sounding) != now.as_ref()) {
+            self.cancel_current(&turn).await;
+        }
+        out
+    }
+
+    /// `item_id` 곡을 `position` 부터 다시 틀게 한다(이어서 [`Self::sync_guild`]). 지금 곡이 아니면 `false`.
+    pub async fn seek_item(&self, app: &Arc<App>, guild_id: u64, item_id: &str, position: CsTimeSpan) -> bool {
+        let turn = self.turn(guild_id).await;
+        let moved = app.player.set_start_offset_of(guild_id, item_id, position).await;
+        if moved {
+            self.cancel_current(&turn).await;
+        }
+        moved
+    }
+
+    /// 대기열은 그대로 두고 소리만 끊는다.
+    pub async fn silence(&self, guild_id: u64) {
+        let turn = self.turn(guild_id).await;
+        self.cancel_current(&turn).await;
+    }
+
+    /// 같은 곡을 둘이 함께 준비하지 않게 하는 자물쇠. 거의 동시에 온 두 요청은 둘째가 기다렸다가 이미 나오는
+    /// 것을 보고 돌아간다. **곡이 바뀌면 다른 자물쇠**라, 넘긴 뒤의 새 곡은 옛 곡 받기를 기다리지 않는다.
+    fn flight(&self, guild_id: u64, item_id: &str) -> Arc<Mutex<()>> {
+        let mut flights = self.flights.lock().unwrap();
+        let flight = flights.entry(guild_id).or_default();
+        if flight.0 != item_id {
+            *flight = (item_id.to_string(), Arc::default());
+        }
+        flight.1.clone()
+    }
+
     fn is_speaking(&self, guild_id: u64) -> bool {
-        self.speaking.lock().unwrap().contains(&guild_id)
+        self.speaking.lock().unwrap().contains_key(&guild_id)
     }
 
     /// 노래 위에 말소리를 겹친다 — 노래는 끊지 않고 말하는 동안만 낮춘다. 위치·대기열·일시정지는 건드리지 않는다
     /// (말소리는 따로 도는 트랙이라 멈춰 있을 때도 들린다). 말이 끝나고 소리를 되돌린 뒤 돌아온다.
     /// `pcm` 은 48 kHz f32 스테레오. 부르는 쪽이 길드마다 한 번에 하나만 부른다.
+    ///
+    /// **되돌리는 일은 따로 도는 작업이 맡는다** — 부른 쪽이 기다리다 취소돼도 말을 마치고 노래 소리를 되돌린다.
     pub async fn speak_over(
-        &self,
+        self: &Arc<Self>,
         app: &Arc<App>,
         guild_id: u64,
         call: Arc<Mutex<songbird::Call>>,
@@ -661,25 +830,88 @@ impl Coordinator {
         length: Duration,
     ) -> Result<Spoken, String> {
         let (pcm, made_db, level) = level_speech(&pcm).ok_or("소리가 비어 있음")?;
-        let (played, volume) = {
-            self.speaking.lock().unwrap().insert(guild_id);
-            let _speaking = Speaking(self, guild_id);
-            let volume = self.settle_volume(app, guild_id).await;
+        self.while_speaking(app, guild_id, level, move |gain| mix_speech(call, pcm, length, gain))
+            .await
+            .and_then(|(played, volume, talk)| {
+                if played.is_zero() {
+                    return Err("말소리가 나가지 않음".into());
+                }
+                let gain = song_gain(volume, Some(talk));
+                Ok(Spoken {
+                    played,
+                    length,
+                    made_db,
+                    sent_db: talk.speech_db,
+                    song_gain: gain,
+                    song_db: talk.song_db.map(|song| song + to_db(gain)),
+                })
+            })
+    }
+
+    /// `speak`(말소리 배율을 받아 말하고, 섞은 길이를 돌려준다)가 도는 동안 노래를 낮춘다. 어떻게 끝나든 —
+    /// 죽거나, 부른 쪽이 취소돼도 — 노래 소리를 되돌린다. (섞은 길이, 볼륨, 이 말의 기록).
+    async fn while_speaking<F>(
+        self: &Arc<Self>,
+        app: &Arc<App>,
+        guild_id: u64,
+        level: f32,
+        speak: impl FnOnce(f32) -> F + Send + 'static,
+    ) -> Result<(Duration, i32, Talk), String>
+    where
+        F: Future<Output = Duration> + Send + 'static,
+    {
+        let (me, app) = (self.clone(), app.clone());
+        tokio::spawn(async move {
+            let volume = app.player.get_state(guild_id).await.effective_volume;
+            let gain = speech_gain(volume);
+            let id = me.gen_counter.fetch_add(1, Ordering::Relaxed);
+            let mut talk = Talk { id, speech_db: level + to_db(gain), song_db: None };
+            me.speaking.lock().unwrap().insert(guild_id, talk);
+            me.settle_volume(&app, guild_id).await;
             // 따로 돌린다 — 얹다가 죽어도 아래에서 노래 소리를 되돌린다.
-            let played = tokio::spawn(mix_speech(call, pcm, length, speech_gain(volume))).await;
-            (played.unwrap_or_default(), volume)
-        };
-        self.settle_volume(app, guild_id).await;
-        if played.is_zero() {
-            return Err("말소리가 나가지 않음".into());
-        }
-        Ok(Spoken {
-            played,
-            length,
-            made_db,
-            sent_db: level + to_db(speech_gain(volume)),
-            song_gain: song_gain(volume, true),
+            let mut speech = tokio::spawn(speak(gain));
+            let played = loop {
+                tokio::select! {
+                    played = &mut speech => break played.unwrap_or_default(),
+                    () = tokio::time::sleep(FOLLOW_EVERY) => me.follow_song(guild_id).await,
+                }
+            };
+            {
+                let mut speaking = me.speaking.lock().unwrap();
+                // 취소된 앞의 말이 끝난 것이면 그 뒤에 시작한 말의 표시는 두고 간다.
+                if let Some(now) = speaking.get(&guild_id).copied().filter(|now| now.id == id) {
+                    talk = now;
+                    speaking.remove(&guild_id);
+                }
+            }
+            me.settle_volume(&app, guild_id).await;
+            (played, volume, talk)
         })
+        .await
+        .map_err(|_| "말하다 멈춤".to_string())
+    }
+
+    /// 말하는 동안 노래가 커졌으면 더 낮춘다. 말이 끝날 때까지 도로 올리지 않는다(출렁이지 않게).
+    async fn follow_song(&self, guild_id: u64) {
+        let sessions = self.sessions.lock().await;
+        let Some(session) = sessions.get(&guild_id) else { return };
+        let louder = {
+            let speaking = self.speaking.lock().unwrap();
+            let Some(talk) = speaking.get(&guild_id) else { return };
+            session.meter.level().is_some_and(|now| talk.song_db.is_none_or(|known| now > known + 0.3))
+        };
+        if louder {
+            let _ = session.handle.set_volume(self.song_volume(guild_id, session.volume, &session.meter));
+        }
+    }
+
+    /// 지금 노래에 줄 소리 크기. 말하는 중이면 그 노래의 크기까지 본다.
+    fn song_volume(&self, guild_id: u64, volume_percent: i32, meter: &SongMeter) -> f32 {
+        let talk = self.speaking.lock().unwrap().get_mut(&guild_id).map(|talk| {
+            talk.song_db = talk.song_db.into_iter().chain(meter.level()).reduce(f32::max);
+            *talk
+        });
+        song_gain(volume_percent, talk)
     }
 
     /// 노래 소리를 지금 볼륨 설정에 맞춘다. 읽고 맞추는 사이 볼륨이 바뀌었으면 다시 맞춘다 —
@@ -728,6 +960,18 @@ impl Coordinator {
         }
     }
 
+    /// 지금 나오는 소리가 `item_id` 곡일 때만 그 위치.
+    pub async fn position_of(&self, guild_id: u64, item_id: &str) -> Option<Duration> {
+        let playing = {
+            let physical = self.sessions.lock().await.get(&guild_id).map(|s| s.item_id == item_id);
+            match physical {
+                Some(same) => same,
+                None => self.virtual_sessions.lock().await.get(&guild_id).is_some_and(|v| v.item_id == item_id),
+            }
+        };
+        if playing { self.current_position(guild_id).await } else { None }
+    }
+
     /// 현재 곡의 재생 위치 (시작 오프셋 포함). /현재곡 진행바용.
     pub async fn current_position(&self, guild_id: u64) -> Option<Duration> {
         // 핸들만 꺼내고 락을 놓은 뒤에 묻는다 (`probe_track` 주석 참고).
@@ -750,11 +994,10 @@ impl Coordinator {
     }
 
     pub async fn apply_volume(&self, guild_id: u64, volume_percent: i32) {
-        let sessions = self.sessions.lock().await;
-        if let Some(s) = sessions.get(&guild_id) {
-            let _ = s
-                .handle
-                .set_volume(song_gain(volume_percent, self.is_speaking(guild_id)));
+        let mut sessions = self.sessions.lock().await;
+        if let Some(s) = sessions.get_mut(&guild_id) {
+            s.volume = volume_percent;
+            let _ = s.handle.set_volume(self.song_volume(guild_id, volume_percent, &s.meter));
         }
     }
 
@@ -791,7 +1034,9 @@ impl Coordinator {
         }
     }
 
-    pub async fn cancel_current(&self, guild_id: u64) {
+    /// 지금 나오는 소리를 끊는다. 부르는 쪽이 [`Turn`] 을 쥐고 있어야 한다.
+    async fn cancel_current(&self, turn: &Turn) {
+        let guild_id = turn.guild_id;
         {
             let mut sessions = self.sessions.lock().await;
             if let Some(s) = sessions.remove(&guild_id) {
@@ -926,17 +1171,44 @@ impl Coordinator {
             BindingChange::Keep => {}
         }
 
-        let position = self.current_position(guild_id).await;
-        if let Some(pos) = position {
-            // 0초면 굳이 쓰지 않는다 — 아직 시작 전이거나 방금 바뀐 곡이다.
-            if pos > Duration::from_millis(500) {
-                app.player
-                    .set_current_start_offset(guild_id, CsTimeSpan(pos))
-                    .await;
+        // 위치는 차례 밖에서 읽는다(드라이버가 늦게 답할 수 있다). 그사이 곡이 바뀌었으면 안 적힌다.
+        let playing = {
+            let physical = self
+                .sessions
+                .lock()
+                .await
+                .get(&guild_id)
+                .map(|s| (s.item_id.clone(), s.generation, Some(s.start_offset)));
+            match physical {
+                Some(found) => Some(found),
+                None => self
+                    .virtual_sessions
+                    .lock()
+                    .await
+                    .get(&guild_id)
+                    .map(|v| (v.item_id.clone(), v.generation, None)),
+            }
+        };
+        if let Some((item_id, generation, started_at)) = playing {
+            let position = self.position_of(guild_id, &item_id).await;
+            // 봇이 들어왔다는 이 신호는 그 연결로 곡을 막 틀기 시작한 직후에도 온다. 그 곡을 다시 틀 까닭은 없다.
+            let just_started = started_at
+                .zip(position)
+                .is_some_and(|(from, now)| now.saturating_sub(from) < Duration::from_millis(500));
+            if just_started && live.channel_id.is_some() {
+                return;
+            }
+            let turn = self.turn(guild_id).await;
+            // 그사이 누가 위치를 옮겼거나 새 곡이 나오기 시작했으면 그 소리는 옛것이 아니다.
+            if self.is_generation(guild_id, generation).await {
+                // 0초면 굳이 쓰지 않는다 — 아직 시작 전이거나 방금 바뀐 곡이다.
+                if let Some(pos) = position.filter(|pos| *pos > Duration::from_millis(500)) {
+                    app.player.set_start_offset_of(guild_id, &item_id, CsTimeSpan(pos)).await;
+                }
+                // 여기서 물리·가상 양쪽을 다 버린다. 위치는 이미 큐 항목에 적어 뒀다.
+                self.cancel_current(&turn).await;
             }
         }
-        // 여기서 물리·가상 양쪽을 다 버린다. 위치는 이미 큐 항목에 적어 뒀다.
-        self.cancel_current(guild_id).await;
         self.sync_guild(app, guild_id).await;
     }
 
@@ -965,25 +1237,22 @@ impl Coordinator {
              * 안 남기고 버렸다. 그래서 봇을 불러 이어 들으려 하면 **곡이 처음부터**
              * 다시 시작했다 — 듣던 자리를 잃는 게 진짜 손해다.
              * 이제 그대로 남아서, 봇이 들어오면 그 지점부터 잇는다. */
-            let resume_at = self
-                .virtual_sessions
-                .lock()
-                .await
-                .get(&guild_id)
-                .map(|session| session.position());
-            let had = self.virtual_sessions.lock().await.remove(&guild_id).is_some();
+            let turn = self.turn(guild_id).await;
+            let stopped = self.virtual_sessions.lock().await.remove(&guild_id);
             self.virtual_guilds.lock().unwrap().remove(&guild_id);
-            if had {
-                if let Some(position) = resume_at.filter(|p| *p > Duration::from_millis(500)) {
+            if let Some(session) = stopped {
+                let resume_at = session.position();
+                if resume_at > Duration::from_millis(500) {
                     app.player
-                        .set_current_start_offset(guild_id, CsTimeSpan(position))
+                        .set_start_offset_of(guild_id, &session.item_id, CsTimeSpan(resume_at))
                         .await;
                 }
+                drop(turn);
                 app.log.info(
                     "Playback",
                     &format!(
                         "웹 재생기 시각표를 멈췄어요 — {:.0}초 지점을 남겨 뒀어요 (guild {guild_id}).",
-                        resume_at.unwrap_or_default().as_secs_f64()
+                        resume_at.as_secs_f64()
                     ),
                 );
             }
@@ -1061,11 +1330,18 @@ impl Coordinator {
                         );
                         // 알아낸 길이를 큐 항목에 적어 둔다. 안 그러면 다음 호출마다 또 물어본다.
                         app.player
-                            .set_current_duration(guild_id, CsTimeSpan(found))
+                            .fill_missing_duration(guild_id, &current.track.cache_key(), CsTimeSpan(found))
                             .await;
                         found
                     }
                     None => {
+                        // 알아보는 사이 누가 넘겼으면 다음 곡까지 넘기지 않고, 그 곡으로 다시 맞춘다.
+                        if !self
+                            .swap(app, guild_id, app.player.skip_item(guild_id, Some(&current.id), None))
+                            .await
+                        {
+                            return VirtualOutcome::Again;
+                        }
                         app.log.warn(
                             "Playback",
                             &format!(
@@ -1083,9 +1359,7 @@ impl Coordinator {
                             current.track.display_title(),
                             "곡 길이를 알 수 없어 웹 재생기가 틀 수 없었어요.",
                         );
-                        self.virtual_sessions.lock().await.remove(&guild_id);
-                        // **여기서 멈추면 안 된다.** 대기열을 한 칸 밀고 다시 맞춘다.
-                        app.player.skip(guild_id).await;
+                        // **여기서 멈추면 안 된다.** 대기열을 한 칸 밀었으니 다시 맞춘다.
                         crate::player::side_effects::ensure_autoplay(
                             app.clone(),
                             self.clone(),
@@ -1099,17 +1373,18 @@ impl Coordinator {
             }
         };
 
+        let turn = self.turn(guild_id).await;
+        // 길이를 알아보는 사이 곡·위치·일시정지가 바뀌었을 수 있다.
+        let live = app.player.get_state(guild_id).await;
+        let Some(current) = live.current_item.clone().filter(|now| now.id == current.id) else {
+            return VirtualOutcome::Again;
+        };
         // 같은 곡이 이미 돌고 있으면 그대로 둔다. 매 호출마다 새로 잡으면 위치가 0 으로 돌아간다.
-        {
-            let virtuals = self.virtual_sessions.lock().await;
-            if let Some(v) = virtuals.get(&guild_id) {
-                if v.item_id == current.id {
-                    return VirtualOutcome::Handled;
-                }
-            }
+        if self.virtual_sessions.lock().await.get(&guild_id).is_some_and(|v| v.item_id == current.id) {
+            return VirtualOutcome::Handled;
         }
 
-        let generation = self.gen_counter.fetch_add(1, Ordering::SeqCst) + 1;
+        let generation = self.gen_counter.fetch_add(1, Ordering::Relaxed);
         let start_offset = Duration::from_secs_f64(current.start_offset.as_secs_f64());
         let started_utc = chrono::Utc::now()
             - chrono::Duration::from_std(start_offset).unwrap_or_default();
@@ -1121,15 +1396,13 @@ impl Coordinator {
                 VirtualSession {
                     item_id: current.id.clone(),
                     started_utc,
-                    paused_at: if state.is_paused {
-                        Some(start_offset)
-                    } else {
-                        None
-                    },
+                    paused_at: live.is_paused.then_some(start_offset),
                     generation,
                 },
             );
         }
+        drop(turn);
+        self.settle(app, guild_id, generation).await;
         app.log.info(
             "Playback",
             &format!(
@@ -1158,7 +1431,7 @@ impl Coordinator {
         }
 
         self.clone()
-            .spawn_virtual_timer(app.clone(), guild_id, generation, duration, start_offset, current.id.clone());
+            .spawn_virtual_timer(app.clone(), guild_id, current.id, generation, duration, start_offset);
         VirtualOutcome::Handled
     }
 
@@ -1192,10 +1465,10 @@ impl Coordinator {
         self: Arc<Self>,
         app: Arc<App>,
         guild_id: u64,
+        item_id: String,
         generation: u64,
         duration: Duration,
         start_offset: Duration,
-        item_id: String,
     ) {
         /* **라이브는 끝나는 시각이 없다** (§40).
          *
@@ -1207,30 +1480,19 @@ impl Coordinator {
         let remaining = duration.saturating_sub(start_offset);
         tokio::spawn(async move {
             tokio::time::sleep(remaining).await;
-            {
-                let virtuals = self.virtual_sessions.lock().await;
-                match virtuals.get(&guild_id) {
-                    Some(v) if v.generation == generation => {}
-                    // 세대가 다르거나 사라졌으면 내 차례가 아니다.
-                    _ => return,
-                }
-            }
-            // **물리 자연 종료와 같은 순서를 그대로 탄다.** 이걸 재사용하지 않으면
-            // 자동재생 보충과 다음 세션 생성이 끊긴다.
-            app.player.advance_item(guild_id, &item_id).await;
-            crate::player::side_effects::ensure_autoplay(
-                app.clone(),
-                self.clone(),
-                guild_id,
-                true,
-            )
-            .await;
-            self.sync_guild(&app, guild_id).await;
+            // **물리 자연 종료와 같은 길을 그대로 탄다.** 이걸 재사용하지 않으면
+            // 자동재생 보충과 다음 세션 생성이 끊긴다. 세대가 다르면 거기서 손을 뗀다.
+            self.song_ended(&app, guild_id, &item_id, generation).await;
         });
     }
 
     pub async fn leave_voice(&self, app: &Arc<App>, guild_id: u64) {
-        self.cancel_current(guild_id).await;
+        self.silence(guild_id).await;
+        self.disconnect(app, guild_id).await;
+    }
+
+    /// 음성 연결을 버린다. 차례를 쥐고 부르지 않는다([`Turn`]).
+    async fn disconnect(&self, app: &Arc<App>, guild_id: u64) {
         if let Some(manager) = app.songbird.get() {
             let _ = manager
                 .remove(songbird::id::GuildId(
@@ -1267,7 +1529,28 @@ impl Coordinator {
         // 않도록 몇 바퀴만 돈다 — 어차피 다음 `sync_guild` 가 다시 맞춘다.
         let mut stale_rounds = 0u32;
         loop {
-            let state = app.player.get_state(guild_id).await;
+            if stale_rounds >= 5 {
+                app.log.warn(
+                    "Playback",
+                    &format!("곡이 계속 바뀌어서 이번 동기화는 여기서 멈춰요 (guild {guild_id})."),
+                );
+                return;
+            }
+            let mut state = app.player.get_state(guild_id).await;
+            // 이 곡을 다른 요청이 이미 준비하고 있으면 그것이 끝나기를 기다렸다가 다시 본다.
+            let _flight = match &state.current_item {
+                Some(current) => {
+                    let id = current.id.clone();
+                    let flight = self.flight(guild_id, &id).lock_owned().await;
+                    state = app.player.get_state(guild_id).await;
+                    if state.current_item.as_ref().is_none_or(|now| now.id != id) {
+                        stale_rounds += 1;
+                        continue;
+                    }
+                    Some(flight)
+                }
+                None => None,
+            };
 
             // **봇이 실제로 음성에 없으면** 가상 재생을 살펴본다 (웹 재생기 모드).
             //
@@ -1283,15 +1566,6 @@ impl Coordinator {
                     // 여기서 처음부터 다시 맞춘다. 계속 넘어가기만 하면 몇 번에서 끊는다.
                     VirtualOutcome::Again => {
                         stale_rounds += 1;
-                        if stale_rounds >= 5 {
-                            app.log.warn(
-                                "Playback",
-                                &format!(
-                                    "길이를 알 수 없는 곡이 이어져서 이번 동기화는 여기서 멈춰요 (guild {guild_id})."
-                                ),
-                            );
-                            return;
-                        }
                         continue;
                     }
                     VirtualOutcome::NotMine => {}
@@ -1300,7 +1574,13 @@ impl Coordinator {
 
             // 음성 채널 미바인딩 → 송출 중지.
             let Some(channel_id) = state.voice_channel_id else {
-                self.cancel_current(guild_id).await;
+                let turn = self.turn(guild_id).await;
+                if app.player.get_state(guild_id).await.voice_channel_id.is_some() {
+                    // 그사이 누가 불렀다.
+                    stale_rounds += 1;
+                    continue;
+                }
+                self.cancel_current(&turn).await;
                 return;
             };
 
@@ -1324,7 +1604,15 @@ impl Coordinator {
              * 예전처럼 조용히 끝낸다 — `ensure_autoplay` 가 그 사정을 로그로 남긴다.
              * 한 번 채우면 `current_item` 이 생기므로 이 갈래를 다시 타지 않는다. */
             let Some(current) = state.current_item.clone() else {
-                self.cancel_current(guild_id).await;
+                {
+                    let turn = self.turn(guild_id).await;
+                    if app.player.get_state(guild_id).await.current_item.is_some() {
+                        // 그사이 누가 담았다.
+                        stale_rounds += 1;
+                        continue;
+                    }
+                    self.cancel_current(&turn).await;
+                }
                 if crate::player::manager::PlayerManager::should_seed_autoplay(&state, true) {
                     crate::player::side_effects::ensure_autoplay(
                         app.clone(),
@@ -1347,33 +1635,22 @@ impl Coordinator {
             };
 
             // 같은 곡이 이미 재생 중이면 볼륨/일시정지만 동기화.
-            {
-                // 핸들만 꺼내고 **락을 놓은 뒤에** 묻는다. 예전에는 락을 쥔 채 기다렸고,
-                // 답이 안 오는 순간 이 길드의 재생이 통째로 멈췄다 (`probe_track` 주석).
-                let same_track = {
-                    let sessions = self.sessions.lock().await;
-                    sessions
-                        .get(&guild_id)
-                        .filter(|s| s.item_id == current.id)
-                        .map(|s| s.handle.clone())
-                };
-                if let Some(handle) = same_track {
-                    // 답이 늦으면(`Slow`) 아래로 내려가 다시 튼다. 예전 `Err` 갈래와 같은
-                    // 처리다 — 모르는 채로 손 놓고 있는 것보다 다시 트는 편이 낫다.
-                    if let TrackProbe::Alive(info) = probe_track(&handle).await {
-                        use songbird::tracks::PlayMode;
-                        if matches!(info.playing, PlayMode::Play | PlayMode::Pause) {
-                            self.apply_volume(guild_id, state.effective_volume).await;
-                            self.apply_pause(guild_id, state.is_paused).await;
-                            return;
-                        }
-                    }
-                }
+            if let Some(generation) = self.is_playing(app, guild_id, &current.id).await {
+                self.settle(app, guild_id, generation).await;
+                return;
             }
 
-            self.cancel_current(guild_id).await;
+            {
+                let turn = self.turn(guild_id).await;
+                let live = app.player.get_state(guild_id).await;
+                if live.current_item.as_ref().is_none_or(|now| now.id != current.id) {
+                    stale_rounds += 1;
+                    continue;
+                }
+                self.cancel_current(&turn).await;
+            }
             match self
-                .play_track(app, guild_id, channel_id, &state, &current)
+                .play_track(app, guild_id, channel_id, &current)
                 .await
             {
                 Ok(PlayOutcome::Started) => {
@@ -1405,15 +1682,6 @@ impl Coordinator {
                 // 위로 돌아가 **지금 곡**으로 다시 맞춘다.
                 Ok(PlayOutcome::Stale) => {
                     stale_rounds += 1;
-                    if stale_rounds >= 5 {
-                        app.log.warn(
-                            "Playback",
-                            &format!(
-                                "곡이 계속 바뀌어서 이번 동기화는 여기서 멈춰요 (guild {guild_id})."
-                            ),
-                        );
-                        return;
-                    }
                     continue;
                 }
                 // 영상이 없어졌다. 다시 틀 일이 없으니 대기열에서 빼고 다음 곡으로 간다 — 봇이 고장 난 것이
@@ -1437,6 +1705,12 @@ impl Coordinator {
                         "Playback",
                         &format!("Playback failed for guild {guild_id}: {e}"),
                     );
+                    // 받는 사이 누가 넘겼으면 실패로 세지도, 알리지도, 한 곡 더 넘기지도 않는다.
+                    let now = app.player.get_state(guild_id).await.current_item;
+                    if now.is_none_or(|now| now.id != current.id) {
+                        stale_rounds += 1;
+                        continue;
+                    }
                     let title = current.track.display_title().to_string();
                     let (fails, folded) = {
                         let mut map = self.play_fail.lock().await;
@@ -1481,7 +1755,6 @@ impl Coordinator {
                         FailNotice::Fold => {}
                         FailNotice::Stop => {
                             self.play_fail.lock().await.remove(&guild_id);
-                            self.cancel_current(guild_id).await;
                             let skipped = if folded.is_empty() {
                                 String::new()
                             } else {
@@ -1500,7 +1773,9 @@ impl Coordinator {
                         }
                     }
                     // 망가진 곡을 강제로 지나친다(Track 반복이어도 같은 곡 재착석 방지).
-                    app.player.skip(guild_id).await;
+                    // 알리는 사이 누가 이미 넘겼으면 그 곡은 건드리지 않는다.
+                    self.swap(app, guild_id, app.player.skip_item(guild_id, Some(&current.id), None))
+                        .await;
                     // 큐가 비었으면 자동추천을 시드해 자연종료 경로와 동일하게 이어지게 한다
                     // (안 그러면 마지막 곡이 실패했을 때 autoplay 가 켜져 있어도 침묵으로 끝난다).
                     crate::player::side_effects::ensure_autoplay(
@@ -1521,9 +1796,140 @@ impl Coordinator {
         app: &Arc<App>,
         guild_id: u64,
         channel_id: u64,
-        state: &GuildPlayerState,
         item: &QueueItem,
     ) -> Result<PlayOutcome, String> {
+        let Some(source) = self.prepare(app, guild_id, channel_id, item).await? else {
+            return Ok(PlayOutcome::Stale);
+        };
+        // 음성 연결을 먼저 잡고 차례를 쥔다 — 연결이 바빠도 넘기기는 기다리지 않는다([`Turn`]).
+        let mut call = match &source {
+            Source::Call { call, .. } => Some(call.lock().await),
+            #[cfg(test)]
+            Source::Fake(_) => None,
+        };
+        let turn = self.turn(guild_id).await;
+
+        /* **그 사이에 곡이 바뀌었으면 이 소리를 내보내면 안 된다.**
+         *
+         * 여기까지 오는 데 다운로드가 수 초 걸린다. 그동안 스킵이 들어오면 대기열은 이미
+         * 다음 곡으로 넘어가 있는데, 뒤늦게 끝난 이 다운로드가 그대로 세션을 덮어써서
+         * **화면은 새 곡, 귀에는 옛 곡**이 된다. 403 이 연달아 나던 날처럼 곡이 빠르게
+         * 넘어갈 때 특히 잘 벌어진다 — 실패한 곡을 지나치는 동안에도 다운로드는 계속 돈다.
+         *
+         * 시작 위치·일시정지·볼륨도 받는 동안 바뀌었을 수 있어 여기서 다시 읽은 것을 쓴다.
+         * 곡이 다르면 손을 떼고 부른 쪽이 지금 곡으로 다시 맞추게 한다. 받는 사이 봇을
+         * 내보냈으면(채널 연결이 풀림) 역시 내보내지 않는다. */
+        let live = app.player.get_state(guild_id).await;
+        let still = live
+            .current_item
+            .clone()
+            .filter(|now| now.id == item.id && live.voice_channel_id.is_some());
+        let Some(item) = still else {
+            app.log.info(
+                "Playback",
+                &format!(
+                    "'{}' 준비가 끝나기 전에 곡이 바뀌어서 내보내지 않았어요 (guild {guild_id}).",
+                    item.track.display_title()
+                ),
+            );
+            return Ok(PlayOutcome::Stale);
+        };
+        let (handle, meter) = self.open(app, &source, call.as_deref_mut(), &live, &item).await?;
+        drop(call);
+        let offset = Duration::from_secs_f64(item.start_offset.as_secs_f64());
+        let generation = self.gen_counter.fetch_add(1, Ordering::Relaxed);
+
+        let _ = handle.set_volume(self.song_volume(guild_id, live.effective_volume, &meter));
+        if live.is_paused {
+            let _ = handle.pause();
+        }
+
+        // 재생 횟수 집계 — 같은 곡 이어재생(재접속/워치독)은 item_id 가 같으므로 건너뛴다.
+        {
+            let mut counted = self.played_counted.lock().await;
+            if counted.get(&guild_id).map(String::as_str) != Some(item.id.as_str()) {
+                counted.insert(guild_id, item.id.clone());
+                app.cache.record_play(&item.track.cache_key(), guild_id);
+            }
+        }
+
+        // 5) 곡 종료/에러 이벤트 → 다음 곡 전이 / 이어재생.
+        let end_handler = TrackEndHandler {
+            app: app.clone(),
+            coordinator: self.clone(),
+            guild_id,
+            item_id: item.id.clone(),
+            generation,
+        };
+        let _ = handle.add_event(Event::Track(TrackEvent::End), end_handler);
+        let err_handler = TrackErrorHandler {
+            app: app.clone(),
+            coordinator: self.clone(),
+            guild_id,
+            item_id: item.id.clone(),
+            generation,
+            start_offset: offset,
+        };
+        let _ = handle.add_event(Event::Track(TrackEvent::Error), err_handler);
+
+        // 6) 세션 등록 + 스톨 워치독.
+        {
+            let mut sessions = self.sessions.lock().await;
+            let retry = sessions
+                .remove(&guild_id)
+                .map(|s| s.retry_count)
+                .unwrap_or(0);
+            sessions.insert(
+                guild_id,
+                Session {
+                    handle: handle.clone(),
+                    item_id: item.id.clone(),
+                    generation,
+                    start_offset: offset,
+                    retry_count: retry,
+                    // 0초 지점의 시각. `-ss` 로 건너뛴 만큼은 이미 흘러간 것으로 친다.
+                    started_utc: chrono::Utc::now()
+                        - chrono::Duration::from_std(offset).unwrap_or_default(),
+                    meter: meter.clone(),
+                    volume: live.effective_volume,
+                },
+            );
+        }
+        drop(turn);
+        // 세션에 올리는 사이 말이 시작됐거나, 볼륨·일시정지가 바뀌었을 수 있다 — 한 번 더 맞춘다.
+        self.settle(app, guild_id, generation).await;
+        self.spawn_stall_watchdog(app.clone(), guild_id, item.id.clone(), generation);
+
+        // 7) 부가 동작: 다음 곡 프리페치 + autoplay preview + 알림.
+        crate::player::side_effects::on_track_started(
+            app.clone(),
+            self.clone(),
+            guild_id,
+            item.clone(),
+        );
+
+        app.log.info(
+            "Playback",
+            &format!("First PCM frame path armed for guild {guild_id} (songbird driver)."),
+        );
+        Ok(PlayOutcome::Started)
+    }
+
+    /// 파일을 받고 음성 채널에 들어간다. 오래 걸릴 수 있다(다운로드). 받는 사이 곡이 바뀌었거나 봇을
+    /// 내보냈으면 들어가지 않고 `None`.
+    async fn prepare(
+        self: &Arc<Self>,
+        app: &Arc<App>,
+        guild_id: u64,
+        channel_id: u64,
+        item: &QueueItem,
+    ) -> Result<Option<Source>, String> {
+        #[cfg(test)]
+        let fake = self.fake.lock().unwrap().clone();
+        #[cfg(test)]
+        if let Some(fake) = fake {
+            return fake.prepare(item).await.map(|()| Some(Source::Fake(fake)));
+        }
         let manager = app.songbird.get().ok_or("songbird not ready")?.clone();
         let global = app.db.load_global_settings();
 
@@ -1626,6 +2032,10 @@ impl Coordinator {
             let cid = songbird::id::ChannelId(
                 std::num::NonZeroU64::new(channel_id).ok_or("bad channel id")?,
             );
+            let live = app.player.get_state(guild_id).await;
+            if live.current_item.is_none_or(|now| now.id != item.id) || live.voice_channel_id.is_none() {
+                return Ok(None);
+            }
             crate::web::voice_listen::prepare_call(app, guild_id).await;
             let c = manager
                 .join(gid, cid)
@@ -1638,18 +2048,42 @@ impl Coordinator {
             c
         };
 
+        Ok(Some(Source::Call { call, file_path }))
+    }
+
+    /// 준비한 곡의 소리를 낸다. 부르는 쪽이 [`Turn`] 을 쥐고 있다.
+    async fn open(
+        &self,
+        app: &Arc<App>,
+        source: &Source,
+        call: Option<&mut songbird::Call>,
+        state: &GuildPlayerState,
+        item: &QueueItem,
+    ) -> Result<(TrackHandle, Arc<SongMeter>), String> {
+        let guild_id = state.guild_id;
+        let file_path = match source {
+            Source::Call { file_path, .. } => file_path,
+            #[cfg(test)]
+            Source::Fake(fake) => return Ok((fake.open(item), Arc::default())),
+        };
+        let call_guard = call.ok_or("음성 연결이 없음")?;
+        let global = app.db.load_global_settings();
         // 3) ffmpeg 파이프 (검증된 인자 + 토글).
         let eff = app.player.effective_settings(guild_id);
         let offset = Duration::from_secs_f64(item.start_offset.as_secs_f64());
         let child = spawn_ffmpeg(
             &app.config.ffmpeg_path,
-            &file_path,
+            file_path,
             offset,
             eff.normalize_enabled,
             global.tweak_ffmpeg_fast_start,
             global.tweak_ffmpeg_direct_output,
         )?;
-        let container = songbird::input::ChildContainer::new(vec![child]);
+        let meter = Arc::new(SongMeter::default());
+        let container = Metered {
+            inner: songbird::input::ChildContainer::new(vec![child]),
+            meter: meter.clone(),
+        };
         let adapter = RawAdapter::new(ReadOnlySource::new(container), 48000, 2);
         let stream = AudioStream {
             input: Box::new(adapter) as Box<dyn songbird::input::core::io::MediaSource>,
@@ -1660,7 +2094,7 @@ impl Coordinator {
             "Playback",
             &format!(
                 "Streaming starting for guild {guild_id}: file={} paused={} normalize={} volume={}% | tweaks: fastStart={} directOut={} (engine=songbird, bitrate={}k)",
-                std::path::Path::new(&file_path).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
+                std::path::Path::new(file_path).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
                 state.is_paused,
                 eff.normalize_enabled,
                 state.effective_volume,
@@ -1672,7 +2106,6 @@ impl Coordinator {
 
         // 4) 재생 시작 (play_only: 이전 트랙 자동 중지) + 볼륨/일시정지 반영.
         let handle = {
-            let mut call_guard = call.lock().await;
             /* **128 이 천장인 것은 우연이 아니다.**
              *
              * 캐시 파일은 이미 `--audio-quality 128K` 로 재인코딩된 128k opus 다
@@ -1699,104 +2132,11 @@ impl Coordinator {
                 call_guard.play_only_input(input)
             }
         };
-        let generation = self.gen_counter.fetch_add(1, Ordering::Relaxed);
-        // 다음 곡 다운로드(수 초)가 진행되는 동안 사용자가 누른 일시정지/볼륨이 stale 스냅샷에
-        // 묻히지 않도록, 실제 재생 직전에 최신 상태를 다시 읽어 반영한다.
-        let live = app.player.get_state(guild_id).await;
-
-        /* **그 사이에 곡이 바뀌었으면 이 소리를 내보내면 안 된다.**
-         *
-         * 여기까지 오는 데 다운로드가 수 초 걸린다. 그동안 스킵이 들어오면 대기열은 이미
-         * 다음 곡으로 넘어가 있는데, 뒤늦게 끝난 이 다운로드가 그대로 세션을 덮어써서
-         * **화면은 새 곡, 귀에는 옛 곡**이 된다. 403 이 연달아 나던 날처럼 곡이 빠르게
-         * 넘어갈 때 특히 잘 벌어진다 — 실패한 곡을 지나치는 동안에도 다운로드는 계속 돈다.
-         *
-         * 위에서 볼륨·일시정지를 다시 읽는 것과 같은 이유인데, 정작 **어떤 곡인지**는
-         * 안 보고 있었다. 여기서 손을 떼고 부른 쪽이 지금 곡으로 다시 맞추게 한다. */
-        if live.current_item.as_ref().map(|c| c.id.as_str()) != Some(item.id.as_str()) {
-            let _ = handle.stop();
-            app.log.info(
-                "Playback",
-                &format!(
-                    "'{}' 준비가 끝나기 전에 곡이 바뀌어서 내보내지 않았어요 (guild {guild_id}).",
-                    item.track.display_title()
-                ),
-            );
-            return Ok(PlayOutcome::Stale);
-        }
-
-        let _ = handle.set_volume(song_gain(live.effective_volume, self.is_speaking(guild_id)));
-        if live.is_paused {
-            let _ = handle.pause();
-        }
-
-        // 재생 횟수 집계 — 같은 곡 이어재생(재접속/워치독)은 item_id 가 같으므로 건너뛴다.
-        {
-            let mut counted = self.played_counted.lock().await;
-            if counted.get(&guild_id).map(String::as_str) != Some(item.id.as_str()) {
-                counted.insert(guild_id, item.id.clone());
-                app.cache.record_play(&item.track.cache_key(), guild_id);
-            }
-        }
-
-        // 5) 곡 종료/에러 이벤트 → 다음 곡 전이 / 이어재생.
-        let end_handler = TrackEndHandler {
-            app: app.clone(),
-            coordinator: self.clone(),
-            guild_id,
-            item_id: item.id.clone(),
-        };
-        let _ = handle.add_event(Event::Track(TrackEvent::End), end_handler);
-        let err_handler = TrackErrorHandler {
-            app: app.clone(),
-            coordinator: self.clone(),
-            guild_id,
-            start_offset: offset,
-        };
-        let _ = handle.add_event(Event::Track(TrackEvent::Error), err_handler);
-
-        // 6) 세션 등록 + 스톨 워치독.
-        {
-            let mut sessions = self.sessions.lock().await;
-            let retry = sessions
-                .remove(&guild_id)
-                .map(|s| s.retry_count)
-                .unwrap_or(0);
-            sessions.insert(
-                guild_id,
-                Session {
-                    handle: handle.clone(),
-                    item_id: item.id.clone(),
-                    generation,
-                    start_offset: offset,
-                    retry_count: retry,
-                    // 0초 지점의 시각. `-ss` 로 건너뛴 만큼은 이미 흘러간 것으로 친다.
-                    started_utc: chrono::Utc::now()
-                        - chrono::Duration::from_std(offset).unwrap_or_default(),
-                },
-            );
-            // 준비하는 사이 말이 시작됐거나 끝났을 수 있다 — 세션에 올린 뒤의 상태로 한 번 더 맞춘다.
-            let _ = handle.set_volume(song_gain(live.effective_volume, self.is_speaking(guild_id)));
-        }
-        self.spawn_stall_watchdog(app.clone(), guild_id, generation);
-
-        // 7) 부가 동작: 다음 곡 프리페치 + autoplay preview + 알림.
-        crate::player::side_effects::on_track_started(
-            app.clone(),
-            self.clone(),
-            guild_id,
-            item.clone(),
-        );
-
-        app.log.info(
-            "Playback",
-            &format!("First PCM frame path armed for guild {guild_id} (songbird driver)."),
-        );
-        Ok(PlayOutcome::Started)
+        Ok((handle, meter))
     }
 
     /// 일시정지가 아닌데 10초간 position 이 안 움직이면 죽은 것으로 보고 그 위치에서 이어재생.
-    fn spawn_stall_watchdog(self: &Arc<Self>, app: Arc<App>, guild_id: u64, generation: u64) {
+    fn spawn_stall_watchdog(self: &Arc<Self>, app: Arc<App>, guild_id: u64, item_id: String, generation: u64) {
         let coordinator = self.clone();
         tokio::spawn(async move {
             let mut last_pos = Duration::ZERO;
@@ -1844,7 +2184,7 @@ impl Coordinator {
                             &format!("Audio pipeline stalled for {stalled_for}s (guild {guild_id}) — forcing reconnect + resume at {resume_at:?}."),
                         );
                         coordinator
-                            .schedule_resume(&app, guild_id, resume_at, true)
+                            .schedule_resume(&app, guild_id, &item_id, generation, resume_at, true)
                             .await;
                         return;
                     }
@@ -1856,23 +2196,115 @@ impl Coordinator {
         });
     }
 
-    /// 순단/스톨 후 같은 곡을 마지막 위치부터 다시 시작 (최대 연속 3회).
+    /// 지금 도는 소리(물리든 가상이든)가 이 세대인가.
+    async fn is_generation(&self, guild_id: u64, generation: u64) -> bool {
+        self.sessions.lock().await.get(&guild_id).is_some_and(|s| s.generation == generation)
+            || self.virtual_sessions.lock().await.get(&guild_id).is_some_and(|v| v.generation == generation)
+    }
+
+    /// 이 곡의 소리가 나고 있으면(멈춰 있는 것도) 그 세대. 드라이버에 묻느라 기다릴 수 있어 차례 밖에서 부른다.
+    async fn is_playing(&self, app: &Arc<App>, guild_id: u64, item_id: &str) -> Option<u64> {
+        use songbird::tracks::PlayMode;
+        // 핸들만 꺼내고 **락을 놓은 뒤에** 묻는다. 예전에는 락을 쥔 채 기다렸고,
+        // 답이 안 오는 순간 이 길드의 재생이 통째로 멈췄다 (`probe_track` 주석).
+        let (handle, generation) = {
+            let sessions = self.sessions.lock().await;
+            sessions
+                .get(&guild_id)
+                .filter(|s| s.item_id == item_id)
+                .map(|s| (s.handle.clone(), s.generation))?
+        };
+        match probe_track(&handle).await {
+            TrackProbe::Alive(info) if matches!(info.playing, PlayMode::Play | PlayMode::Pause) => {
+                return Some(generation);
+            }
+            // 답이 늦으면 다시 튼다 — 모르는 채로 손 놓고 있는 것보다 낫다.
+            TrackProbe::Slow => return None,
+            _ => {}
+        }
+        // 막 끝난 곡이면 「끝났다」 신호가 아직 오는 중이다. 여기서 곧바로 다시 틀면 끝난 곡이 처음부터 또 나온다.
+        // 신호가 와서 넘어갈 틈을 주고, 그래도 그대로면 신호 없이 죽은 것으로 본다.
+        let started = std::time::Instant::now();
+        while started.elapsed() < END_GRACE
+            && self.is_generation(guild_id, generation).await
+            && app.player.get_state(guild_id).await.current_item.is_some_and(|now| now.id == item_id)
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        None
+    }
+
+    /// 나오는 소리(`generation`)의 볼륨·일시정지를 저장된 상태에 맞춘다. 읽고 맞추는 사이 바뀌었으면 다시 맞춘다 —
+    /// 방금 누른 것을 옛 값으로 덮지 않게.
+    async fn settle(&self, app: &Arc<App>, guild_id: u64, generation: u64) {
+        let mut state = app.player.get_state(guild_id).await;
+        while self.is_generation(guild_id, generation).await {
+            self.apply_volume(guild_id, state.effective_volume).await;
+            self.apply_pause(guild_id, state.is_paused).await;
+            let now = app.player.get_state(guild_id).await;
+            if (now.effective_volume, now.is_paused) == (state.effective_volume, state.is_paused) {
+                return;
+            }
+            state = now;
+        }
+    }
+
+    /// 곡이 저절로 끝났다 — 다음 곡으로 넘긴다.
+    ///
+    /// 끝났다는 신호는 늦게 올 수 있다. 그사이 누가 그 소리를 끊었으면(넘기기·「바로」·위치 옮기기) 그쪽이 다음
+    /// 소리를 맡았으므로 손대지 않는다. 신호를 거는 것과 세션을 올리는 것이 한 차례라([`Self::play_track`]) 저절로
+    /// 끝난 곡이 자기 세션을 못 찾는 일은 없다 — 그래서 넘어가지 않고 멈추지도 않는다(2026-06-21 회귀).
+    async fn song_ended(self: &Arc<Self>, app: &Arc<App>, guild_id: u64, item_id: &str, generation: u64) {
+        {
+            let turn = self.turn(guild_id).await;
+            if !self.is_generation(guild_id, generation).await {
+                return;
+            }
+            // 지금 곡이 이미 다른 곡이면 넘기지 않고, 아래에서 그 곡을 틀기만 한다.
+            let (_, advanced) = app.player.advance_item(guild_id, item_id).await;
+            self.cancel_current(&turn).await;
+            let how = if advanced { "advanced" } else { "already moved on" };
+            app.log.info("Playback", &format!("Completed track for guild {guild_id} ({how})."));
+        }
+        // autoplay 이어가기 (큐 소진 시 preview/추천 사용).
+        crate::player::side_effects::ensure_autoplay(
+            app.clone(),
+            self.clone(),
+            guild_id,
+            true,
+        )
+        .await;
+        if app.player.get_state(guild_id).await.current_item.is_some() {
+            self.sync_guild(app, guild_id).await;
+        }
+    }
+
+    /// 순단/스톨 후 같은 곡을 마지막 위치부터 다시 시작 (최대 연속 3회). 그 소리(`generation`)가 이미 끊겼거나
+    /// 2초 기다리는 사이 바뀌면 아무것도 하지 않는다 — 새 곡이 옛 위치에서 시작하거나 끊기지 않게.
     pub async fn schedule_resume(
         self: &Arc<Self>,
         app: &Arc<App>,
         guild_id: u64,
+        item_id: &str,
+        generation: u64,
         resume_at: Duration,
         force_reconnect: bool,
     ) {
         let retry = {
-            let mut sessions = self.sessions.lock().await;
-            match sessions.get_mut(&guild_id) {
-                Some(s) => {
-                    s.retry_count += 1;
-                    s.retry_count
-                }
-                None => 1,
+            let _turn = self.turn(guild_id).await;
+            let retry = {
+                let mut sessions = self.sessions.lock().await;
+                let Some(s) = sessions.get_mut(&guild_id).filter(|s| s.generation == generation) else {
+                    return;
+                };
+                s.retry_count += 1;
+                s.retry_count
+            };
+            // 기다리는 사이 다른 요청이 먼저 다시 틀어도 이 자리부터 잇게, 위치를 먼저 적는다.
+            if retry <= 3 {
+                app.player.set_start_offset_of(guild_id, item_id, CsTimeSpan(resume_at)).await;
             }
+            retry
         };
         if retry > 3 {
             app.log.error(
@@ -1899,13 +2331,16 @@ impl Coordinator {
         let coordinator = self.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(2)).await;
-            if force_reconnect || retry >= 2 {
-                coordinator.leave_voice(&app, guild_id).await;
+            {
+                let turn = coordinator.turn(guild_id).await;
+                if !coordinator.is_generation(guild_id, generation).await {
+                    return;
+                }
+                coordinator.cancel_current(&turn).await;
             }
-            let _ = app
-                .player
-                .set_current_start_offset(guild_id, CsTimeSpan(resume_at))
-                .await;
+            if force_reconnect || retry >= 2 {
+                coordinator.disconnect(&app, guild_id).await;
+            }
             coordinator.sync_guild(&app, guild_id).await;
         });
     }
@@ -1988,8 +2423,8 @@ struct TrackEndHandler {
     app: Arc<App>,
     coordinator: Arc<Coordinator>,
     guild_id: u64,
-    /// 이 핸들이 틀던 항목. 끝나는 순간 누가 넘겼으면 지금 곡은 이미 다른 항목이다.
     item_id: String,
+    generation: u64,
 }
 
 #[serenity::async_trait]
@@ -2003,39 +2438,16 @@ impl VoiceEventHandler for TrackEndHandler {
         // PlayMode::End 이고, seek/replay/skip/정지/교체로 인한 수동 중단은 PlayMode::Stop,
         // 디코드/네트워크 실패는 PlayMode::Errored(이어재생 핸들러가 담당)다.
         //   - Stop 을 무시 → seek/replay 시 멈춘 옛 핸들의 stale End 가 곡을 한 칸 더 넘기던 버그 방지.
-        //   - End 는 세션 식별과 무관하게 항상 처리 → 자연 종료가 안 넘어가 멈추던 회귀 방지(2026-06-21).
+        //   - End 가 늦게 와서 이미 다른 곡이 됐는지는 `song_ended` 가 차례를 쥐고 본다.
         if !list.iter().any(|(s, _)| matches!(s.playing, PlayMode::End)) {
             return None;
         }
-        let (state, advanced) = self.app.player.advance_item(self.guild_id, &self.item_id).await;
-        self.app.log.info(
-            "Playback",
-            &format!(
-                "Completed track for guild {} ({}).",
-                self.guild_id,
-                if advanced { "advanced" } else { "already moved on" }
-            ),
-        );
-        // 이미 넘어갔어도 아래는 그대로 한다 — 넘긴 쪽이 아직 안 틀었으면 여기서 이어진다.
-        // autoplay 이어가기 (큐 소진 시 preview/추천 사용).
-        crate::player::side_effects::ensure_autoplay(
-            self.app.clone(),
-            self.coordinator.clone(),
-            self.guild_id,
-            true,
-        )
-        .await;
-        if state.current_item.is_some()
-            || self
-                .app
-                .player
-                .get_state(self.guild_id)
-                .await
-                .current_item
-                .is_some()
-        {
-            self.coordinator.sync_guild(&self.app, self.guild_id).await;
-        }
+        // 다음 곡을 받는 동안 이 서버의 다른 음성 신호(말소리 끝 등)를 막지 않게 따로 돌린다.
+        let (app, coordinator, guild_id) = (self.app.clone(), self.coordinator.clone(), self.guild_id);
+        let (item_id, generation) = (self.item_id.clone(), self.generation);
+        tokio::spawn(async move {
+            coordinator.song_ended(&app, guild_id, &item_id, generation).await;
+        });
         None
     }
 }
@@ -2044,6 +2456,8 @@ struct TrackErrorHandler {
     app: Arc<App>,
     coordinator: Arc<Coordinator>,
     guild_id: u64,
+    item_id: String,
+    generation: u64,
     start_offset: Duration,
 }
 
@@ -2079,6 +2493,8 @@ impl VoiceEventHandler for TrackErrorHandler {
             .schedule_resume(
                 &self.app,
                 self.guild_id,
+                &self.item_id,
+                self.generation,
                 self.start_offset + position,
                 false,
             )
@@ -2152,7 +2568,7 @@ mod lock_discipline_tests {
 }
 
 #[cfg(test)]
-mod speech_tests {
+pub(crate) mod speech_tests {
     use super::*;
     use songbird::packet::Packet;
 
@@ -2253,9 +2669,9 @@ mod speech_tests {
             for volume in [200, 100, 60, 20] {
                 let (leveled, _, _) = level_speech(&bytes(&voice(3, made))).unwrap();
                 let (margin, level, _) =
-                    heard(&song, leveled, speech_gain(volume), song_gain(volume, true));
+                    heard(&song, leveled, speech_gain(volume), song_gain(volume, Some(talk(volume, made, &song))));
                 assert!(margin >= CLEAR_DB, "볼륨 {volume}%, 만든 크기 {made}: {margin:.1} dB");
-                let song_before = SONG_DB + to_db(song_gain(volume.min(100), false));
+                let song_before = SONG_DB + to_db(song_gain(volume.min(100), None));
                 assert!(level > song_before - 8.0, "평소 노래보다 너무 작다: {level:.1} / {song_before:.1}");
             }
         }
@@ -2297,34 +2713,221 @@ mod speech_tests {
         let speech: Vec<f32> = read(&var("MIX_SPEECH"), false).iter().map(|x| x * std::f32::consts::SQRT_2).collect();
         let raw = bytes(&speech);
         let (leveled, made, sent) = level_speech(&raw).unwrap();
-        for (name, voice, duck) in [("before", raw, 0.25), ("after", leveled, DUCK)] {
+        let now = Talk { id: 0, speech_db: sent, song_db: metered(&song).level() };
+        for (name, voice, duck) in [("before", raw, 0.25), ("after", leveled, song_gain(100, Some(now)))] {
             let (margin, level, mixed) = heard(&song, voice, 1.0, duck);
             println!("{name}: 말소리가 노래보다 {margin:+.1} dB, 말소리 {level:.1} dBFS (만든 {made:.1}, 맞춘 {sent:.1})");
             std::fs::write(std::path::Path::new(&var("MIX_OUT")).join(format!("{name}.f32")), bytes(&mixed)).unwrap();
         }
     }
 
-    #[test]
-    fn songs_duck_only_while_speaking() {
-        assert_eq!(song_gain(100, false), 1.0);
-        assert_eq!(song_gain(100, true), DUCK);
-        assert_eq!(song_gain(40, true), 0.4 * DUCK);
-        assert_eq!(song_gain(200, true), DUCK);
-        assert_eq!(song_gain(500, false), 2.0);
-        assert_eq!((speech_gain(10), speech_gain(60), speech_gain(200)), (0.35, 0.6, 1.0));
+    fn metered(song: &[f32]) -> SongMeter {
+        let meter = SongMeter::default();
+        // 읽기는 표본 가운데서도 끊긴다.
+        bytes(song).chunks(3_841).for_each(|part| meter.feed(part));
+        meter
     }
 
-    /// 말하다 죽어도 노래가 낮은 채로 남지 않는다.
+    /// 만든 크기가 `made` 인 말을 이 노래 위에서 할 때.
+    fn talk(volume: i32, made: f32, song: &[f32]) -> Talk {
+        let (_, _, level) = level_speech(&bytes(&voice(3, made))).unwrap();
+        Talk { id: 0, speech_db: level + to_db(speech_gain(volume)), song_db: metered(song).level() }
+    }
+
+    /// 아주 큰 노래나 아주 작게 만들어진 말이어도 말소리가 6 dB 넘게 크고, 소리가 찢어지지 않는다.
     #[test]
-    fn the_speaking_mark_is_always_cleared() {
-        let coordinator = Coordinator::new(Arc::default());
-        let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            coordinator.speaking.lock().unwrap().insert(1);
-            let _speaking = Speaking(&coordinator, 1);
-            assert!(coordinator.is_speaking(1) && !coordinator.is_speaking(2));
-            panic!("말하다 죽음(시험)");
-        }));
-        assert!(died.is_err());
-        assert!(!coordinator.is_speaking(1));
+    fn loud_songs_are_lowered_further() {
+        let loud: Vec<f32> = song(3).iter().map(|x| (x * 4.0).clamp(-1.0, 1.0)).collect();
+        assert!(rms_db(&loud) > -4.0, "{}", rms_db(&loud));
+        for (what, song, made) in [("큰 노래", &loud, QUIET_VOICE_DB), ("작은 말", &song(3), -42.0), ("둘 다", &loud, -42.0)] {
+            let (leveled, _, _) = level_speech(&bytes(&voice(3, made))).unwrap();
+            let gain = song_gain(100, Some(talk(100, made, song)));
+            let (margin, _, mixed) = heard(song, leveled.clone(), 1.0, gain);
+            assert!(margin >= CLEAR_DB, "{what}: {margin:.1} dB");
+            let peak = |x: &[f32]| x.iter().fold(0.0f32, |most, x| most.max(x.abs()));
+            let speech: Vec<f32> = leveled.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+            assert!(peak(&speech) + peak(song) * gain <= 1.0, "{what}: 더하면 1을 넘는다");
+            assert!(peak(&mixed) <= 1.05, "{what}: {}", peak(&mixed));
+        }
+    }
+
+    #[test]
+    fn the_meter_hears_the_loudest_recent_part() {
+        assert!(SongMeter::default().level().is_none());
+        let quiet = at_level(song(1).chunks(2).map(|x| x[0]).collect(), -30.0);
+        let loud = at_level(song(1).chunks(2).map(|x| x[0]).collect(), -10.0);
+        let meter = metered(&[quiet.clone(), loud, quiet.clone()].concat());
+        assert!((meter.level().unwrap() + 10.0).abs() < 2.0, "{:?}", meter.level());
+        (0..3).for_each(|_| meter.feed(&bytes(&quiet)));
+        assert!((meter.level().unwrap() + 30.0).abs() < 2.0, "지난 큰 소리는 잊는다: {:?}", meter.level());
+        // 재면서 소리를 바꾸지 않는다.
+        let mut out = Vec::new();
+        let source = bytes(&quiet);
+        std::io::Read::read_to_end(&mut Metered { inner: source.as_slice(), meter: Arc::default() }, &mut out).unwrap();
+        assert_eq!(out, source);
+    }
+
+    #[test]
+    fn songs_duck_only_while_speaking() {
+        let quiet = Some(Talk { id: 0, speech_db: SPEECH_LEVEL_DB, song_db: Some(-20.0) });
+        assert_eq!(song_gain(100, None), 1.0);
+        assert_eq!(song_gain(100, quiet), DUCK);
+        assert_eq!(song_gain(40, quiet), 0.4 * DUCK);
+        assert_eq!(song_gain(200, quiet), DUCK);
+        assert_eq!(song_gain(100, quiet.map(|talk| Talk { song_db: None, ..talk })), DUCK);
+        assert_eq!(song_gain(500, None), 2.0);
+        assert_eq!((speech_gain(10), speech_gain(60), speech_gain(200)), (0.35, 0.6, 1.0));
+        assert!(SPEECH_CEILING + DUCK <= 1.0);
+    }
+
+    /// 진짜 앱·코디네이터와, 진짜 songbird 믹서에서 도는 노래 하나.
+    pub(crate) struct Stage {
+        app: Arc<App>,
+        song: TrackHandle,
+        meter: Arc<SongMeter>,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        root: std::path::PathBuf,
+    }
+
+    const GUILD: u64 = 7;
+
+    impl Stage {
+        async fn new() -> Self {
+            let root = std::env::temp_dir().join(format!("mc-speak-{}-{}", std::process::id(), crate::models::uuid_like()));
+            std::fs::create_dir_all(&root).unwrap();
+            let app = App::new(crate::config::Config {
+                token: String::new(),
+                register_guild_id: None,
+                bot_owner_user_id: 0,
+                data_root: root.clone(),
+                tools_root: root.join("tools"),
+                yt_dlp_path: "yt-dlp".into(),
+                ffmpeg_path: "ffmpeg".into(),
+                config_dir: root.clone(),
+                portable_root: root.clone(),
+                profile_about: Default::default(),
+            });
+            Self::on(app, root, GUILD, "song").await
+        }
+
+        /// 이 앱에서 `item_id` 곡이 나오고 있게 한다.
+        pub(crate) async fn on(app: Arc<App>, root: std::path::PathBuf, guild_id: u64, item_id: &str) -> Self {
+            use songbird::driver::bench_internals::{mixer::Mixer, track_context};
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (handle, context) = track_context(speech_track(bytes(&song(30)), 1.0));
+            let (runtime, ended) = (tokio::runtime::Handle::current(), stop.clone());
+            std::thread::spawn(move || {
+                let (mut mixer, listeners) = Mixer::mock(runtime, true);
+                mixer.add_track(context).ok().unwrap();
+                let (mut scheduler, _kept) =
+                    songbird::driver::MockScheduler::from_mixers(None, vec![(mixer, listeners)]);
+                while !ended.load(Ordering::Relaxed) {
+                    scheduler.core.run_once();
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            });
+            let meter = Arc::new(SongMeter::default());
+            app.coordinator.sessions.lock().await.insert(
+                guild_id,
+                Session {
+                    handle: handle.clone(),
+                    item_id: item_id.into(),
+                    generation: 0,
+                    start_offset: Duration::ZERO,
+                    retry_count: 0,
+                    started_utc: chrono::Utc::now(),
+                    meter: meter.clone(),
+                    volume: 100,
+                },
+            );
+            app.player.set_volume(guild_id, 60).await;
+            app.coordinator.apply_volume(guild_id, 60).await;
+            Self { app, song: handle, meter, stop, root }
+        }
+
+        /// 처음의 그 노래가 끊기지 않고 이어지고 있나.
+        pub(crate) async fn uninterrupted(&self, guild_id: u64) -> bool {
+            self.is_alive().await && self.app.coordinator.sessions.lock().await.get(&guild_id).is_some_and(|s| s.handle.uuid() == self.song.uuid())
+        }
+
+        async fn is_alive(&self) -> bool {
+            self.song.get_info().await.is_ok_and(|info| !info.playing.is_done())
+        }
+
+        /// 믹서가 지금 노래에 쓰는 소리 크기가 `want` 를 만족할 때까지(3초) 기다린다.
+        async fn until(&self, what: &str, want: impl Fn(f32) -> bool) -> f32 {
+            let started = std::time::Instant::now();
+            loop {
+                let now = self.song.get_info().await.unwrap().volume;
+                if want(now) {
+                    return now;
+                }
+                assert!(started.elapsed() < Duration::from_secs(3), "{what}: 노래 소리가 {now}");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+
+        fn speak(&self, length: Duration, dies: bool) -> tokio::task::JoinHandle<Result<(Duration, i32, Talk), String>> {
+            let app = self.app.clone();
+            tokio::spawn(async move {
+                let speech = move |_| async move {
+                    tokio::time::sleep(length).await;
+                    assert!(!dies, "말하다 죽음(시험)");
+                    length
+                };
+                app.coordinator.while_speaking(&app, GUILD, SPEECH_LEVEL_DB, speech).await
+            })
+        }
+    }
+
+    impl Drop for Stage {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    /// 말하는 동안 노래를 낮추고, 노래가 커지면 더 낮추고, 끝나면 원래 볼륨으로 돌아온다. 말하는 중 바꾼 볼륨도 지킨다.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_song_follows_the_speech_and_comes_back() {
+        let stage = Stage::new().await;
+        let same = |want: f32| move |now: f32| (now - want).abs() < 0.001;
+        stage.until("시작", same(0.6)).await;
+        let speaking = stage.speak(Duration::from_millis(1_500), false);
+        stage.until("말하기 시작", same(0.6 * DUCK)).await;
+        let loud: Vec<f32> = song(1).iter().map(|x| (x * 4.0).clamp(-1.0, 1.0)).collect();
+        stage.meter.feed(&bytes(&loud));
+        let low = stage.until("노래가 커짐", |now| now < 0.6 * DUCK - 0.005).await;
+        stage.app.player.set_volume(GUILD, 80).await;
+        stage.app.coordinator.apply_volume(GUILD, 80).await;
+        let (played, _, talk) = speaking.await.unwrap().unwrap();
+        assert_eq!(played, Duration::from_millis(1_500));
+        let song = talk.song_db.unwrap() + to_db(low);
+        assert!(talk.speech_db - song >= CLEAR_DB, "말 {} 노래 {song}", talk.speech_db);
+        stage.until("말이 끝남", same(0.8)).await;
+    }
+
+    /// 말하는 작업을 취소하거나 말하다 죽어도 노래가 낮은 채로 남지 않는다.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancelled_reply_gives_the_volume_back() {
+        let stage = Stage::new().await;
+        let same = |want: f32| move |now: f32| (now - want).abs() < 0.001;
+        for dies in [false, true] {
+            stage.until("시작", same(0.6)).await;
+            let speaking = stage.speak(Duration::from_millis(500), dies);
+            stage.until("말하기 시작", same(0.6 * DUCK)).await;
+            if dies {
+                assert_eq!(speaking.await.unwrap().unwrap().0, Duration::ZERO);
+            } else {
+                speaking.abort();
+                assert!(speaking.await.unwrap_err().is_cancelled());
+            }
+            stage.until("취소", same(0.6)).await;
+            assert!(!stage.app.coordinator.is_speaking(GUILD));
+        }
     }
 }
+
+#[cfg(test)]
+#[path = "playback_tests.rs"]
+pub(crate) mod playback_tests;

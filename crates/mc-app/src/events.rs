@@ -123,7 +123,8 @@ impl EventHandler for Handler {
     async fn message(&self, ctx: Context, message: serenity::all::Message) {
         let bot = ctx.cache.current_user().id.get();
         if let Some(call) = crate::web::voice_listen::mention::direct_call(&message, bot) {
-            tokio::spawn(crate::web::voice_listen::mention::handle(call));
+            let app = self.app.clone();
+            tokio::spawn(async move { crate::web::voice_listen::mention::handle(&app, call).await });
         }
     }
 
@@ -163,7 +164,7 @@ impl EventHandler for Handler {
         // 돌면서 "봇이 초대된 서버에서만" 이라는 경계를 넘는다.
         let app = self.app.clone();
         tokio::spawn(async move {
-            app.coordinator.cancel_current(gid).await;
+            app.coordinator.silence(gid).await;
         });
     }
 
@@ -311,13 +312,15 @@ async fn evaluate_auto_leave(app: Arc<App>, ctx: Context, guild_id: GuildId) {
         }
         match policy {
             EmptyVoiceChannelPolicy::StopPlayback => {
-                app.player.stop(gid).await;
-                app.coordinator.cancel_current(gid).await;
+                app.coordinator.swap(&app, gid, app.player.stop(gid)).await;
                 app.log.info("Voice", &format!("Empty voice policy = StopPlayback; stopped playback but kept voice connection alive in guild {gid}."));
             }
             _ => {
-                app.player.stop(gid).await;
-                app.player.disconnect_voice(gid).await;
+                let stop = async {
+                    app.player.stop(gid).await;
+                    app.player.disconnect_voice(gid).await;
+                };
+                app.coordinator.swap(&app, gid, stop).await;
                 app.coordinator.leave_voice(&app, gid).await;
                 app.log.info("Voice", &format!("Empty voice policy = AutoLeave; auto-left empty voice channel in guild {gid}."));
             }

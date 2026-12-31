@@ -914,7 +914,7 @@ mod skip_settlement_tests {
             .split("\"skip\" => {")
             .nth(1)
             .expect("api_control 에 skip 갈래가 있어야 한다");
-        let arm = &arm[..arm.len().min(1400)];
+        let arm = arm.split("\"seek\" => {").next().unwrap();
         /* **주석을 걷어내고 본다.** 바로 위에 `refill_after_skip` 을 언급하는 설명
          * 주석이 있어서, 그냥 `contains` 만 하면 호출을 지우고 주석만 남겨도 통과한다.
          * 실제로 이 테스트의 첫 판이 그랬다. */
