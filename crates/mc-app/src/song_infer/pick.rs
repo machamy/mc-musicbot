@@ -566,6 +566,13 @@ impl SongInfer {
             if batch.is_empty() {
                 break;
             }
+            let batch = if floor {
+                let (heard, low) = heard_in_chart(batch, want.today, runner).await;
+                notes.low += low;
+                heard
+            } else {
+                batch
+            };
             match &want.scope.period {
                 None => done.extend(batch),
                 Some(period) => {
@@ -619,7 +626,7 @@ impl SongInfer {
 async fn fill_years(songs: &mut [Song], runner: &Runner<'_>) {
     let missing: Vec<String> = songs
         .iter()
-        .filter(|song| song.year.is_none() && song.published.is_none())
+        .filter(|song| song.year.is_none() && song.published.is_none() && song.uploaded.is_none())
         .map(|song| song.track.content_id.clone())
         .collect();
     if missing.is_empty() {
@@ -629,7 +636,9 @@ async fn fill_years(songs: &mut [Song], runner: &Runner<'_>) {
     let Ok(found) = tokio::time::timeout(YEARS_LIMIT, ask).await else { return };
     let dates: HashMap<String, VideoDates> = found.into_iter().flatten().flatten().collect();
     for song in songs {
-        song.uploaded = dates.get(&song.track.content_id).and_then(|dates| dates.upload).map(|day| day.year());
+        if let Some(day) = dates.get(&song.track.content_id).and_then(|dates| dates.upload) {
+            song.uploaded = Some(day.year());
+        }
     }
 }
 
@@ -668,6 +677,31 @@ fn heard_enough(views: Option<u64>, published: Option<i64>, today: NaiveDate) ->
         days.is_some_and(|days| days <= NEW_DAYS && views >= NEW_PER_DAY * days as u64)
     };
     views >= FLOOR || (views >= NEW_FLOOR && new())
+}
+
+/// 차트에서 온 곡은 조회수가 없다 — 담기 전에 물어서 바닥을 넘는 것만 남긴다. 끝내 모르면 뺀다.
+/// 돌려주는 수는 조회수가 모자라 뺀 곡 수.
+async fn heard_in_chart(mut batch: Vec<Song>, today: NaiveDate, runner: &Runner<'_>) -> (Vec<Song>, usize) {
+    let ask: Vec<String> = batch.iter().filter(|song| song.views.is_none()).map(|song| song.track.content_id.clone()).collect();
+    if ask.is_empty() {
+        return (batch, 0);
+    }
+    let found = join_all(ask.chunks(3).map(|ids| runner.run(runner.sources.dates(ids)))).await;
+    let facts: HashMap<String, VideoDates> = found.into_iter().flatten().flatten().collect();
+    let mut low = 0;
+    batch.retain_mut(|song| {
+        if song.views.is_some() {
+            return true;
+        }
+        let Some(fact) = facts.get(&song.track.content_id) else { return false };
+        song.views = fact.views;
+        song.uploaded = fact.upload.map(|day| day.year());
+        let at = fact.upload.and_then(|day| day.and_hms_opt(12, 0, 0)).map(|at| at.and_utc().timestamp());
+        let heard = heard_enough(song.views, at, today);
+        low += usize::from(song.views.is_some() && !heard);
+        heard
+    });
+    (batch, low)
 }
 
 /// 이 가수의 대표곡이 바닥을 넘나. 넘지 못하는 작은 가수면 바닥 없이 그 안에서 많이 들은 곡을 고른다.
@@ -810,7 +844,7 @@ async fn gather(want: &Want, curated: &Curated, around: &Around, wants: Wants, r
                 continue;
             }
             let place = places.get(&ranked.track().content_id).copied().unwrap_or(0);
-            // 차트에 오른 것 자체가 인기 확인이다 — 위에서부터.
+            // 위에서부터. 조회수는 고른 뒤에 [`heard_in_chart`] 가 묻는다.
             pool.push(Candidate { heat: 8.0 - 0.03 * place as f64, chart: Some(place), ranked });
         }
     }

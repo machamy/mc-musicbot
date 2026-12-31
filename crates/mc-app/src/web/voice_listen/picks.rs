@@ -847,7 +847,8 @@ impl Hub {
             user_id: job.user_id,
             channel: job.channel_id,
             tracks: &tracks,
-            origin: if job.chat.is_some() { Origin::Mention } else { Origin::Direct },
+            // 말로 부탁한 목록은 버튼으로 골라도 직접 듣기가 켜져 있어야 담는다.
+            origin: if mention { Origin::Mention } else { Origin::Direct },
             may_join,
         };
         admit_many(&VoicePolicy::shared(), &host, &legacy, batch, &live).await
@@ -921,8 +922,11 @@ impl Hub {
         }
         let host = AppVoiceHost { state: self.state.clone(), mention: list.mention };
         let legacy = legacy_users_in(&legacy_allow_path(&self.state.app.config.data_root), guild_id);
-        let allowed = host
-            .voice_allowed(guild_id, user_id, &legacy)
+        // 말로 부탁한 목록은 직접 듣기를 끄면 버튼으로도 다시 고르지 않는다([`Hub::put_in`] 과 같다).
+        let by_mention = list.mention || (job.chat.is_some() && !turn.press);
+        let on = if by_mention || host.direct_enabled(guild_id) { Ok(()) } else { Err(VoiceError::Disabled) };
+        let allowed = on
+            .and_then(|()| host.voice_allowed(guild_id, user_id, &legacy))
             .and_then(|()| host.check_access(guild_id, user_id))
             .and_then(|()| if list.mention { host.control_access(guild_id, user_id, "play") } else { Ok(()) });
         if let Err(error) = allowed {

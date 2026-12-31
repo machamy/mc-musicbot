@@ -2522,6 +2522,12 @@ mod tests {
         let revoked = FakeHost::new(Some(CHANNEL), Some(CHANNEL));
         revoked.revoked.store(true, Ordering::SeqCst);
         assert_eq!(put(&revoked, &["a"], Origin::Mention, true).await.unwrap_err(), VoiceError::NotAllowed);
+        // 직접 듣기를 끄면 말로 부탁한 목록은 버튼으로 골라도 담지 않는다. 멘션은 그대로다.
+        let off = FakeHost::new(Some(CHANNEL), Some(CHANNEL));
+        off.enabled.store(false, Ordering::SeqCst);
+        assert_eq!(put(&off, &["a"], Origin::Direct, true).await.unwrap_err(), VoiceError::Disabled);
+        assert_eq!(off.commits.load(Ordering::SeqCst), 0);
+        assert_eq!(put(&off, &["a"], Origin::Mention, true).await.unwrap().queued.len(), 1);
         // 직접 들은 말로는, 또 고르는 사이 봇이 나갔으면 다시 데려오지 않는다.
         let gone = FakeHost::new(Some(CHANNEL), None);
         assert_eq!(put(&gone, &["a"], Origin::Direct, false).await.unwrap_err(), VoiceError::Cancelled);

@@ -2520,11 +2520,12 @@ pub(super) fn queue_room(
     user_id: u64,
     settings: &RemoteGuildSettings,
 ) -> Result<usize, QueueReject> {
-    let mine = player.upcoming.iter().filter(|item| item.requested_by_user_id == Some(user_id)).count();
+    let requested = || player.upcoming.iter().filter(|item| !item.returned);
+    let mine = requested().filter(|item| item.requested_by_user_id == Some(user_id)).count();
     let left = |limit: i32, used: usize| as_limit(limit).map_or(usize::MAX, |limit| (limit as usize).saturating_sub(used));
     let (user, guild) = (
         left(settings.max_queue_per_user, mine),
-        left(settings.max_queue_per_guild, player.upcoming.len()),
+        left(settings.max_queue_per_guild, requested().count()),
     );
     if user == 0 {
         return Err(QueueReject::UserFull(settings.max_queue_per_user));
@@ -15478,8 +15479,10 @@ pub(in crate::web) mod tests {
         assert_eq!(ask("가", &settings), Ok(()), "돌아온 곡과 같은 곡도 새로 신청할 수 있다");
         assert_eq!(ask("담은곡", &settings), Err(QueueReject::Duplicate));
         assert_eq!(ask("지금", &settings), Err(QueueReject::Duplicate));
-        let tight = RemoteGuildSettings { max_queue_per_user: 0, max_queue_per_guild: 1, ..settings };
+        let tight = RemoteGuildSettings { max_queue_per_user: 0, max_queue_per_guild: 1, ..settings.clone() };
         assert_eq!(ask("새곡", &tight), Err(QueueReject::GuildFull(1)));
+        assert_eq!(queue_room(&player, 7, &tight), Err(QueueReject::GuildFull(1)));
+        assert_eq!(queue_room(&player, 7, &settings), Ok(1), "여러 곡도 돌아온 곡은 세지 않는다");
     }
 
     #[test]

@@ -389,7 +389,7 @@ async fn a_year_means_first_released_that_year() {
     }
     tube.dates.insert(
         "topic".into(),
-        VideoDates { upload: Some(day(2026, 3, 2)), release: Some(day(2026, 3, 1)), release_year: Some(2026) },
+        VideoDates { upload: Some(day(2026, 3, 2)), release: Some(day(2026, 3, 1)), release_year: Some(2026), ..VideoDates::default() },
     );
     let (picked, notes) = run(&want("미쿠 2026 노래", 5), Ok(miku()), &around(), &tube).await;
     let mut got = ids(&picked);
@@ -542,10 +542,21 @@ async fn trending_comes_from_the_chart() {
     let mut asked = curated(&[]);
     asked.charts = vec!["지어낸 차트".into(), "한국 인기곡".into()];
     let tracks = (0..6).map(|n| song(&format!("c{n}"), &format!("차트곡{n} / 가수{n}"), &format!("가수{n}"), 0, 0).track).collect();
-    let tube = Tube { charts: HashMap::from([("한국 인기곡".to_string(), tracks)]), ..Tube::default() };
+    let mut tube = Tube { charts: HashMap::from([("한국 인기곡".to_string(), tracks)]), ..Tube::default() };
+    // 차트에 있어도 덜 들은 곡(c1)과 조회수를 모르는 곡(c2)은 넣지 않는다. 어제 나온 곡(c4)은 5만 회면 된다.
+    for (id, views, upload) in [("c0", 9_000_000, day(2024, 5, 1)), ("c1", 60_000, day(2024, 5, 1)), ("c3", 100_000, day(2024, 5, 1)), ("c4", 60_000, day(2026, 12, 25))] {
+        tube.dates.insert(id.into(), VideoDates { upload: Some(upload), views: Some(views), ..VideoDates::default() });
+    }
     let around = Around { charts: vec!["한국 인기곡".into()], ..around() };
-    let (picked, _) = run(&want("요즘 인기곡", 3), Ok(asked), &around, &tube).await;
-    assert_eq!(ids(&picked), ["c0", "c1", "c2"]);
+    let (picked, notes) = run(&want("요즘 인기곡", 3), Ok(asked.clone()), &around, &tube).await;
+    assert_eq!(ids(&picked), ["c0", "c3", "c4"]);
+    assert_eq!(notes.low, 1);
+    let Picked::Songs { songs, .. } = &picked else { unreachable!() };
+    assert_eq!((songs[0].views, songs[0].when.as_deref()), (Some(9_000_000), Some("2024년 게시")));
+    // 모자라면 모자란다고 말한다.
+    let (picked, _) = run(&want("요즘 인기곡", 5), Ok(asked), &around, &tube).await;
+    assert_eq!(ids(&picked), ["c0", "c3", "c4"]);
+    assert!(matches!(&picked, Picked::Songs { short: Some(short), .. } if short.contains("3곡뿐")), "{picked:?}");
 }
 
 #[tokio::test]

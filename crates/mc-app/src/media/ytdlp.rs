@@ -18,12 +18,13 @@ pub struct SearchHit {
     pub published: Option<i64>,
 }
 
-/// 영상 하나의 정확한 날짜. 공개일은 자동 생성 음원(「… - Topic」)에만 있다.
+/// 영상 하나의 정확한 날짜와 조회수. 공개일은 자동 생성 음원(「… - Topic」)에만 있다.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct VideoDates {
     pub upload: Option<chrono::NaiveDate>,
     pub release: Option<chrono::NaiveDate>,
     pub release_year: Option<i32>,
+    pub views: Option<u64>,
 }
 
 /// yt-dlp 에 줄 검색 대상. `sp` 는 유튜브 검색 화면이 쓰는 거르기 값이다(동영상만 + 조회수순·올해).
@@ -55,6 +56,7 @@ fn read_dates(value: &Value) -> Option<(String, VideoDates)> {
             upload: day("upload_date"),
             release: day("release_date"),
             release_year: value.get("release_year").and_then(Value::as_i64).and_then(|year| i32::try_from(year).ok()),
+            views: value.get("view_count").and_then(Value::as_u64),
         },
     ))
 }
@@ -1139,7 +1141,7 @@ impl YtDlp {
             "--no-warnings",
             "--skip-download",
             "--print",
-            "%(.{id,upload_date,release_date,release_year})j",
+            "%(.{id,upload_date,release_date,release_year,view_count})j",
             "--",
         ]
         .map(String::from)
@@ -1455,11 +1457,11 @@ mod tests {
     fn dates_are_read_as_given() {
         let day = |text: &str| chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d").unwrap();
         let (id, dates) = read_dates(&serde_json::json!({
-            "id": "abc", "upload_date": "20260302", "release_date": null, "release_year": 2026,
+            "id": "abc", "upload_date": "20260302", "release_date": null, "release_year": 2026, "view_count": 123456,
         }))
         .unwrap();
         assert_eq!(id, "abc");
-        assert_eq!(dates, VideoDates { upload: Some(day("2026-03-02")), release: None, release_year: Some(2026) });
+        assert_eq!(dates, VideoDates { upload: Some(day("2026-03-02")), release: None, release_year: Some(2026), views: Some(123456) });
         assert_eq!(read_dates(&serde_json::json!({ "id": "x" })).unwrap().1, VideoDates::default());
         assert!(read_dates(&serde_json::json!({ "upload_date": "20260302" })).is_none());
     }
