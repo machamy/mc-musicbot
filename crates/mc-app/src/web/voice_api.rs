@@ -174,6 +174,8 @@ pub struct PlayRequest {
     pub now: bool,
     /// 글로 쓴 요청(봇 멘션) — 잘못 들은 말이 아니니 적힌 곡명을 우선한다. 본문으로는 받지 않는다.
     pub typed: bool,
+    /// 「틀어줘」 없이 곡 이름만 불렀다 — 곡 이름이 맞고 찾은 영상과 맞을 때만 담는다. 본문으로는 받지 않는다.
+    pub bare: bool,
 }
 
 /// 요청이 들어온 길. 판정은 같고, 「기다리는 사이 바뀐 것」을 볼 때만 다르다
@@ -367,6 +369,7 @@ fn parse_request(body: &[u8]) -> Result<PlayRequest, VoiceError> {
         direct: false,
         now: false,
         typed: false,
+        bare: false,
     })
 }
 
@@ -684,8 +687,34 @@ impl VoicePolicy {
         Ok(id)
     }
 
+    /// 여러 곡 부탁의 자리와 속도 제한을 한 번에. 곡을 찾기 **전에** 부른다.
+    pub(super) fn begin(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        origin: Origin,
+        words: &str,
+        now: Instant,
+    ) -> Result<u64, VoiceError> {
+        let claim = self.claim_recent(guild_id, user_id, origin, words, now)?;
+        self.take_rate(guild_id, user_id, origin, now)
+            .inspect_err(|_| self.release_recent(guild_id, user_id, claim))?;
+        Ok(claim)
+    }
+
+    /// 여러 곡 부탁이 아니어서(곡 이름이었다) 같은 말을 한 곡 찾기로 다시 보낸다 — 자리와 속도 제한을 돌려준다.
+    pub(super) fn take_back(&self, guild_id: u64, user_id: u64, claim: u64) {
+        self.release_recent(guild_id, user_id, claim);
+        self.last_request.lock().unwrap().remove(&(guild_id, user_id));
+    }
+
+    /// 곡 이름이 아닌 잡담이었다 — 바로 뒤의 진짜 부탁이 속도 제한에 걸리지 않게 돌려준다.
+    pub(super) fn forgive(&self, guild_id: u64, user_id: u64) {
+        self.last_request.lock().unwrap().remove(&(guild_id, user_id));
+    }
+
     /// 담기에 실패했으면 자리를 돌려준다(다른 길이 다시 시도할 수 있게).
-    fn release_recent(&self, guild_id: u64, user_id: u64, claim: u64) {
+    pub(super) fn release_recent(&self, guild_id: u64, user_id: u64, claim: u64) {
         if let Some(claims) = self.recent.lock().unwrap().get_mut(&(guild_id, user_id)) {
             claims.retain(|entry| entry.id != claim);
         }
@@ -920,6 +949,8 @@ pub trait VoiceHost: Send + Sync {
     ) -> BoxFuture<'_, Result<Queued, VoiceError>>;
     /// 재생 맞추기·대기열 방송·알림. **기다리지 않는다** — 다운로드가 응답을 붙잡지 않게.
     fn after_enqueue(&self, guild_id: u64, user_id: u64, queued: &Queued);
+    /// 여러 곡을 담은 뒤처리 — 방송과 재생 맞추기를 한 번만 한다. 무엇을 담았는지는 부른 쪽이 목록으로 알린다.
+    fn after_many(&self, guild_id: u64);
 }
 
 /// 봇이 어디 있든 요청자 채널과 맞춰 본다. 다른 채널이면 거부, 없으면 합류할 채널.
@@ -1050,7 +1081,8 @@ pub async fn handle_request_live(
     // 다음 요청의 추론에 줄 흐름 — 담은 곡과 못 찾은 말만(권한·속도 제한 같은 거절은 곡 이야기가 아니다).
     match &result {
         Ok(queued) => host.note_request(guild_id, user_id, &request.query, Some(&queued.title)),
-        Err(VoiceError::NotFound(_)) => host.note_request(guild_id, user_id, &request.query, None),
+        // 곡 이름만 부른 말은 잡담이었을 수 있다 — 못 찾았으면 남기지 않는다.
+        Err(VoiceError::NotFound(_)) if !request.bare => host.note_request(guild_id, user_id, &request.query, None),
         Err(_) => {}
     }
     result
@@ -1194,6 +1226,116 @@ async fn admit(
     Ok(queued)
 }
 
+/// 한 번에 담을 곡들. 이미 찾아서 사람에게 보여 준(또는 고른) 바로 그 영상이다.
+pub struct Batch<'a> {
+    pub guild_id: u64,
+    pub user_id: u64,
+    pub channel: u64,
+    pub tracks: &'a [TrackRef],
+    pub origin: Origin,
+    /// 봇이 음성에 없으면 들어가도 되나. 곡을 고르는 사이 봇이 나갔으면 다시 끌고 오지 않는다.
+    pub may_join: bool,
+}
+
+/// 여러 곡 담기의 결과. 번호는 [`Batch::tracks`] 의 자리.
+#[derive(Debug, Default)]
+pub struct Many {
+    pub queued: Vec<(usize, Queued)>,
+    pub missed: Vec<(usize, VoiceError)>,
+}
+
+/// 여러 곡을 한 잠금 안에서 담는다 — 한 곡 담기([`admit`])와 같은 확인을 지난다. 곡마다 차단·길이·중복·한도를
+/// 보고, 못 담은 곡은 까닭과 함께 돌려준다. `Err` 면 아무것도 담지 않은 것이다.
+pub async fn admit_many(
+    policy: &VoicePolicy,
+    host: &dyn VoiceHost,
+    legacy: &[u64],
+    batch: Batch<'_>,
+    live: &(dyn Fn() -> bool + Send + Sync),
+) -> Result<Many, VoiceError> {
+    let Batch { guild_id, user_id, channel, tracks, origin, may_join } = batch;
+    let request = PlayRequest {
+        guild_id,
+        user_id,
+        voice_channel_id: channel,
+        query: String::new(),
+        request_id: String::new(),
+        ts: 0,
+        transcript: None,
+        title_alt: None,
+        title_weak: None,
+        deadline: None,
+        can_ask: false,
+        exact: true,
+        direct: true,
+        now: false,
+        typed: false,
+        bare: false,
+    };
+    // 까닭을 사람에게 말할 수 있는 확인은 여기서. 잠금 안에서는 「그사이 바뀌었다」로만 답한다.
+    let fresh = host.fresh_legacy(guild_id);
+    still_wanted(host, fresh.as_deref().unwrap_or(legacy), &request, origin)?;
+    host.check_access(guild_id, user_id)?;
+    if host.requester_channel(guild_id, user_id) != Some(channel) {
+        return Err(VoiceError::NotInVoice);
+    }
+    if plan_join(host.bot_channel(guild_id).await, channel)?.is_some() && !may_join {
+        return Err(VoiceError::Cancelled);
+    }
+    let mut many = Many::default();
+    let mut wanted: Vec<usize> = Vec::new();
+    for (place, track) in tracks.iter().enumerate() {
+        match host.precheck(guild_id, user_id, track, false).await {
+            Ok(()) => wanted.push(place),
+            Err(full @ VoiceError::QueueFull(_)) => {
+                // 꽉 찼으면 뒤의 곡도 못 담는다 — 곡마다 물어 기록을 채우지 않는다.
+                many.missed.extend((place..tracks.len()).map(|place| (place, full.clone())));
+                break;
+            }
+            Err(error) => many.missed.push((place, error)),
+        }
+    }
+    if wanted.is_empty() {
+        return Ok(many);
+    }
+    let lock = policy.guild_lock(guild_id);
+    let held = lock.lock().await;
+    recheck(host, legacy, &request, origin, live, false).await?;
+    let join = plan_join(host.bot_channel(guild_id).await, channel)?;
+    if join.is_some() && !may_join {
+        return Err(VoiceError::Cancelled);
+    }
+    if let Some(channel) = join {
+        host.join(guild_id, channel).await?;
+    }
+    if let Err(error) = recheck(host, legacy, &request, origin, live, true).await {
+        if join.is_some() {
+            host.leave(guild_id).await;
+        }
+        return Err(error);
+    }
+    let mut left = wanted.into_iter();
+    while let Some(place) = left.next() {
+        match host.enqueue(guild_id, user_id, tracks[place].clone(), false).await {
+            Ok(queued) => many.queued.push((place, queued)),
+            Err(full @ VoiceError::QueueFull(_)) => {
+                many.missed.push((place, full.clone()));
+                many.missed.extend(left.by_ref().map(|place| (place, full.clone())));
+            }
+            Err(error) => many.missed.push((place, error)),
+        }
+    }
+    if many.queued.is_empty() {
+        if join.is_some() {
+            host.leave(guild_id).await;
+        }
+        return Ok(many);
+    }
+    drop(held);
+    host.after_many(guild_id);
+    Ok(many)
+}
+
 /// 담기 한도 판정. 「바로」면 이미 대기열에 있는 곡도 된다 — 새로 담지 않고 그 항목을 올린다.
 fn admission(
     track: &TrackRef,
@@ -1251,7 +1393,7 @@ pub fn handle_config(
 }
 
 /// 대기열 판정 결과를 음성 API 오류로.
-fn queue_error(reject: super::remote::QueueReject) -> VoiceError {
+pub(super) fn queue_error(reject: super::remote::QueueReject) -> VoiceError {
     use super::remote::QueueReject;
     match reject {
         QueueReject::Duplicate => VoiceError::Duplicate,
@@ -1621,6 +1763,7 @@ impl VoiceHost for AppVoiceHost {
                 deadline: request.deadline,
                 exact: request.exact,
                 typed: request.typed,
+                bare: request.bare,
                 quiet: request.direct,
                 trace_id: request.direct.then(|| request.request_id.clone()),
             };
@@ -1821,6 +1964,14 @@ impl VoiceHost for AppVoiceHost {
             }
             // 곡을 받는 동안(최대 수 분) 걸릴 수 있다. 응답은 이미 나갔다.
             app.coordinator.sync_guild(&app, guild_id).await;
+        });
+    }
+
+    fn after_many(&self, guild_id: u64) {
+        let state = self.state.clone();
+        tokio::spawn(async move {
+            super::remote::broadcast_queue(&state, guild_id).await;
+            state.app.coordinator.sync_guild(&state.app, guild_id).await;
         });
     }
 }
@@ -2152,6 +2303,10 @@ mod tests {
         no_cut: Option<String>,
         /// 추론에 줄 흐름으로 넘어온 것 — (사람, 들은 말, 담은 곡).
         noted: Mutex<Vec<(u64, String, Option<String>)>>,
+        /// 이만큼 담으면 대기열이 찬다.
+        room: usize,
+        /// 이 id 의 곡은 이미 대기열에 있다.
+        known: Vec<&'static str>,
     }
 
     impl FakeHost {
@@ -2175,6 +2330,8 @@ mod tests {
                 fresh: Mutex::new(None),
                 no_cut: None,
                 noted: Mutex::new(Vec::new()),
+                room: usize::MAX,
+                known: Vec::new(),
             }
         }
     }
@@ -2262,10 +2419,15 @@ mod tests {
             &'a self,
             _: u64,
             _: u64,
-            _: &'a TrackRef,
+            track: &'a TrackRef,
             _: bool,
         ) -> BoxFuture<'a, Result<(), VoiceError>> {
-            Box::pin(async { Ok(()) })
+            Box::pin(async move {
+                if self.known.contains(&track.content_id.as_str()) {
+                    return Err(VoiceError::Duplicate);
+                }
+                Ok(())
+            })
         }
         fn join(&self, _: u64, channel_id: u64) -> BoxFuture<'_, Result<(), VoiceError>> {
             Box::pin(async move {
@@ -2301,6 +2463,9 @@ mod tests {
                 if let Some(error) = &self.enqueue_fails {
                     return Err(error.clone());
                 }
+                if self.commits.load(Ordering::SeqCst) >= self.room {
+                    return Err(VoiceError::QueueFull("꽉 찼어요.".into()));
+                }
                 self.commits.fetch_add(1, Ordering::SeqCst);
                 *self.last_join.lock().unwrap() = Some(*self.bot.lock().unwrap());
                 Ok(Queued {
@@ -2318,6 +2483,80 @@ mod tests {
         fn after_enqueue(&self, _: u64, _: u64, _: &Queued) {
             self.after.fetch_add(1, Ordering::SeqCst);
         }
+        fn after_many(&self, _: u64) {
+            self.after.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    async fn put(host: &FakeHost, ids: &[&str], origin: Origin, may_join: bool) -> Result<Many, VoiceError> {
+        let tracks: Vec<TrackRef> = ids.iter().map(|id| track(id, Some(200.0))).collect();
+        let batch = Batch { guild_id: GUILD, user_id: USER, channel: CHANNEL, tracks: &tracks, origin, may_join };
+        admit_many(&VoicePolicy::default(), host, &[USER], batch, &|| true).await
+    }
+
+    fn places<T>(list: &[(usize, T)]) -> Vec<usize> {
+        list.iter().map(|(place, _)| *place).collect()
+    }
+
+    /// 여러 곡 — 담을 수 있는 것만 담고 나머지는 까닭을 돌려준다. 합류와 뒤처리는 한 번씩.
+    #[tokio::test]
+    async fn many_songs_at_once() {
+        let mut host = FakeHost::new(Some(CHANNEL), None);
+        host.known = vec!["b"];
+        host.room = 2;
+        let many = put(&host, &["a", "b", "c", "d", "e"], Origin::Mention, true).await.unwrap();
+        assert_eq!((places(&many.queued), places(&many.missed)), (vec![0, 2], vec![1, 3, 4]));
+        assert_eq!(many.missed[0].1, VoiceError::Duplicate);
+        assert!(many.missed[1..].iter().all(|(_, why)| matches!(why, VoiceError::QueueFull(_))));
+        assert_eq!((host.joins.load(Ordering::SeqCst), host.after.load(Ordering::SeqCst)), (1, 1));
+        assert_eq!(host.leaves.load(Ordering::SeqCst), 0);
+    }
+
+    /// 담기 직전에 다시 본다 — 권한·채널이 바뀌었으면 한 곡도 담지 않고, 빈손이면 들어간 채널에서 나온다.
+    #[tokio::test]
+    async fn many_songs_are_checked_again() {
+        let away = FakeHost::new(None, Some(CHANNEL));
+        assert_eq!(put(&away, &["a"], Origin::Mention, true).await.unwrap_err(), VoiceError::NotInVoice);
+        let elsewhere = FakeHost::new(Some(CHANNEL), Some(CHANNEL + 1));
+        assert_eq!(put(&elsewhere, &["a"], Origin::Mention, true).await.unwrap_err(), VoiceError::OtherChannel);
+        let revoked = FakeHost::new(Some(CHANNEL), Some(CHANNEL));
+        revoked.revoked.store(true, Ordering::SeqCst);
+        assert_eq!(put(&revoked, &["a"], Origin::Mention, true).await.unwrap_err(), VoiceError::NotAllowed);
+        // 직접 들은 말로는, 또 고르는 사이 봇이 나갔으면 다시 데려오지 않는다.
+        let gone = FakeHost::new(Some(CHANNEL), None);
+        assert_eq!(put(&gone, &["a"], Origin::Direct, false).await.unwrap_err(), VoiceError::Cancelled);
+        assert_eq!(gone.joins.load(Ordering::SeqCst), 0);
+        for host in [&away, &elsewhere, &revoked, &gone] {
+            assert_eq!(host.commits.load(Ordering::SeqCst), 0);
+        }
+        let left = FakeHost::new(Some(CHANNEL), None);
+        *left.during_join.lock().unwrap() = DuringSearch::RequesterLeaves;
+        assert_eq!(put(&left, &["a"], Origin::Mention, true).await.unwrap_err(), VoiceError::Cancelled);
+        let mut full = FakeHost::new(Some(CHANNEL), None);
+        full.room = 0;
+        assert!(put(&full, &["a", "b"], Origin::Mention, true).await.unwrap().queued.is_empty());
+        for host in [&left, &full] {
+            assert_eq!((host.joins.load(Ordering::SeqCst), host.leaves.load(Ordering::SeqCst)), (1, 1));
+            assert_eq!(host.after.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    /// 곡 이름이어서 한 곡 찾기로 넘길 때는 같은 말이 「방금 받은 요청」에 걸리지 않는다.
+    #[test]
+    fn a_title_goes_back_to_the_single_song_path() {
+        let policy = VoicePolicy::default();
+        let now = Instant::now();
+        let begin = || policy.begin(GUILD, USER, Origin::Mention, "별 다섯 개", now);
+        let claim = begin().unwrap();
+        assert_eq!(begin().unwrap_err(), VoiceError::RecentDuplicate);
+        policy.take_back(GUILD, USER, claim);
+        assert!(begin().is_ok());
+        // 속도 제한에 걸리면 자리도 남지 않는다.
+        assert!(matches!(
+            policy.begin(GUILD, USER, Origin::Mention, "다른 말", now),
+            Err(VoiceError::RateLimited { .. })
+        ));
+        assert!(policy.claim_recent(GUILD, USER, Origin::Mention, "다른 말", now).is_ok());
     }
 
     /// 시험마다 자기 허용 목록 파일을 쓴다.
@@ -2942,6 +3181,7 @@ mod tests {
             direct: true,
             now: false,
             typed: false,
+            bare: false,
         };
         let legacy = legacy_users_in(&path, GUILD);
         assert!(
@@ -3128,6 +3368,7 @@ mod tests {
             direct: true,
             now: false,
             typed: false,
+            bare: false,
         }
     }
 
@@ -3148,6 +3389,7 @@ mod tests {
                 direct: false,
         now: false,
                 typed: false,
+                bare: false,
                 ..direct_request("아이유 밤편지", "j1")
             };
             let result =
@@ -3236,6 +3478,7 @@ mod tests {
             direct: false,
         now: false,
             typed: false,
+            bare: false,
             can_ask: true,
             ..direct_request("애매한 곡", "a1")
         };
@@ -3356,6 +3599,7 @@ mod tests {
                 exact: false,
                 direct: origin == Origin::Direct,
                 typed: false,
+                bare: false,
                 now: false,
             };
             let result =
@@ -3385,6 +3629,7 @@ mod tests {
             direct: false,
         now: false,
             typed: false,
+            bare: false,
         };
         let host = FakeHost::new(Some(CHANNEL), None);
         let direct = handle_request(
@@ -3462,6 +3707,9 @@ mod tests {
             }
             fn after_enqueue(&self, g: u64, u: u64, q: &Queued) {
                 self.0.after_enqueue(g, u, q)
+            }
+            fn after_many(&self, g: u64) {
+                self.0.after_many(g)
             }
         }
         let gate = gate("disabled", &allow_me());

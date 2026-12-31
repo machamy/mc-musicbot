@@ -115,7 +115,7 @@ fn panel_text(listen: bool, reply: bool, global: bool, live: Live) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[test]
@@ -129,14 +129,14 @@ mod tests {
         assert!(!panel_text(false, true, false, Live::Off).contains("봇 주인이"));
     }
 
-    const GUILD: u64 = 70;
-    const PERSON: u64 = 5;
-    const OWNER: u64 = 99;
+    pub const GUILD: u64 = 70;
+    pub const PERSON: u64 = 5;
+    pub const OWNER: u64 = 99;
     const MANAGER_ROLE: u64 = 71;
-    const CHANNEL: u64 = 72;
+    pub const CHANNEL: u64 = 72;
 
     /// 진짜 상태에 승인된 서버 하나와 「관리」 역할 하나. `cached` 는 캐시가 아는 그 사람의 역할이다.
-    fn hub(cached: &[u64]) -> (Hub, std::path::PathBuf) {
+    pub fn hub(cached: &[u64]) -> (Hub, std::path::PathBuf) {
         let (state, root) = crate::web::remote::tests::test_web_state();
         let role = |id: u64, permissions: &str| {
             json!({ "id": id.to_string(), "name": "역할", "color": 0, "colors": { "primary_color": 0 }, "hoist": false, "managed": false,
@@ -168,7 +168,7 @@ mod tests {
         (Hub::new(state, mpsc::channel(1).0), root)
     }
 
-    fn done(hub: Hub, root: std::path::PathBuf) {
+    pub fn done(hub: Hub, root: std::path::PathBuf) {
         drop(hub);
         let _ = std::fs::remove_dir_all(root);
     }

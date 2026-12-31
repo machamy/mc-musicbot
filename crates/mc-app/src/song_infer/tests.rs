@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-fn hit(id: &str, title: &str, channel: &str, secs: f64, views: u64, verified: bool) -> SearchHit {
+pub(super) fn hit(id: &str, title: &str, channel: &str, secs: f64, views: u64, verified: bool) -> SearchHit {
     SearchHit {
         track: TrackRef {
             provider: ProviderKind::YouTube,
@@ -19,6 +19,7 @@ fn hit(id: &str, title: &str, channel: &str, secs: f64, views: u64, verified: bo
         },
         views: Some(views),
         verified,
+        published: None,
     }
 }
 
@@ -288,6 +289,7 @@ struct FakeBrain {
     guesses: Vec<Guess>,
     guess_delay: Duration,
     guessed: AtomicUsize,
+    choose_fails: bool,
 }
 
 impl FakeBrain {
@@ -303,6 +305,7 @@ impl FakeBrain {
             guesses: Vec::new(),
             guess_delay: Duration::ZERO,
             guessed: AtomicUsize::new(0),
+            choose_fails: false,
         }
     }
 
@@ -351,6 +354,9 @@ impl SongBrain for FakeBrain {
         Box::pin(async move {
             self.chooses.fetch_add(1, Ordering::SeqCst);
             *self.seen_candidates.lock().unwrap() = candidates.to_vec();
+            if self.choose_fails {
+                return Err("HTTP 529".into());
+            }
             let pick = (self.pick >= 1 && (self.pick as usize) <= candidates.len())
                 .then(|| self.pick as usize - 1);
             Ok((
@@ -2886,5 +2892,160 @@ async fn a_written_title_beats_a_song_that_only_sounds_alike() {
             let expected = if typed { "written" } else { "alike" };
             assert_eq!(picked_id(&report).map(|p| p.0), Some(expected), "{case}, typed={typed}: {:?}", report.outcome);
         }
+    }
+}
+
+// ───────────── 「틀어줘」 없이 곡 이름만 부른 말 ─────────────
+
+fn bare(query: &str, typed: bool) -> SongAsk {
+    SongAsk { bare: true, typed, ..ask(query, query) }
+}
+
+#[tokio::test]
+async fn a_bare_title_is_queued() {
+    for typed in [true, false] {
+        let plan = song_plan("僕のこと", "Mrs. GREEN APPLE", &["僕のこと"], Confidence::High);
+        let (infer, _) = infer_with(FakeBrain::new(plan));
+        let search = FakeSearch::with(&[("僕のこと", boku_hits())]);
+        let report = infer.infer(&bare("보쿠노코토", typed), &search).await;
+        assert_eq!(picked_id(&report).map(|p| p.0), Some("bk1"), "typed={typed}: {:?}", report.outcome);
+    }
+}
+
+/// AI 가 곡 이름이 아니라고 하면 같은 제목의 영상이 있어도, 서버 기록에 비슷한 곡이 있어도 담지 않는다.
+#[tokio::test]
+async fn bare_chatter_is_not_queued() {
+    for typed in [true, false] {
+        let mut plan = song_plan("", "", &[], Confidence::Low);
+        plan.kind = PlanKind::NotSong;
+        let (infer, brain) = infer_with(FakeBrain::new(plan));
+        let said = "오늘 날씨 좋다";
+        let same = hit("w1", "오늘 날씨 좋다 (Official MV)", "가수", 200.0, 9_000_000, true);
+        let mut request = bare(said, typed);
+        request.listen(&[same.track.clone()]);
+        let report = infer.infer(&request, &FakeSearch::with(&[(said, vec![same])])).await;
+        assert!(matches!(report.outcome, Outcome::NoMatch { .. }), "typed={typed}: {:?}", report.outcome);
+        assert_eq!(brain.guessed.load(Ordering::SeqCst), 0, "소리로 다시 찾지 않는다");
+    }
+}
+
+/// 찾은 영상의 제목이 그 이름이 아니면 AI 가 골랐어도 담지 않는다. 「틀어줘」를 붙인 말은 전처럼 고른 곡을 담는다.
+#[tokio::test]
+async fn a_bare_title_must_match_the_video() {
+    let other = hit("x1", "Some Band - Unrelated Song (Official MV)", "Some Band", 200.0, 9_000_000, true);
+    for (request, queued) in [(bare("밤편지", false), false), (bare("밤편지", true), false), (ask("밤편지", "밤편지 틀어줘"), true)] {
+        let (infer, _) = infer_with(FakeBrain::new(song_plan("밤편지", "아이유", &["밤편지 아이유"], Confidence::Medium)));
+        let search = FakeSearch::with(&[("밤편지 아이유", vec![other.clone()])]);
+        let report = infer.infer(&request, &search).await;
+        assert_eq!(picked_id(&report).is_some(), queued, "{:?}", report.outcome);
+    }
+}
+
+/// AI 가 잡담을 곡으로 잘못 보아도 음성은 거른다 — 소리가 딴판인 곡, 제목만 같은 방송 영상.
+#[tokio::test]
+async fn bare_chatter_mistaken_for_a_song_is_dropped() {
+    let badapple = hit("ba", "Bad Apple!! feat. nomico (Official MV)", "Alstroemeria Records", 200.0, 9_000_000, true);
+    let show = hit("tv", "오늘 뭐 먹지 하이라이트", "Olive", 600.0, 3_000_000, true);
+    for (said, title, video) in [("나 지금 나가", "Bad Apple!!", badapple), ("오늘 뭐 먹지", "오늘 뭐 먹지", show)] {
+        let (infer, _) = infer_with(FakeBrain::new(song_plan(title, "", &[title], Confidence::Medium)));
+        let search = FakeSearch::with(&[(title, vec![video.clone()]), (said, vec![video])]);
+        let report = infer.infer(&bare(said, false), &search).await;
+        assert!(matches!(report.outcome, Outcome::NoMatch { .. }), "{said}: {:?}", report.outcome);
+    }
+}
+
+/// 계획은 섰는데 고르기 호출이 실패하면 — 들은 말은 담지 않고, 적은 이름은 글자가 맞으면 담는다.
+#[tokio::test]
+async fn a_bare_spoken_title_needs_the_whole_answer() {
+    for typed in [false, true] {
+        let mut brain = FakeBrain::new(song_plan("밤편지", "아이유", &["밤편지"], Confidence::Low));
+        brain.choose_fails = true;
+        let (infer, brain) = infer_with(brain);
+        let report = infer.infer(&bare("밤편지", typed), &FakeSearch::with(&[("밤편지", bampyeonji_hits())])).await;
+        assert!(typed || brain.chooses.load(Ordering::SeqCst) == 1);
+        assert_eq!(picked_id(&report).is_some(), typed, "typed={typed}: {:?}", report.outcome);
+    }
+}
+
+/// 가수나 분위기만 부른 것은 추천 한 곡. 그런 말이 아닌데 추천이라고 하면 믿지 않는다.
+#[tokio::test]
+async fn bare_ranges_are_one_song() {
+    for (said, singer, queued) in [("신나는 노래", "", true), ("아이유 노래", "", true), ("아이유", "아이유", true), ("나 지금 심심한데", "", false)] {
+        let mut plan = sung(singer, song_plan("밤편지", "아이유", &["아이유 밤편지"], Confidence::High));
+        plan.kind = PlanKind::Recommend;
+        let (infer, _) = infer_with(FakeBrain::new(plan));
+        let search = FakeSearch::with(&[("아이유 밤편지", bampyeonji_hits())]);
+        let report = infer.infer(&bare(said, false), &search).await;
+        assert_eq!(picked_id(&report).is_some(), queued, "{said}: {:?}", report.outcome);
+    }
+}
+
+/// AI 가 실패했거나 꺼졌으면 글로 적은 이름과 맞는 노래만. 음성은 담지 않는다.
+#[tokio::test]
+async fn bare_titles_without_the_model_need_the_written_name() {
+    let search = FakeSearch::with(&[("아이유 밤편지", bampyeonji_hits()), ("내일 비 온대", bampyeonji_hits())]);
+    for (said, typed, queued) in [("아이유 밤편지", true, true), ("아이유 밤편지", false, false), ("내일 비 온대", true, false)] {
+        let (infer, _) = infer_with(FakeBrain::failing());
+        let report = infer.infer(&bare(said, typed), &search).await;
+        assert_eq!(picked_id(&report).map(|p| p.0), queued.then_some("bp1"), "{said}, typed={typed}: {:?}", report.outcome);
+        let plain = bare(said, typed).named_plainly(&search, Instant::now() + Duration::from_secs(5)).await;
+        assert_eq!(plain.map(|track| track.content_id), queued.then(|| "bp1".to_string()), "{said}, typed={typed}");
+    }
+}
+
+#[test]
+fn only_bare_requests_may_be_judged_not_a_song() {
+    let kinds = |ask: &SongAsk| build_plan_request(ask)["output_config"]["format"]["schema"]["properties"]["kind"]["enum"].clone();
+    assert_eq!(kinds(&bare("멜트", true)), json!(["song", "recommend", "none"]));
+    assert_eq!(kinds(&ask("멜트", "멜트 틀어줘")), json!(["song", "recommend", "unclear"]));
+    assert!(build_plan_request(&bare("멜트", false)).to_string().contains("no request verb"));
+    assert!(!build_plan_request(&ask("멜트", "멜트 틀어줘")).to_string().contains("no request verb"));
+}
+
+/// 실제 유튜브로 곡 이름만 부르기. Claude 자리에는 정해 둔 답을 넣는다.
+#[tokio::test]
+#[ignore]
+async fn live_bare_titles() {
+    let ytdlp = crate::media::ytdlp::YtDlp {
+        exe: std::env::var("YTDLP").unwrap_or_else(|_| "yt-dlp".into()),
+        browser_profile: String::new(),
+        cookie_file: None,
+        retry_rounds: 1,
+    };
+    let plan = |title: &str, by: &str| song_plan(title, by, &[format!("{title} {by}").trim()], Confidence::Medium);
+    let cases = [
+        // (한 말, 글인가, Claude 답 — 없으면 꺼진 서버)
+        ("보쿠노코토", false, Some(plan("僕のこと", "Mrs. GREEN APPLE"))),
+        ("리제 멜트", true, Some(sung("아카네 리제", song_plan("メルト", "supercell", &["아카네 리제 メルト"], Confidence::Medium)))),
+        ("리제 멜트", true, None),
+        ("아이유 밤편지", true, None),
+        ("너는 나의 봄이다", false, Some(plan("너는 나의 봄이다", "성시경"))),
+        // 잡담을 Claude 가 곡이라고 잘못 본 경우.
+        ("오늘 뭐 먹지", false, Some(plan("오늘 뭐 먹지", ""))),
+        ("나 지금 나가", false, Some(plan("Bad Apple!!", ""))),
+        ("내일 몇 시에 모여", true, None),
+    ];
+    let runs = cases.iter().map(|(said, typed, plan)| {
+        let ytdlp = &ytdlp;
+        async move {
+            let ask = bare(said, *typed);
+            let track = match plan {
+                Some(plan) => match infer_with(FakeBrain::new(plan.clone())).0.infer(&ask, ytdlp).await.outcome {
+                    Outcome::Picked { track, .. } => Some(track),
+                    other => {
+                        println!("{said}: {other:?}");
+                        None
+                    }
+                },
+                None => ask.named_plainly(ytdlp, Instant::now() + Duration::from_secs(20)).await,
+            };
+            // 잡담은 하나도 담기지 않는다.
+            let chatter = ["오늘 뭐 먹지", "나 지금 나가", "내일 몇 시에 모여"].contains(said);
+            assert!(!chatter || track.is_none(), "{said}: {track:?}");
+            format!("{said} (글={typed}, AI={}) → {:?}", plan.is_some(), track.map(|t| (t.display_title().to_string(), t.artist, t.content_id)))
+        }
+    });
+    for line in futures_util::future::join_all(runs).await {
+        println!("{line}");
     }
 }

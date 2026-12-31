@@ -577,6 +577,32 @@ impl PlayerManager {
         Ok(state)
     }
 
+    /// 아직 틀지 않은 항목들만 뺀다 — 「방금 담은 곡 빼기」. 지금 나오는 곡과 이미 튼 곡은 건드리지 않는다.
+    /// 뺀 항목을 돌려준다.
+    pub async fn remove_waiting(&self, guild_id: u64, item_ids: &[String]) -> Vec<QueueItem> {
+        let _g = self.gate.lock().await;
+        let eff = self.effective_settings(guild_id);
+        let mut state =
+            self.db
+                .load_guild_state(guild_id, eff.effective_volume, eff.autoplay_default);
+        let (removed, kept): (Vec<QueueItem>, Vec<QueueItem>) =
+            state.upcoming.drain(..).partition(|item| item_ids.contains(&item.id));
+        state.upcoming = kept;
+        if removed.is_empty() {
+            return removed;
+        }
+        for item in &removed {
+            let _ = self.remote.clear_item_runtime(&item.id);
+        }
+        self.db.save_guild_state(&state);
+        self.note_queue_len(&state);
+        self.log.info(
+            "Queue",
+            &format!("Removed {} songs of one request for guild {guild_id}.", removed.len()),
+        );
+        removed
+    }
+
     /// 특정 QueueItem 을 id 로 취소한다. 대기열에 있으면 제거, 현재 재생 중이면 끈다.
     /// **넘기기와 다르다** — 전체 반복이어도 취소한 곡은 대기열로 돌아오지 않는다.
     /// (✖ 취소 버튼 전용 — 순번 대신 id 로 찾으므로 그 사이 큐가 바뀌어도 정확히 그 곡만 취소.)
@@ -1742,6 +1768,22 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(queue_ids(&second), vec!["c"]);
+        cleanup(player, remote, root);
+    }
+
+    /// 「방금 담은 곡 빼기」 — 나오는 곡과 남의 곡은 그대로다.
+    #[tokio::test]
+    async fn remove_waiting_spares_the_current_song() {
+        let (player, remote, root) = temp_player("remove-waiting");
+        for id in ["a", "b", "c", "d"] {
+            player.enqueue(80, user_item(id, 1), false).await;
+        }
+        let ids: Vec<String> = ["a", "b", "d", "없음"].map(String::from).to_vec();
+        let removed = player.remove_waiting(80, &ids).await;
+        assert_eq!(removed.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(), vec!["b", "d"]);
+        let state = player.get_state(80).await;
+        assert_eq!((current_id(&state), queue_ids(&state)), ("a", vec!["c"]));
+        assert!(player.remove_waiting(80, &ids).await.is_empty());
         cleanup(player, remote, root);
     }
 

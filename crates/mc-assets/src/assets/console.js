@@ -5194,8 +5194,8 @@ const VREQ_FILTERS = [
   { value: 'skipped', label: '⏭ 넘김' },
   { value: 'near', label: '👂 안 잡힘' },
 ];
-const VREQ_INTENT = { play: '곡 담기', play_now: '바로 틀기', skip: '넘기기', stop: '멈추기', pause: '일시정지', resume: '이어 틀기', volume: '볼륨', now_playing: '지금 곡 묻기', next_up: '다음 곡 묻기', ask_title: '곡명 없이 부름', not_command: '명령 아님' };
-const VREQ_PLAN_KIND = { song: '곡을 말함', recommend: '추천 요청', unclear: '무엇인지 모름' };
+const VREQ_INTENT = { play: '곡 담기', title_only: '곡 이름만 말함', play_now: '바로 틀기', skip: '넘기기', stop: '멈추기', pause: '일시정지', resume: '이어 틀기', volume: '볼륨', now_playing: '지금 곡 묻기', next_up: '다음 곡 묻기', ask_title: '곡명 없이 부름', recommend: '여러 곡 추천', pick_many: '여러 곡 담기', list_answer: '목록에 대답', not_command: '명령 아님' };
+const VREQ_PLAN_KIND = { song: '곡을 말함', recommend: '추천 요청', unclear: '무엇인지 모름', none: '곡 이름 아님' };
 const VREQ_CONF = { high: '확신 높음', medium: '확신 보통', low: '확신 낮음' };
 
 function sectionVoiceRequests() {
@@ -5410,6 +5410,14 @@ function vreqStep(icon, title, value, detail) {
 function vreqAiSteps(ai) {
   if (ai.mode === 'plain') return [vreqStep('🔍', 'AI 곡 추론', '꺼짐', '받아쓴 말 그대로 검색했어요')];
   if (ai.mode === 'budget') return [vreqStep('🔍', 'AI 곡 추론', '오늘 상한', '받아쓴 말 그대로 검색했어요')];
+  if (ai.mode === 'many') {
+    return [
+      vreqStep('📋', '여러 곡 고르기', `후보 ${ai.found}곡 → ${ai.kept}곡`,
+        [ai.low ? `조회수가 낮아 뺀 곡 ${ai.low}` : '', ai.unproven ? `나온 때를 확인하지 못해 뺀 곡 ${ai.unproven}` : ''].filter(Boolean).join(' · ') || null),
+      vreqStep('⏱', '걸린 시간', vreqSecs(ai.elapsedMs),
+        [ai.finds ? `유튜브 ${ai.finds}번` : '', ai.calls ? `Claude ${ai.calls}회` : '', ai.costUsd ? `$${Number(ai.costUsd).toFixed(5)}` : ''].filter(Boolean).join(' · ')),
+    ];
+  }
   if (ai.mode !== 'ai') return [];
   const out = [];
   const stages = (ai.stages || []).map(([name, ms]) => `${name} ${vreqSecs(ms)}`).join(' → ');
@@ -5476,6 +5484,13 @@ function voiceReply(entry) {
     return h('div', null,
       h('p', { class: 'vreq__lead' }, result.kind === 'answer' ? '💬 알려 줬어요' : result.now ? '⏯ 바로 틀었어요' : result.kind === 'queued' ? '🎵 담았어요' : '⏭ 넘겼어요'),
       h('div', { class: 'vreq__card' }, thumb, h('div', { class: 'vreq__cardtext' }, title, h('span', { class: 'vreq__sub' }, sub))));
+  }
+  if (result.kind === 'listed') {
+    return h('div', null, h('p', { class: 'vreq__lead' }, '🎶 추천 목록을 보여 줬어요'), h('p', { class: 'vreq__why' }, `${result.count}곡 · 확인하면 담아요`));
+  }
+  if (result.kind === 'queued_many') {
+    return h('div', null, h('p', { class: 'vreq__lead' }, `🎵 ${result.count}곡 담았어요`),
+      result.missed ? h('p', { class: 'vreq__why' }, `${result.missed}곡은 담지 못했어요`) : null);
   }
   if (result.kind === 'not_found') {
     return h('div', null, h('p', { class: 'vreq__lead' }, '🔎 못 찾았어요'), h('p', { class: 'vreq__why' }, result.why || ''));

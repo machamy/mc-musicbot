@@ -14,6 +14,49 @@ pub struct SearchHit {
     pub views: Option<u64>,
     /// 유튜브 인증 채널(✓).
     pub verified: bool,
+    /// 게시 시각(유닉스 초) — 검색 화면의 「7개월 전」을 되돌린 **어림값**이다. 날짜를 물은 검색에만 있다.
+    pub published: Option<i64>,
+}
+
+/// 영상 하나의 정확한 날짜. 공개일은 자동 생성 음원(「… - Topic」)에만 있다.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VideoDates {
+    pub upload: Option<chrono::NaiveDate>,
+    pub release: Option<chrono::NaiveDate>,
+    pub release_year: Option<i32>,
+}
+
+/// yt-dlp 에 줄 검색 대상. `sp` 는 유튜브 검색 화면이 쓰는 거르기 값이다(동영상만 + 조회수순·올해).
+fn search_target(query: &str, count: usize, by_views: bool, this_year: bool) -> String {
+    let filter = match (by_views, this_year) {
+        (false, false) => return format!("ytsearch{count}:{query}"),
+        (true, false) => "CAMSAhAB",
+        (false, true) => "EgQIBRAB",
+        (true, true) => "CAMSBAgFEAE%3D",
+    };
+    let query: String = query
+        .bytes()
+        .map(|byte| match byte {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' => (byte as char).to_string(),
+            _ => format!("%{byte:02X}"),
+        })
+        .collect();
+    format!("https://www.youtube.com/results?search_query={query}&sp={filter}")
+}
+
+fn read_dates(value: &Value) -> Option<(String, VideoDates)> {
+    let day = |key: &str| {
+        let text = value.get(key)?.as_str()?;
+        chrono::NaiveDate::parse_from_str(text, "%Y%m%d").ok()
+    };
+    Some((
+        value.get("id")?.as_str()?.to_string(),
+        VideoDates {
+            upload: day("upload_date"),
+            release: day("release_date"),
+            release_year: value.get("release_year").and_then(Value::as_i64).and_then(|year| i32::try_from(year).ok()),
+        },
+    ))
 }
 
 #[derive(Clone)]
@@ -1044,34 +1087,94 @@ impl YtDlp {
     /// 유튜브 검색 — 곡과 함께 조회수·채널 인증 여부를 준다. 음성 곡 요청이 「원곡 우선」으로
     /// 고를 때 쓴다(`song_infer::rank`). flat 검색 결과에 이미 들어 있어서 추가 비용이 없다.
     pub async fn search_hits(&self, query: &str, count: usize) -> Vec<SearchHit> {
-        let args: Vec<String> = vec![
-            "--flat-playlist".into(),
-            "--dump-single-json".into(),
-            "--no-warnings".into(),
-            "--".into(),
-            format!("ytsearch{count}:{query}"),
+        self.hits(&["--flat-playlist"], &format!("ytsearch{count}:{query}")).await
+    }
+
+    /// [`Self::search_hits`] + 어림 게시일. `by_views` 면 조회수 많은 순, `this_year` 면 최근 1년 안에 올라온 것만.
+    /// 검색 화면의 거르기를 그대로 쓰므로 요청 수는 보통 검색과 같다.
+    pub async fn search_dated(&self, query: &str, count: usize, by_views: bool, this_year: bool) -> Vec<SearchHit> {
+        let end = count.to_string();
+        let args = [
+            "--flat-playlist",
+            "--extractor-args",
+            "youtubetab:approximate_date",
+            "--playlist-end",
+            &end,
         ];
+        self.hits(&args, &search_target(query, count, by_views, this_year)).await
+    }
+
+    async fn hits(&self, options: &[&str], target: &str) -> Vec<SearchHit> {
+        let mut args: Vec<String> = options.iter().map(|option| option.to_string()).collect();
+        args.extend(["--dump-single-json".into(), "--no-warnings".into(), "--".into(), target.to_string()]);
         let Some(json) = self.run_json(&args).await else {
             return Vec::new();
         };
         json.get("entries")
             .and_then(|e| e.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|entry| {
-                        let track = Self::entry_to_track(entry, ProviderKind::YouTube)?;
-                        Some(SearchHit {
-                            track,
-                            views: entry.get("view_count").and_then(Value::as_u64),
-                            verified: entry
-                                .get("channel_is_verified")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false),
-                        })
-                    })
-                    .collect()
-            })
+            .map(|entries| entries.iter().filter_map(Self::entry_to_hit).collect())
             .unwrap_or_default()
+    }
+
+    fn entry_to_hit(entry: &Value) -> Option<SearchHit> {
+        Some(SearchHit {
+            track: Self::entry_to_track(entry, ProviderKind::YouTube)?,
+            views: entry.get("view_count").and_then(Value::as_u64),
+            verified: entry
+                .get("channel_is_verified")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            published: entry
+                .get("timestamp")
+                .and_then(|at| at.as_i64().or_else(|| at.as_f64().map(|at| at as i64))),
+        })
+    }
+
+    /// 영상들의 정확한 게시일·공개일. 한 번에 묻고, 못 본 영상은 빠진다.
+    pub async fn video_dates(&self, ids: &[String]) -> std::collections::HashMap<String, VideoDates> {
+        let mut args: Vec<String> = [
+            "--no-playlist",
+            "--ignore-errors",
+            "--ignore-no-formats-error",
+            "--no-warnings",
+            "--skip-download",
+            "--print",
+            "%(.{id,upload_date,release_date,release_year})j",
+            "--",
+        ]
+        .map(String::from)
+        .to_vec();
+        args.extend(ids.iter().map(|id| format!("https://www.youtube.com/watch?v={id}")));
+        for (_mode, auth) in self.auth_chain() {
+            let mut full = auth;
+            full.extend(args.iter().cloned());
+            let found = self.lines(&full).await;
+            if !found.is_empty() {
+                return found.iter().filter_map(read_dates).collect();
+            }
+        }
+        Default::default()
+    }
+
+    /// 한 줄에 JSON 하나씩 찍는 실행. 일부가 실패해도(종료 코드가 0이 아니어도) 나온 줄은 쓴다.
+    async fn lines(&self, args: &[String]) -> Vec<Value> {
+        let mut full = self.base_args();
+        full.extend_from_slice(args);
+        let run = Command::new(&self.exe)
+            .args(&full)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .output();
+        let Ok(Ok(out)) = tokio::time::timeout(std::time::Duration::from_secs(30), run).await else {
+            return Vec::new();
+        };
+        observe_stderr(&String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect()
     }
 
     /// 공급자별 키워드 검색 — YouTube=ytsearchN, SoundCloud=scsearchN.
@@ -1330,5 +1433,34 @@ impl YtDlp {
             }
         }
         Err(last_err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dated_searches_use_the_result_page_filters() {
+        assert_eq!(search_target("아이유 밤편지", 5, false, false), "ytsearch5:아이유 밤편지");
+        assert_eq!(
+            search_target("ミク 2026&sp=x", 30, true, true),
+            "https://www.youtube.com/results?search_query=%E3%83%9F%E3%82%AF%202026%26sp%3Dx&sp=CAMSBAgFEAE%3D"
+        );
+        assert!(search_target("a", 5, true, false).ends_with("search_query=a&sp=CAMSAhAB"));
+        assert!(search_target("a", 5, false, true).ends_with("search_query=a&sp=EgQIBRAB"));
+    }
+
+    #[test]
+    fn dates_are_read_as_given() {
+        let day = |text: &str| chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d").unwrap();
+        let (id, dates) = read_dates(&serde_json::json!({
+            "id": "abc", "upload_date": "20260302", "release_date": null, "release_year": 2026,
+        }))
+        .unwrap();
+        assert_eq!(id, "abc");
+        assert_eq!(dates, VideoDates { upload: Some(day("2026-03-02")), release: None, release_year: Some(2026) });
+        assert_eq!(read_dates(&serde_json::json!({ "id": "x" })).unwrap().1, VideoDates::default());
+        assert!(read_dates(&serde_json::json!({ "upload_date": "20260302" })).is_none());
     }
 }

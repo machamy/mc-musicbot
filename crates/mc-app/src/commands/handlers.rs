@@ -2095,6 +2095,11 @@ pub async fn handle_button(app: Arc<App>, ctx: Context, comp: ComponentInteracti
         return;
     }
 
+    // 여러 곡 목록 — 담기·다시 고르기·취소·방금 담은 곡 빼기.
+    if let Some(ask) = id.strip_prefix(crate::web::voice_listen::picks::BUTTON) {
+        return crate::web::voice_listen::picks::press(&ctx, &comp, guild_id, ask).await;
+    }
+
     // 검색 후보 선택.
     if let Some(token) = id.strip_prefix("mbsel:") {
         handle_search_select(&app, &ctx, &comp, guild_id, token).await;

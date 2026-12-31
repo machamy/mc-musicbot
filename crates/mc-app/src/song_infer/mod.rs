@@ -28,6 +28,7 @@
 //! 음성 비서 내부 API(`web::voice_api`)와 음악봇이 직접 듣는 길이 **둘 다 이 모듈을 쓴다.**
 //! 앱에 붙는 입구는 [`resolve_spoken`] 하나다.
 
+pub mod pick;
 pub mod rank;
 pub mod recent;
 pub mod sound;
@@ -137,6 +138,9 @@ pub struct SongAsk {
     pub requests: Vec<recent::Past>,
     /// 채팅에 글로 쓴 요청 — 잘못 들은 말이 아니니 적힌 이름 그대로의 곡이 먼저고, 소리로 추측하지 않는다.
     pub typed: bool,
+    /// 「틀어줘」 없이 곡 이름만 부른 말 — 곡 이름이 아닐 수 있다. 곡 이름이라고 보고, 찾은 영상이 그 이름과
+    /// 맞을 때만 고른다([`Self::keep_named`]).
+    pub bare: bool,
 }
 
 impl Default for SongAsk {
@@ -156,6 +160,7 @@ impl Default for SongAsk {
             deadline: None,
             requests: Vec::new(),
             typed: false,
+            bare: false,
         }
     }
 }
@@ -282,6 +287,51 @@ impl SongAsk {
     fn unlike(&self, track: &TrackRef) -> bool {
         !self.sounds_like(track) && sound::track_distance(&self.heard(), track).is_none_or(|d| d > UNLIKE)
     }
+
+    /// 곡 이름만 부른 말([`Self::bare`])의 답을 마지막에 거른다. 부탁이 아니라 잡담일 수 있어서, 확실하지 않으면
+    /// 되묻지도 담지도 않는다.
+    fn keep_named(&self, outcome: Outcome, plan: Option<&Plan>, rescued: bool) -> Outcome {
+        let (track, sure) = match &outcome {
+            Outcome::Picked { track, confident, .. } => (track, *confident),
+            Outcome::Fallback { baseline: PlainPick::Track(track), .. } => (track, false),
+            _ => return Outcome::NoMatch { reason: NOT_A_TITLE.into() },
+        };
+        if self.is_named(track, plan, sure, rescued) { outcome } else { Outcome::NoMatch { reason: NOT_A_TITLE.into() } }
+    }
+
+    fn is_named(&self, track: &TrackRef, plan: Option<&Plan>, sure: bool, rescued: bool) -> bool {
+        let Some(plan) = plan else {
+            // AI 가 답하지 못했다. 적은 이름은 글자로 확인되지만, 들은 말은 곡 이름인지 알 수 없다.
+            return self.typed && self.sounds_like(track);
+        };
+        match plan.kind {
+            PlanKind::NotSong | PlanKind::Unclear => false,
+            // 「미쿠 노래」, 「신나는 노래」. 그런 말이 없으면 가수를 부른 것일 때만(「아이유」).
+            PlanKind::Recommend => {
+                crate::web::voice_listen::naming::is_range(&self.query)
+                    || (!plan.singer.trim().is_empty() && sound::credits(track, &plan.singer))
+            }
+            // 들은 말과 소리가 딴판이면(「밤을 달리다」 — 「夜に駆ける」) AI 가 분명하다고 할 때만 — 잡담에서 곡을 지어낼 수 있다.
+            PlanKind::Song => {
+                let enough = if self.unlike(track) && !self.typed { plan.confidence == Confidence::High } else { plan.confidence != Confidence::Low };
+                self.sounds_like(track)
+                    || (enough && title_matches(track, &plan.title))
+                    // 소리로 다시 찾아 똑같이 들린 곡.
+                    || (sure && rescued)
+            }
+        }
+    }
+
+    /// AI 없이 — 적은 이름이 제목에 있는 노래 영상만. 들은 말은 받지 않는다.
+    async fn named_plainly(&self, search: &dyn SongSearch, deadline: Instant) -> Option<TrackRef> {
+        if !self.typed {
+            return None;
+        }
+        match tokio::time::timeout_at(deadline.into(), plain_pick_pair(self, search, &tokio::sync::watch::Sender::new(None))).await {
+            Ok((_, PlainPick::Track(track))) if self.is_named(&track, None, false, false) => Some(track),
+            _ => None,
+        }
+    }
 }
 
 /// 제목에서 한글이 든 토막을 뺀 것. 한글로 적은 이름은 한글 제목과 글자로 견줄 수 있으니 소리로 견주지 않는다.
@@ -330,6 +380,8 @@ pub enum PlanKind {
     Recommend,
     /// 가리키는 대상을 알 수 없다(「이거 틀어줘」) — 되묻는다.
     Unclear,
+    /// 곡 이름만 부른 말([`SongAsk::bare`])인데 곡 이름도 가수·분위기도 아니다 — 담지 않는다.
+    NotSong,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -625,6 +677,24 @@ pub trait SongBrain: Send + Sync {
     fn calling<'a>(&'a self, _heard: &'a str, _wake: &'a str) -> BoxFuture<'a, Result<(bool, Usage), String>> {
         Box::pin(async { Ok((false, Usage::default())) })
     }
+    /// 여러 곡 고르기([`pick`]) — 부탁을 읽고 찾을 거리를 정한다.
+    fn curate<'a>(
+        &'a self,
+        _want: &'a pick::Want,
+        _around: &'a pick::Around,
+    ) -> BoxFuture<'a, Result<(pick::Curated, Usage), String>> {
+        Box::pin(async { Err("여러 곡 고르기를 할 수 없음".into()) })
+    }
+    /// 여러 곡 고르기 — 찾은 영상 가운데 부탁에 맞는 것만 남긴다.
+    fn judge<'a>(
+        &'a self,
+        _want: &'a pick::Want,
+        _curated: &'a pick::Curated,
+        _lines: &'a [String],
+        _limit: usize,
+    ) -> BoxFuture<'a, Result<(Vec<pick::Fit>, Usage), String>> {
+        Box::pin(async { Err("여러 곡 고르기를 할 수 없음".into()) })
+    }
 }
 
 /// 유튜브 검색. 실제로는 yt-dlp `ytsearchN`.
@@ -759,6 +829,9 @@ enum Trouble {
 /// AI 가 가리키는 말이 아닌데 「모르겠다(unclear)」고 답했다는 표시 — 이때는 노래 영상만 남긴 원래 검색으로 가고,
 /// 노래가 없으면 못 찾음으로 끝낸다(오너 결정 2026-12-17).
 const UNCLEAR_REASON: &str = "가리키는 말이 아닌데 되묻기로 답함";
+
+/// 곡 이름만 불렀는데 곡 이름으로 볼 수 없다.
+const NOT_A_TITLE: &str = "곡 이름이 아니거나 이름이 맞는 곡이 없음";
 
 /// AI 가 검색어도 제목도 주지 않았다 — 무슨 곡인지 못 정한 것과 같으니 unclear 처럼 노래 영상만 남긴다.
 /// (2026-12-17: 잘못 받아쓴 말로 빈 계획 → 거르지 않은 원래 검색이 엉뚱한 곡을 담았다.)
@@ -970,6 +1043,7 @@ impl SongInfer {
         // 어떤 길로 가도 이때까지는 끝난다.
         let deadline = tokio::time::Instant::from_std(end);
         let mut late: Option<String> = None;
+        let mut failed = false;
         let outcome = loop {
             tokio::select! {
                 found = &mut baseline_fut, if baseline.is_none() => {
@@ -1048,6 +1122,7 @@ impl SongInfer {
                             Outcome::Off
                         }
                         Err(Trouble::Failed(reason)) => {
+                            failed = true;
                             // AI 호출이 실패했다 — 원래 검색으로 간다. 남은 시간(상한 + 꼬리) 안에서만.
                             if let Some(found) = played_now(ask, &progress) {
                                 break found;
@@ -1108,6 +1183,20 @@ impl SongInfer {
         if ran_out && heard_hits.borrow().is_none() {
             progress.lock().unwrap().literal_late = true;
         }
+        let outcome = if ask.bare {
+            let (plan, rescued) = {
+                let progress = progress.lock().unwrap();
+                (progress.bare.clone(), progress.rescue.as_ref().is_some_and(|rescue| rescue.from != "none"))
+            };
+            // AI 가 끝까지 답하지 못했으면 들은 말은 담지 않는다 — 계획만으로는 잡담인지 알 수 없다.
+            if (failed || ran_out) && !ask.typed {
+                Outcome::NoMatch { reason: NOT_A_TITLE.into() }
+            } else {
+                ask.keep_named(outcome, plan.as_ref(), rescued)
+            }
+        } else {
+            outcome
+        };
         report(outcome)
     }
 }
@@ -1122,6 +1211,8 @@ struct Progress {
     /// (단계, 걸린 시간).
     stages: Vec<(&'static str, Duration)>,
     plan: Option<PlanNote>,
+    /// 곡 이름만 부른 말의 계획 — 마지막에 고른 곡과 견준다.
+    bare: Option<Plan>,
     candidates: Vec<String>,
     rescue: Option<Rescue>,
     /// 들은 말 그대로의 검색을 상한까지 기다렸는데 안 끝났다.
@@ -1150,7 +1241,7 @@ async fn written_by(
     deadline: tokio::time::Instant,
     progress: &std::sync::Mutex<Progress>,
 ) -> Option<Outcome> {
-    let named = progress.lock().unwrap().plan.as_ref().is_none_or(|plan| plan.kind != "recommend");
+    let named = progress.lock().unwrap().plan.as_ref().is_none_or(|plan| !matches!(plan.kind, "recommend" | "none"));
     if !ask.typed || !named {
         return None;
     }
@@ -1215,6 +1306,7 @@ fn played_pick(ask: &SongAsk) -> Option<(TrackRef, bool)> {
             track: m.track.clone(),
             views: None,
             verified: own_channel(&m.track),
+            published: None,
         })
         .collect();
     let pick = |wants: Wants| rank::rank(std::slice::from_ref(&hits), wants, ask.max_minutes).kept.into_iter().next();
@@ -1500,6 +1592,7 @@ async fn smart(
                 PlanKind::Song => "song",
                 PlanKind::Recommend => "recommend",
                 PlanKind::Unclear => "unclear",
+                PlanKind::NotSong => "none",
             },
             label: plan_label(&plan),
             confidence: match plan.confidence {
@@ -1508,6 +1601,7 @@ async fn smart(
                 Confidence::Low => "low",
             },
         });
+        progress.bare = ask.bare.then(|| plan.clone());
         progress.planned.notify_one();
     }
     let mut literal: Vec<(usize, Ranked)> = Vec::new();
@@ -1515,6 +1609,10 @@ async fn smart(
     let tail = if ask.typed { None } else { tail_words(&ask.query) };
     // 노래라면서 제목도 검색어도 비운 답은 모르겠다는 말과 같다(실측).
     let empty = plan.kind == PlanKind::Song && plan.title.trim().is_empty() && clean_queries(&plan.queries).is_empty();
+    // 곡 이름만 부른 말은 소리로 다시 찾지도, 되묻지도 않는다.
+    if plan.kind == PlanKind::NotSong || (ask.bare && (plan.kind == PlanKind::Unclear || empty)) {
+        return Ok(Outcome::NoMatch { reason: NOT_A_TITLE.into() });
+    }
     if (plan.kind == PlanKind::Unclear && !is_pointer(&ask.query)) || empty {
         // 「이거」·「아까 그거」처럼 가리키는 말이 아니면 되묻지 않는다(오너 규칙: 막연한 말은 추천,
         // 대상을 모를 때만 되묻기). 짐작은 못 했어도 들은 말 그대로 찾은 1순위가 널리 알려진 영상이고 낱말이 겹치면
@@ -1643,6 +1741,17 @@ async fn smart(
         if !settled {
             literal = candidates_of(heard_first(&mut heard_hits, literal_by).await);
         }
+    }
+    if ask.bare && plan.kind == PlanKind::Song {
+        // 잡담과 제목이 같은 방송·브이로그가 있다 — 노래라는 표시가 있거나 AI 가 말한 가수의 인증 채널만.
+        let by = [plan.singer.trim(), plan.artist.trim()];
+        let is_music = |hit: &SearchHit| {
+            rank::is_song_video(hit)
+                || (hit.verified && !rank::not_a_song(hit) && by.iter().any(|name| !name.is_empty() && sound::credits(&hit.track, name)))
+        };
+        kept.retain(|ranked| is_music(&ranked.hit));
+        literal.retain(|(_, ranked)| is_music(&ranked.hit));
+        tails.retain(|(_, ranked)| is_music(&ranked.hit));
     }
     if kept.is_empty() && literal.is_empty() && tails.is_empty() {
         return match long_only.into_iter().next() {
@@ -2071,11 +2180,12 @@ pub fn parse_guess_response(body: &str) -> Result<(Vec<Guess>, Usage), String> {
     Ok((guesses, usage))
 }
 
-fn plan_schema() -> Value {
+fn plan_schema(bare: bool) -> Value {
+    let kinds: &[&str] = if bare { &["song", "recommend", "none"] } else { &["song", "recommend", "unclear"] };
     json!({
         "type": "object",
         "properties": {
-            "kind": { "type": "string", "enum": ["song", "recommend", "unclear"] },
+            "kind": { "type": "string", "enum": kinds },
             "title": { "type": "string" },
             "artist": { "type": "string" },
             "singer": { "type": "string" },
@@ -2129,6 +2239,16 @@ still be typed in Hangul (멜트 = メルト, 보쿠노코토 = 僕のこと); r
 fn system_for(base: &str, ask: &SongAsk) -> String {
     if ask.typed { format!("{base}{TYPED_RULE}") } else { base.to_string() }
 }
+
+/// 「틀어줘」 없이 부른 말에 덧붙이는 규칙 — 곡 이름인지부터 가린다.
+const BARE_RULE: &str = " This time they said only this phrase after calling the bot, with no request verb, so it may not be \
+a song request at all. Decide that first. Answer kind \"none\" (never \"unclear\") for greetings, thanks, praise, laughter, \
+questions, remarks about the bot, the music or the weather, orders the bot cannot do, and talk meant for another person, even \
+if some song happens to have that everyday phrase as its title. Answer \"song\" only when the phrase itself is the title of a \
+real song, a singer plus a title, or a garbled or transliterated form of one (보쿠노코토 = 僕のこと). Answer \"recommend\" only when \
+the phrase is just a singer or group name, or describes songs by singer, mood, genre, language or period (\"미쿠 노래\", \
+\"신나는 노래\"); when it names a singer, put that singer in singer. When you hesitate between ordinary talk and a title, \
+answer \"none\". For \"none\" leave every other field empty and confidence low.";
 
 const TRANSCRIPT_CHARS: usize = 200;
 /// 후보 한 줄의 상한 — 제목(90자)·채널 뒤의 조회수와 표시가 잘리지 않게.
@@ -2281,7 +2401,11 @@ fn request_body(system: &str, user: String, schema: Value) -> Value {
 }
 
 pub fn build_plan_request(ask: &SongAsk) -> Value {
-    request_body(&system_for(PLAN_SYSTEM, ask), build_plan_prompt(ask), plan_schema())
+    let mut system = system_for(PLAN_SYSTEM, ask);
+    if ask.bare {
+        system.push_str(BARE_RULE);
+    }
+    request_body(&system, build_plan_prompt(ask), plan_schema(ask.bare))
 }
 
 pub fn build_choose_request(ask: &SongAsk, plan: &Plan, candidates: &[String]) -> Value {
@@ -2348,6 +2472,7 @@ pub fn parse_plan_response(body: &str) -> Result<(Plan, Usage), String> {
         "song" => PlanKind::Song,
         "recommend" => PlanKind::Recommend,
         "unclear" => PlanKind::Unclear,
+        "none" => PlanKind::NotSong,
         other => return Err(format!("알 수 없는 kind: {other}")),
     };
     let queries = value
@@ -2419,9 +2544,14 @@ impl AnthropicBrain {
     }
 
     async fn post(&self, body: &Value) -> Result<String, String> {
+        self.post_within(body, CALL_TIMEOUT).await
+    }
+
+    async fn post_within(&self, body: &Value, limit: Duration) -> Result<String, String> {
         let response = self
             .client
             .post(API_URL)
+            .timeout(limit)
             .header("x-api-key", &self.api_key)
             .header("anthropic-version", API_VERSION)
             .json(body)
@@ -2493,6 +2623,32 @@ impl SongBrain for AnthropicBrain {
             parse_guess_response(&body)
         })
     }
+
+    fn curate<'a>(
+        &'a self,
+        want: &'a pick::Want,
+        around: &'a pick::Around,
+    ) -> BoxFuture<'a, Result<(pick::Curated, Usage), String>> {
+        Box::pin(async move {
+            let body = self.post_within(&pick::curate_request(want, around), pick::CALL_LIMIT).await?;
+            pick::read_curated(&body)
+        })
+    }
+
+    fn judge<'a>(
+        &'a self,
+        want: &'a pick::Want,
+        curated: &'a pick::Curated,
+        lines: &'a [String],
+        limit: usize,
+    ) -> BoxFuture<'a, Result<(Vec<pick::Fit>, Usage), String>> {
+        Box::pin(async move {
+            let body = self
+                .post_within(&pick::judge_request(want, curated, lines, limit), pick::CALL_LIMIT)
+                .await?;
+            pick::read_fits(&body, lines.len())
+        })
+    }
 }
 
 // ───────────────────────── 앱 입구 ─────────────────────────
@@ -2511,6 +2667,8 @@ pub struct Spoken {
     pub exact: bool,
     /// 채팅에 글로 쓴 요청([`SongAsk::typed`]).
     pub typed: bool,
+    /// 「틀어줘」 없이 곡 이름만 불렀다([`SongAsk::bare`]).
+    pub bare: bool,
     /// 이때까지는 답해야 한다. 없으면 부른 때부터 [`WHOLE_LIMIT`].
     pub deadline: Option<Instant>,
     /// 받아쓴 말·검색어를 로그에 남기지 않는다(음악봇 직접 듣기).
@@ -2622,6 +2780,13 @@ fn from_plain(pick: PlainPick) -> Resolved {
     }
 }
 
+fn named_or_none(found: Option<TrackRef>) -> Resolved {
+    match found {
+        Some(track) => finish(track, true, String::new(), None),
+        None => Resolved::NotFound(NO_MATCH.into()),
+    }
+}
+
 /// 고르기가 「맞는 후보 없음」이라고 했을 때 — 아무것도 담지 않고 이렇게 답한다.
 pub const NO_MATCH: &str = "그 곡을 못 찾았어요. 곡 이름이나 가수를 다시 말해 주세요.";
 
@@ -2677,6 +2842,7 @@ pub async fn resolve_spoken(
         max_minutes: settings.voice_max_minutes,
         deadline: Some(deadline),
         typed: spoken.typed,
+        bare: spoken.bare,
         ..SongAsk::default()
     };
     let smart = app.song_infer.is_enabled() && !spoken.exact && settings.voice_smart_search;
@@ -2687,6 +2853,9 @@ pub async fn resolve_spoken(
     let trace_id = spoken.trace_id.as_deref();
     if !smart {
         put_trace(trace_id, serde_json::json!({ "mode": "plain" }));
+        if ask.bare {
+            return named_or_none(ask.named_plainly(&ytdlp, deadline).await);
+        }
         return from_plain(plain_pick_until(&ask, &ytdlp, deadline).await);
     }
     if !app
@@ -2698,6 +2867,9 @@ pub async fn resolve_spoken(
             &format!("음성 곡 추론: 오늘 호출 상한에 닿아 원래 검색으로 (guild {guild_id})"),
         );
         put_trace(trace_id, serde_json::json!({ "mode": "budget" }));
+        if ask.bare {
+            return named_or_none(ask.named_plainly(&ytdlp, deadline).await);
+        }
         return from_plain(plain_pick_until(&ask, &ytdlp, deadline).await);
     }
     let state = app.player.get_state(guild_id).await;

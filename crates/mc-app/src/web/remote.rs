@@ -2514,6 +2514,27 @@ pub(super) fn queue_admission(
     Ok(())
 }
 
+/// 이 사람이 몇 곡 더 담을 수 있나([`queue_admission`] 과 같은 한도). 한 곡도 못 담으면 까닭.
+pub(super) fn queue_room(
+    player: &crate::models::GuildPlayerState,
+    user_id: u64,
+    settings: &RemoteGuildSettings,
+) -> Result<usize, QueueReject> {
+    let mine = player.upcoming.iter().filter(|item| item.requested_by_user_id == Some(user_id)).count();
+    let left = |limit: i32, used: usize| as_limit(limit).map_or(usize::MAX, |limit| (limit as usize).saturating_sub(used));
+    let (user, guild) = (
+        left(settings.max_queue_per_user, mine),
+        left(settings.max_queue_per_guild, player.upcoming.len()),
+    );
+    if user == 0 {
+        return Err(QueueReject::UserFull(settings.max_queue_per_user));
+    }
+    if guild == 0 {
+        return Err(QueueReject::GuildFull(settings.max_queue_per_guild));
+    }
+    Ok(user.min(guild))
+}
+
 /// 길이 상한. `0` 이면 아무 곡이나 담을 수 있다 (§23.1).
 pub(super) fn track_too_long(max_seconds: i32, track: &TrackRef) -> bool {
     as_limit(max_seconds).is_some_and(|max| {
@@ -12692,7 +12713,7 @@ async fn api_owner_overrides_put(
 /// 진짜 긴 곡(프로그레시브 록 등)이 잘릴 수 있지만, 대기열 한 칸이 몇 시간 잠기는 쪽이 더 나쁘다.
 const CHART_MAX_TRACK_SECS: f64 = 15.0 * 60.0;
 
-async fn fetch_chart_tracks(
+pub(super) async fn fetch_chart_tracks(
     state: &Arc<WebState>,
     guild_id: u64,
     chart: &ChartDef,

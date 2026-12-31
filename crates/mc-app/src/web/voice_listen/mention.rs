@@ -15,7 +15,7 @@ use serenity::all::{ChannelId, Message, MessageId, MessageType};
 const FRESH: i64 = 120;
 /// 읽을 글자 수.
 const MAX_TEXT: usize = 400;
-const HOW: &str = "이렇게 불러 주세요: 「@음악봇 아이유 밤편지 틀어줘」 · 유튜브 링크 · 「지금 노래 뭐야」 · 「멈춰」 · 「볼륨 40」";
+pub(super) const HOW: &str = "이렇게 불러 주세요: 「@음악봇 아이유 밤편지」 · 「신나는 노래 추천해줘」 · 「미쿠 노래 3곡 담아줘」 · 유튜브 링크 · 「지금 노래 뭐야」 · 「멈춰」 · 「볼륨 40」";
 
 /// 봇을 부른 글 하나.
 pub struct Call {
@@ -86,7 +86,7 @@ fn plain(text: &str) -> String {
 }
 
 /// 답장 글. 아무도 다시 부르지 않는다.
-fn reply_to(channel: ChannelId, message: u64, text: &str) -> serenity::builder::CreateMessage {
+pub(super) fn reply_to(channel: ChannelId, message: u64, text: &str) -> serenity::builder::CreateMessage {
     use serenity::builder::{CreateAllowedMentions, CreateMessage};
     use serenity::model::channel::{MessageReference, MessageReferenceKind};
     CreateMessage::new()
@@ -155,7 +155,12 @@ impl Hub {
         let app = &self.state.app;
         let (guild_id, user_id) = (call.guild_id, call.user_id);
         let typed = intent::decide_typed(&call.text);
-        if call.is_chatter() {
+        // 보여 준 추천 목록이 있으면 「1번 3번만」, 「취소」가 그 대답인지부터 본다.
+        let key = (guild_id, user_id);
+        let picked_again = matches!(typed, Typed::Command(Intent::Pick(_)));
+        let reply = picking::answer(&call.text)
+            .filter(|answer| self.desk.waiting(key) || (call.first && !picked_again && self.desk.too_late(key, answer)));
+        if reply.is_none() && call.is_chatter() {
             return;
         }
         let turn = {
@@ -175,6 +180,20 @@ impl Hub {
         if let Err(error) = host.check_approved(guild_id, user_id) {
             return say(error.message()).await;
         }
+        if let Some(answer) = reply {
+            let job = JobMeta {
+                guild_id,
+                generation: 0,
+                user_id,
+                channel_id: user_voice_channel(app, guild_id, user_id).unwrap_or(0),
+                id: format!("mn-{:x}", rand::random::<u64>()),
+                rec: Arc::default(),
+                chat: Some((call.channel, call.message)),
+            };
+            return self.answer_list(&Arc::new(Session::new(guild_id, 0)), &job, answer).await;
+        }
+        // 규칙이 뜻을 못 찾은 말은 곡 이름만 적은 것일 수 있다. 대화 중에 봇 이야기를 한 글은 위에서 걸렀다.
+        let mut bare = false;
         let kind = match typed {
             Typed::VoiceReply(on) => {
                 let text = match self.switch(guild_id, user_id, None, VoiceSwitch::Reply(on)) {
@@ -188,7 +207,17 @@ impl Hub {
                 return say(self.reply_status(guild_id, user_id).unwrap_or_else(|why| why)).await;
             }
             Typed::BadLink => return say("유튜브나 사운드클라우드 링크만 담을 수 있어요.".into()).await,
-            Typed::Command(Intent::AskTitle | Intent::NotCommand) => return say(HOW.into()).await,
+            Typed::Command(Intent::NotCommand) => match naming::read(&call.text, true) {
+                Some(named) => {
+                    bare = true;
+                    match named {
+                        naming::Named::Song(title) => Intent::Play(title),
+                        naming::Named::Several(pick) => Intent::Pick(pick),
+                    }
+                }
+                None => return say(HOW.into()).await,
+            },
+            Typed::Command(Intent::AskTitle) => return say(HOW.into()).await,
             Typed::Command(kind) => kind,
         };
         let asking = matches!(kind, Intent::NowPlaying | Intent::NextUp);
@@ -199,7 +228,7 @@ impl Hub {
                 &super::super::voice_api::legacy_allow_path(&app.config.data_root),
                 guild_id,
             );
-            let playing = matches!(kind, Intent::Play(_) | Intent::PlayNow(_));
+            let playing = matches!(kind, Intent::Play(_) | Intent::PlayNow(_) | Intent::Pick(_));
             let allowed = host
                 .voice_allowed(guild_id, user_id, &legacy)
                 .and_then(|()| host.check_access(guild_id, user_id))
@@ -234,6 +263,13 @@ impl Hub {
         let session = Arc::new(Session::new(guild_id, 0));
         let now = matches!(kind, Intent::PlayNow(_));
         match kind {
+            Intent::Pick(pick) => {
+                let Some(_seat) = self.finding.seat(guild_id) else {
+                    return say("먼저 부탁한 곡들을 아직 찾고 있어요. 잠시 뒤에 다시 불러 주세요.".into()).await;
+                };
+                let _typing = app.http.get().map(|http| ChannelId::new(call.channel).start_typing(http));
+                self.pick(&session, &job, picks::PickAsk { pick, heard: call.text.clone(), bare, began: Instant::now() }).await;
+            }
             Intent::Play(query) | Intent::PlayNow(query) => {
                 let Some(_seat) = self.finding.seat(guild_id) else {
                     return say("먼저 부탁한 곡들을 아직 찾고 있어요. 잠시 뒤에 다시 불러 주세요.".into()).await;
@@ -245,6 +281,7 @@ impl Hub {
                     query,
                     title: None,
                     now,
+                    bare,
                     began,
                     deadline: began + crate::song_infer::WHOLE_LIMIT,
                 };

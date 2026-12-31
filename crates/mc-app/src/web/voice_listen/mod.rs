@@ -26,6 +26,9 @@ mod debug_log;
 pub mod history;
 pub mod intent;
 pub mod mention;
+pub(crate) mod naming;
+mod picking;
+pub mod picks;
 pub mod segmenter;
 mod speak;
 pub mod stt;
@@ -334,6 +337,8 @@ pub struct Hub {
     jobs: mpsc::Sender<Job>,
     finding: Seats,
     judging: Seats,
+    /// 확인을 기다리는 추천 목록과 방금 담은 묶음.
+    desk: picks::Desk,
     /// 서버마다 마지막 넘기기(음성·멘션) — 두 사람이 같이 말해도 한 곡만 넘긴다.
     skips: Mutex<HashMap<u64, Instant>>,
     /// (서버, 사람)마다 최근 1분 멘션.
@@ -463,6 +468,7 @@ impl Hub {
             jobs,
             finding: Seats::new(PER_GUILD_FINDING),
             judging: Seats::new(PER_GUILD_JUDGING),
+            desk: picks::Desk::default(),
             skips: Mutex::default(),
             mentions: Mutex::default(),
             speaker: speak::Speaker::default(),
@@ -858,7 +864,35 @@ impl Hub {
         if result.filtered || result.text.trim().is_empty() {
             return;
         }
-        let Some(kind) = decision.intent else {
+        // 보여 준 추천 목록이 있으면 「1번 3번만」, 「취소」가 그 대답인지부터 본다.
+        let key = (job.guild_id, job.user_id);
+        let picked_again = matches!(decision.intent, Some(intent::Intent::Pick(_)));
+        let reply = decision
+            .rest
+            .as_deref()
+            .filter(|_| decision.ask.is_none())
+            .and_then(picking::answer)
+            .filter(|answer| self.desk.waiting(key) || (!picked_again && self.desk.too_late(key, answer)));
+        // 규칙이 뜻을 못 찾은 말 — 또렷이 부르고 바로 곡 이름만 말한 것일 수 있다. 곡 이름인지는 AI 가 가리므로 AI 를 켠 서버만.
+        let named = (reply.is_none() && decision.intent.is_none())
+            .then(|| intent::clear_call(&result.text, &words))
+            .flatten()
+            .and_then(|rest| naming::read(&rest, false))
+            .filter(|_| {
+                self.state.app.song_infer.is_enabled()
+                    && self.state.app.remote.load_guild_settings(job.guild_id).voice_smart_search
+            });
+        let bare = named.is_some();
+        let (kind, span) = match named {
+            Some(naming::Named::Song(title)) => {
+                let span = intent::title_span(&result.text, &title);
+                (Some(intent::Intent::Play(title)), span)
+            }
+            Some(naming::Named::Several(pick)) => (Some(intent::Intent::Pick(pick)), None),
+            None if reply.is_some() => (None, None),
+            None => (decision.intent, decision.span),
+        };
+        if kind.is_none() && reply.is_none() {
             // 음악봇 근처 말인데 안 걸렸다 — 몇 번인지만 센다(글은 남기지 않는다).
             let near = decision.note.as_deref().map(|note| {
                 serde_json::json!({
@@ -884,40 +918,51 @@ impl Hub {
                     rec.insert("sttMs".into(), serde_json::json!(result.ms));
                     rec.insert("engine".into(), serde_json::json!(result.engine()));
                     rec.insert("wake".into(), serde_json::json!({ "caught": true, "note": "판단 모델이 부른 말로 봄 → 곡 담기" }));
-                    rec.insert("intent".into(), serde_json::json!("play"));
+                    rec.insert("intent".into(), serde_json::json!(if ask.pick.is_some() { "pick_many" } else { "play" }));
                 }
                 let play = PlayAsk {
                     query: ask.query,
                     heard: decision.rest.unwrap_or_default(),
-                    title: decision.span.map(|span| (pcm, span)),
+                    title: span.map(|span| (pcm, span)),
                     now: false,
+                    bare: false,
                     began: Instant::now(),
                     deadline: job.ended + crate::song_infer::WHOLE_LIMIT,
                 };
                 let wake = words.first().cloned().unwrap_or_else(|| intent::DEFAULT_WAKE.into());
                 let hub = self.clone();
-                tokio::spawn(async move { hub.judge_and_play(session, meta, judging, ask.heard, wake, play, near).await });
+                tokio::spawn(async move { hub.judge_and_play(session, meta, judging, ask.heard, wake, play, ask.pick, near).await });
                 return;
             }
             if let Some(near) = near {
                 self.keep_near(&session, job.guild_id, near);
             }
             return;
-        };
+        }
         session.inner.lock().unwrap().counters.woke += 1;
         let intent_name = match &kind {
-            intent::Intent::Play(_) => "play",
-            intent::Intent::PlayNow(_) => "play_now",
-            intent::Intent::AskTitle => "ask_title",
+            None => "list_answer",
+            Some(intent::Intent::Play(_)) if bare => "title_only",
+            Some(intent::Intent::Play(_)) => "play",
+            Some(intent::Intent::PlayNow(_)) => "play_now",
+            Some(intent::Intent::Pick(pick)) if pick.ask => "recommend",
+            Some(intent::Intent::Pick(_)) => "pick_many",
+            Some(intent::Intent::AskTitle) => "ask_title",
             // 음성으로 멈추기는 늘 일시정지다. 예전 기록의 "stop"은 안내만 하던 때.
-            intent::Intent::Stop => "pause",
-            intent::Intent::Resume => "resume",
-            intent::Intent::NowPlaying => "now_playing",
-            intent::Intent::NextUp => "next_up",
-            intent::Intent::Volume(_) => "volume",
-            intent::Intent::Skip => "skip",
-            intent::Intent::NotCommand => "not_command",
+            Some(intent::Intent::Stop) => "pause",
+            Some(intent::Intent::Resume) => "resume",
+            Some(intent::Intent::NowPlaying) => "now_playing",
+            Some(intent::Intent::NextUp) => "next_up",
+            Some(intent::Intent::Volume(_)) => "volume",
+            Some(intent::Intent::Skip) => "skip",
+            Some(intent::Intent::NotCommand) => "not_command",
         };
+        let note = decision.note.as_deref().map(|note| match (&reply, note.split_once(" → ")) {
+            // 규칙이 「명령 아님」이라고 적은 말도 목록에는 대답이다.
+            (Some(_), Some((wake, _))) => format!("{} → 목록에 대답", history::safe_note(wake)),
+            (None, Some((wake, _))) if bare => format!("{} → 곡 이름만 말함", history::safe_note(wake)),
+            _ => history::safe_note(note),
+        });
         {
             let mut rec = meta.rec.lock().unwrap();
             rec.insert("id".into(), serde_json::json!(meta.id));
@@ -928,7 +973,7 @@ impl Hub {
             rec.insert("engine".into(), serde_json::json!(result.engine()));
             rec.insert(
                 "wake".into(),
-                serde_json::json!({ "caught": true, "note": decision.note.as_deref().map(history::safe_note) }),
+                serde_json::json!({ "caught": true, "note": note }),
             );
             rec.insert("intent".into(), serde_json::json!(intent_name));
         }
@@ -946,25 +991,43 @@ impl Hub {
                 intent_name,
             ),
         );
+        if let Some(answer) = reply {
+            // 담거나 다시 고르는 데 오래 걸릴 수 있다.
+            let hub = self.clone();
+            tokio::spawn(async move {
+                hub.answer_list(&session, &meta, answer).await;
+                hub.keep_record(&meta, handled);
+            });
+            return;
+        }
+        let Some(kind) = kind else { return };
         let now = matches!(kind, intent::Intent::PlayNow(_));
         match kind {
+            intent::Intent::Pick(pick) => {
+                let heard = decision.rest.unwrap_or_default();
+                let Some(seat) = self.finding.seat(job.guild_id) else {
+                    return self.no_seat(&session, &meta, handled, bare).await;
+                };
+                let hub = self.clone();
+                tokio::spawn(async move {
+                    let _seat = seat;
+                    hub.pick(&session, &meta, picks::PickAsk { pick, heard, bare, began: handled }).await;
+                    hub.keep_record(&meta, handled);
+                });
+                return;
+            }
             // AI 곡 추론에는 호출어 뒤 요청 부분만 넘긴다 — 호출어 앞 대화는 밖으로 안 나간다
             intent::Intent::Play(query) | intent::Intent::PlayNow(query) => {
                 let heard = decision.rest.unwrap_or_default();
                 let Some(seat) = self.finding.seat(job.guild_id) else {
-                    meta.set("result", serde_json::json!({ "kind": "hint", "why": "찾는 곡이 많아요" }));
-                    self.notice_user(&session, &meta, "먼저 말한 곡들을 아직 찾고 있어요. 잠시 뒤에 다시 말해 주세요.")
-                        .await;
-                    self.say_to(&meta, "먼저 말한 곡들을 아직 찾고 있어요.");
-                    self.keep_record(&meta, handled);
-                    return;
+                    return self.no_seat(&session, &meta, handled, bare).await;
                 };
                 // 곡 찾기는 따로 돌린다 — 그동안에도 넘기기·볼륨 같은 다른 명령과 다음 곡을 바로 받는다.
                 let deadline = job.ended + crate::song_infer::WHOLE_LIMIT;
                 let hub = self.clone();
                 tokio::spawn(async move {
                     let _seat = seat;
-                    let ask = PlayAsk { query, heard, title: decision.span.map(|span| (pcm, span)), now, began: handled, deadline };
+                    let ask = PlayAsk { query, heard, title: span.map(|span| (pcm, span)), now, bare, began: handled, deadline };
                     hub.play(&session, &meta, ask).await;
                     hub.keep_record(&meta, handled);
                 });
@@ -1023,6 +1086,7 @@ impl Hub {
         heard: String,
         wake: String,
         play: PlayAsk,
+        pick: Option<picking::Pick>,
         near: Option<serde_json::Value>,
     ) {
         let began = play.began;
@@ -1046,8 +1110,27 @@ impl Hub {
             return;
         };
         session.inner.lock().unwrap().counters.woke += 1;
-        self.play(&session, &meta, play).await;
+        match pick {
+            Some(pick) => {
+                let heard = play.heard;
+                self.pick(&session, &meta, picks::PickAsk { pick, heard, bare: false, began: Instant::now() }).await;
+            }
+            None => self.play(&session, &meta, play).await,
+        }
         self.keep_record(&meta, began);
+    }
+
+    /// 이 서버에서 이미 찾는 곡이 꽉 찼다.
+    async fn no_seat(self: &Arc<Self>, session: &Arc<Session>, meta: &JobMeta, handled: Instant, bare: bool) {
+        if bare {
+            // 곡 이름이 아닐 수 있는 말에는 끼어들지 않는다.
+            meta.set("result", serde_json::json!({ "kind": "dropped", "why": "찾는 곡이 많아요" }));
+            return self.keep_record(meta, handled);
+        }
+        meta.set("result", serde_json::json!({ "kind": "hint", "why": "찾는 곡이 많아요" }));
+        self.notice_user(session, meta, "먼저 말한 곡들을 아직 찾고 있어요. 잠시 뒤에 다시 말해 주세요.").await;
+        self.say_to(meta, "먼저 말한 곡들을 아직 찾고 있어요.");
+        self.keep_record(meta, handled);
     }
 
     /// 「최근 음성 요청」 화면용 한 줄을 남긴다(받아쓴 글 없이).
@@ -1246,7 +1329,7 @@ impl Hub {
         job: &JobMeta,
         ask: PlayAsk,
     ) {
-        let PlayAsk { query, heard, title, now, began, deadline } = ask;
+        let PlayAsk { query, heard, title, now, bare, began, deadline } = ask;
         // 받아쓰는 사이 끄기·권한 철회·퇴장·채널 이동이 있었으면 담지 않는다.
         // (검색·합류하는 사이 바뀐 것은 `handle_request_live` 가 담기 직전 잠금 안에서 이 세션의
         // 세대·켜짐·채널까지 다시 본다.)
@@ -1305,6 +1388,7 @@ impl Hub {
                 direct: true,
                 now,
                 typed: job.chat.is_some(),
+                bare,
             };
             let result = super::voice_api::handle_request_live(
                 &policy,
@@ -1320,7 +1404,8 @@ impl Hub {
         };
         let (result, said) = with_late_notice(work, began + FINDING_NOTICE_AFTER, async {
             // 멘션은 「입력 중」 표시가 이미 떠 있다.
-            if job.chat.is_none() {
+            // 곡 이름만 말했으면 곡이 맞는지 알 때까지 조용히 찾는다.
+            if job.chat.is_none() && !bare {
                 let _ = notice(&state.app, job.guild_id, job.channel_id, &finding).await;
             }
         })
@@ -1342,7 +1427,13 @@ impl Hub {
                     if queued.now {
                         self.skips.lock().unwrap().insert(job.guild_id, Instant::now());
                     }
-                    return self.answer_chat(job, &format!("{done}: **{}**{note}", queued.title)).await;
+                    let text = format!("{done}: **{}**{note}", queued.title);
+                    if bare {
+                        let text = format!("{done}: **{}** {}", picks::plain_text(&queued.title), picks::plain_text(&note));
+                        self.post_with_undo(job, &text, queued.item_id).await;
+                        return;
+                    }
+                    return self.answer_chat(job, &text).await;
                 }
                 self.debug_record(
                     job.guild_id,
@@ -1372,14 +1463,22 @@ impl Hub {
                 );
                 // 무엇을 담았는지 **늘** 채팅에 남긴다(넘기기 ⏭ 처럼, 30초 제한 없이). 2026-12-17 오너 요청.
                 self.say_to(job, &queued_line(&queued.title, placed(&queued)));
-                let sent = notice(
-                    &state.app,
-                    job.guild_id,
-                    job.channel_id,
-                    &queued_notice(job.user_id, &queued.title, &said, queued.note.as_deref(), placed(&queued)),
-                )
-                .await;
+                if bare {
+                    let (title, said) = (picks::plain_text(&queued.title), picks::plain_text(&said));
+                    let note = queued.note.as_deref().map(picks::plain_text);
+                    let text = queued_notice(job.user_id, &title, &said, note.as_deref(), placed(&queued));
+                    return self.post_with_undo(job, &text, queued.item_id).await;
+                }
+                let text = queued_notice(job.user_id, &queued.title, &said, queued.note.as_deref(), placed(&queued));
+                let sent = notice(&state.app, job.guild_id, job.channel_id, &text).await;
                 job.note_notice(sent);
+            }
+            // 곡 이름만 부른 말인데 곡이 아니었다(또는 맞는 곡이 없다) — 글에는 쓰는 법을, 음성은 조용히.
+            Err(error) if bare && not_a_song(&error, job.chat.is_some()) => {
+                policy.forgive(job.guild_id, job.user_id);
+                job.set("result", serde_json::json!({ "kind": "dropped", "why": "곡 이름이 아니라고 봤어요" }));
+                state.app.log.info("VoiceListen", &format!("Bare title not queued: {}.", error.code()));
+                self.answer_chat(job, mention::HOW).await;
             }
             // 부른 글에는 어떤 결과든 답한다.
             Err(error) if job.chat.is_some() => {
@@ -1478,10 +1577,18 @@ struct PlayAsk {
     /// 곡명을 다시 받아쓸 소리와 곡명 자리(앞·뒤 글자 수).
     title: Option<(Vec<i16>, (usize, usize))>,
     now: bool,
+    /// 「틀어줘」 없이 곡 이름만 불렀다 — 곡이 아니면 담지 않고, 담았으면 빼는 버튼을 붙인다.
+    bare: bool,
     /// 처리 시작 — 「찾고 있어요」를 여기서부터 잰다.
     began: Instant,
     /// 말이 끝난 때부터 잰 마감.
     deadline: Instant,
+}
+
+/// 곡 이름만 부른 말에서 「곡이 아니었다」로 볼 거절. 음성은 곡인지 알기 전의 거절에도 끼어들지 않는다.
+fn not_a_song(error: &VoiceError, typed: bool) -> bool {
+    matches!(error, VoiceError::NotFound(_) | VoiceError::Clarify(_) | VoiceError::Confirm { .. })
+        || (!typed && matches!(error, VoiceError::RateLimited { .. }))
 }
 
 #[derive(Clone)]

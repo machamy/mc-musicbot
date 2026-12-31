@@ -14,8 +14,13 @@
 //! **원본에 없는 것(v5.05)**: 말 맨 앞의 깨진 「헤이」([`SOFT_HEY`])·「음악부」·「마참보」([`soft_name`]), 곡 제목 속 부정 말([`negated`]),
 //! 판단 모델에 묻기(후보 [`Decision::ask`] 를 `song_infer::SongInfer::is_calling` 이 본다).
 //!
+//! **원본에 없는 것(v5.08)**: 여러 곡 부탁([`Intent::Pick`]) — 규칙은 [`super::picking`] 에 있다.
+//!
+//! **원본에 없는 것(v5.08)**: 동사 없이 곡 이름만 부른 말([`clear_call`]·[`without_verb`]) — 규칙은 [`super::naming`] 에 있다.
+//!
 //! 순수 함수만 있다(디스코드·HTTP·두뇌 없음).
 
+use super::picking::{self, Pick};
 use regex::Regex;
 
 /// 옮겨 온 원본 커밋(discord-voice-assistant main).
@@ -44,7 +49,7 @@ pub const DEFAULT_WAKE: &str = "음악봇";
 pub const MAX_WAKE_WORDS: usize = 5;
 pub const MAX_WAKE_CHARS: usize = 10;
 /// 음악봇 쪽 곡 검색어 한도(1~200자)
-const MAX_QUERY_CHARS: usize = 200;
+pub(super) const MAX_QUERY_CHARS: usize = 200;
 
 /// 받아쓰기가 "헤이"를 적는 모양 — convo.rs HEY에 large-v3-turbo가 적는 꼴(헤의·해의·해외·헤일·하이·케이·K)을 더했다
 const HEY: &str = r"헤이|해이|에이|헤의|해의|해외|헤일|하이|케이|(?i:hey|hi|k)";
@@ -381,8 +386,14 @@ fn find_wake_soft(text: &str, words: &[String]) -> Option<(String, String)> {
 fn asks_for_song(rest: &str) -> bool {
     match parse_play_why(rest).0 {
         Intent::Play(q) | Intent::PlayNow(q) => !only_manner(&q),
+        Intent::Pick(pick) => picks_songs(&pick),
         _ => false,
     }
+}
+
+/// 무엇을 고를지까지 말한 여러 곡 부탁인가.
+fn picks_songs(pick: &Pick) -> bool {
+    pick.words != picking::ANYTHING && !only_manner(&pick.words)
 }
 
 /// 「음악도 ○○ 틀어줘」의 ○○ 가 곡명이 아니라 꾸미는 말뿐인가 — 이때 "음악도"는 조사가 붙은 말이다.
@@ -427,6 +438,8 @@ pub struct JudgeAsk {
     /// 판단 모델에 보여 줄 말 — 부른 것 같은 자리부터 끝까지(그 앞 대화는 넣지 않는다)
     pub heard: String,
     pub query: String,
+    /// 여러 곡 부탁이면 그 내용
+    pub pick: Option<Pick>,
 }
 
 /// 음악봇 판정 결과 — 의도(None이면 원래 흐름으로)와 진단 표시(음악봇 근처 말일 때만)
@@ -452,7 +465,7 @@ fn alnum_count(s: &str) -> usize {
 }
 
 /// 곡명이 원문 어디에 있는지 — (앞 글자 수, 뒤 글자 수)
-fn title_span(text: &str, q: &str) -> Option<(usize, usize)> {
+pub(super) fn title_span(text: &str, q: &str) -> Option<(usize, usize)> {
     let pos = text.rfind(q)?;
     Some((
         alnum_count(&text[..pos]),
@@ -536,6 +549,8 @@ pub fn decide(text: &str, words: &[String]) -> Decision {
         let take = match &intent {
             Intent::NotCommand => false,
             Intent::Play(_) => true,
+            // 「음악봇 추천해줘」는 봇 이야기일 수 있다 — 헤이가 없으면 무엇을 고를지까지 말해야 받는다.
+            Intent::Pick(pick) => !play_only || !pick.ask || pick.words != picking::ANYTHING,
             _ => !play_only,
         };
         let what = match &intent {
@@ -543,6 +558,9 @@ pub fn decide(text: &str, words: &[String]) -> Decision {
             Intent::PlayNow(q) => {
                 format!("곡 담기(바로 틀기) '{}'", q.chars().take(30).collect::<String>())
             }
+            // 고를 말은 적지 않는다(이 줄은 받아쓴 글 없이 남는 기록에도 들어간다).
+            Intent::Pick(pick) if pick.ask => "여러 곡 추천".into(),
+            Intent::Pick(_) => "여러 곡 담기".into(),
             Intent::AskTitle => "곡명 없음(되묻기)".into(),
             Intent::Stop => "일시정지".into(),
             Intent::Resume => "이어 틀기".into(),
@@ -571,8 +589,11 @@ pub fn decide(text: &str, words: &[String]) -> Decision {
     }
     // 규칙에는 안 걸렸지만 헤이 뒤가 조금 비슷하고 곡 담기 꼴이면 판단 모델에 묻는다
     if let Some((word, rest, heard)) = near_wake(text, words)
-        && let (Intent::Play(q) | Intent::PlayNow(q), _) = parse_play_why(&rest)
-        && !only_manner(&q)
+        && let Some((q, pick)) = match parse_play_why(&rest).0 {
+            Intent::Play(q) | Intent::PlayNow(q) if !only_manner(&q) => Some((q, None)),
+            Intent::Pick(pick) if picks_songs(&pick) => Some((pick.words.clone(), Some(pick))),
+            _ => None,
+        }
     {
         let note = format!(
             "헤이+'{word}' — 호출어와 조금 비슷, 곡 담기 꼴 '{}' → 판단 모델에 물음",
@@ -583,7 +604,7 @@ pub fn decide(text: &str, words: &[String]) -> Decision {
             intent: None,
             note: Some(note),
             span,
-            ask: Some(JudgeAsk { word, heard, query: q }),
+            ask: Some(JudgeAsk { word, heard, query: q, pick }),
             rest: Some(rest),
         };
     }
@@ -640,6 +661,8 @@ pub enum Intent {
     Play(String),
     /// "밤편지 바로 틀어줘" — 찾은 곡을 지금 곡 자리에 넣고 넘어간다(대기열은 그대로). 검색어
     PlayNow(String),
+    /// 여러 곡 — 「신나는 노래 추천해줘」(목록을 보여 주고 확인), 「미쿠 노래 3곡 담아줘」(바로 담기)
+    Pick(Pick),
     /// 부르기만 했거나 명령 동사는 있는데 곡명이 없다("헤이 음악봇", "헤이 음악봇 노래 틀어줘") — 짧게 되묻는다
     AskTitle,
     /// "그만 틀어"·"꺼 줘"·"일시정지" — 전부 **일시정지**(대기열과 위치를 지킨다). 정지·비우기는 음성으로 하지 않는다
@@ -861,7 +884,7 @@ fn parse_control(joined: &str) -> Option<(Intent, &'static str)> {
 
 /// 곡명 자리에서 「바로」를 뗀다 — "밤편지 (지금) 바로"·"(지금) 바로 밤편지". 없으면 `None`.
 /// 곡 이름의 일부로 보이는 「바로」("바로 너", "바로 이 순간", "… 바로 지금")는 떼지 않는다
-fn strip_now(q: &str) -> Option<String> {
+pub(super) fn strip_now(q: &str) -> Option<String> {
     static RE: std::sync::OnceLock<(Regex, Regex, Regex)> = std::sync::OnceLock::new();
     let (only, head, tail) = RE.get_or_init(|| {
         let mark = r"(?:(?:지금|당장)[\s,.]*)?(?:바로|바루|빠로)(?:[\s,.]*좀)?";
@@ -974,12 +997,42 @@ pub fn parse_play(rest: &str) -> Intent {
     parse_play_why(rest).0
 }
 
+/// 어느 규칙에도 안 걸린 말 — 명령 동사가 없다.
+const NO_VERB: &str = "끝에 명령 동사 없음";
+
+/// 규칙이 아무 뜻도 찾지 못한 말인가(부정·물음·섞인 명령은 뜻을 안 것이다). 곡 이름만 말했을 수 있다.
+pub(super) fn without_verb(rest: &str) -> bool {
+    parse_play_why(rest) == (Intent::NotCommand, NO_VERB)
+}
+
+/// 목소리 대답을 켜고 끄거나 묻는 말인가.
+pub(super) fn is_voice_switch(text: &str) -> bool {
+    parse_voice_reply(text).is_some()
+}
+
+/// 발화 **맨 앞**에서 「헤이 + 정확한 호출어」로 또렷하게 불렀으면 그 뒤 말. 비슷하게 들린 호출어, 헤이가 빠진 것,
+/// 호출어에 붙여 쓴 것, 말 중간에 나온 호출어는 아니다 — 동사 없이 곡 이름만 말한 것은 이때만 받는다. 「헤이」도 투덜대는 말이나
+/// 다른 낱말일 수 있는 꼴(에이·해외·하이)이면 아니다.
+pub(super) fn clear_call(text: &str, words: &[String]) -> Option<String> {
+    let found = wake_regex(words)?.captures(text)?;
+    if !matches!(found[1].to_lowercase().as_str(), "헤이" | "해이" | "헤의" | "해의" | "헤일" | "hey") {
+        return None;
+    }
+    // 「야, 헤이 음악봇」의 군말까지만.
+    if alnum_count(&text[..found.get(1)?.start()]) > 1 {
+        return None;
+    }
+    after_name(&text[found.get(2)?.end()..]).filter(|(rest, weak)| !weak && !rest.is_empty()).map(|(rest, _)| rest)
+}
+
 /// [`parse_play`] + 판정 이유(진단 표시용)
 fn parse_play_why(rest: &str) -> (Intent, &'static str) {
     let rest = rest.trim();
     if rest.is_empty() {
         return (Intent::AskTitle, "부르기만 함");
     }
+    let moved = picking::reorder(rest);
+    let rest = moved.as_deref().unwrap_or(rest);
     let words: Vec<String> = rest
         .split_whitespace()
         .map(|w| {
@@ -989,6 +1042,11 @@ fn parse_play_why(rest: &str) -> (Intent, &'static str) {
         })
         .filter(|w| !w.is_empty())
         .collect();
+    let words = picking::without_unheard(words);
+    // 「발라드 말고 신나는 노래 추천해 줄래?」 — 부정·물음 규칙보다 먼저 본다(하지 말라는 말은 거기서 거른다).
+    if let Some(pick) = picking::recommend(rest, &words) {
+        return (Intent::Pick(pick), "추천 부탁");
+    }
     let joined = words.concat().to_lowercase();
     let question = rest
         .trim_end_matches(['.', '!', '~', '…', ' '])
@@ -1017,7 +1075,7 @@ fn parse_play_why(rest: &str) -> (Intent, &'static str) {
         return (Intent::Skip, "넘기기 말");
     }
     let Some(c) = verb_regex().captures(rest) else {
-        return (Intent::NotCommand, "끝에 명령 동사 없음");
+        return (Intent::NotCommand, NO_VERB);
     };
     let mut q = c
         .name("q")
@@ -1065,6 +1123,9 @@ fn parse_play_why(rest: &str) -> (Intent, &'static str) {
         return (Intent::AskTitle, "곡명 없음");
     }
     let q: String = q.chars().take(MAX_QUERY_CHARS).collect();
+    if let Some(pick) = picking::several(&q, queues_only(rest)) {
+        return (Intent::Pick(pick), "여러 곡 담기");
+    }
     // "바로 넣어줘·담아줘"는 대기열에 담으라는 말이다 — 지금 곡을 끊지 않는다
     if now && !queues_only(rest) {
         return (Intent::PlayNow(q), "바로 틀기");
@@ -1114,6 +1175,8 @@ pub fn decide_typed(text: &str) -> Typed {
     Typed::Command(match parse_play_why(&format!("링크곡 {}", rest.join(" "))).0 {
         Intent::PlayNow(_) => Intent::PlayNow(url),
         Intent::Play(_) => Intent::Play(url),
+        // 주소 하나는 한 곡이다. 「이거랑 비슷한 노래 추천해줘 <주소>」는 무슨 곡인지 몰라 고를 수 없다.
+        Intent::Pick(pick) => if pick.ask { Intent::NotCommand } else { Intent::Play(url) },
         other => other,
     })
 }
@@ -1219,6 +1282,52 @@ pub fn weak_title(text: &str, no_speech: f64) -> Option<String> {
 mod tests {
     use super::*;
 
+    /// 동사 없는 곡 이름은 또렷한 호출어 뒤에서만.
+    #[test]
+    fn only_a_clear_call_takes_a_bare_title() {
+        let words = effective_wake(&[]);
+        for (text, rest) in [
+            ("헤이 음악봇, 보쿠노코토", "보쿠노코토"),
+            ("헤이 음악 봇 리제 멜트.", "리제 멜트."),
+            ("야, 헤이 음악봇 밤편지", "밤편지"),
+            ("헤이 음악봇아 밤편지", "밤편지"),
+        ] {
+            assert_eq!(clear_call(text, &words).as_deref(), Some(rest), "{text}");
+            assert_eq!(decide(text, &words).intent, None, "{text}");
+        }
+        for text in [
+            "헤이 음악볶 보쿠노코토", "헤이 음악도 보쿠노코토", "음악봇 보쿠노코토", "헤이 음악봇이 보쿠노코토", "헤이 음악봇밤편지", "헤이 음악봇이랑 놀자",
+            "내가 어제 헤이 음악봇 밤편지", "헤이 음악봇", "보쿠노코토", "에이 음악봇 별로야", "해외 음악봇 밤편지", "하이 음악봇 반가워", "페이 음악봇 밤편지",
+        ] {
+            assert_eq!(clear_call(text, &words), None, "{text}");
+        }
+    }
+
+    /// 비슷하게 들린 호출어(v5.05 에서 넓어진 것까지)는 「틀어줘」 같은 동사가 있어야 한다. 동사가 없으면 곡 이름으로도,
+    /// 판단 모델 후보로도 가지 않는다.
+    #[test]
+    fn a_misheard_wake_word_needs_a_verb() {
+        let words = effective_wake(&[]);
+        for call in [
+            "헤이 음악볶", "헤이 음악본", "헤이 음악부", "헤이 음악도", "헤이 음마구", "헤이 마참봇", "헤이 마참보", "에이 마참보", "에이 음악봇", "에이 음악부", "해 음악봇",
+            "해 음악부", "A 음악볶", "A 음악부", "베이 음악본", "배이 음악봇", "음악본", "음악봇", "음악부", "마참보", "페이 음악봇", "하이 음악봇",
+        ] {
+            for said in ["밤편지", "리제 멜트", "미쿠 노래", "미쿠 노래 3곡", "신나는 노래", "오늘 뭐 먹지", "진짜 재밌다", "신입 뽑는대"] {
+                let text = format!("{call} {said}");
+                let got = decide(&text, &words);
+                assert_eq!((got.intent, got.ask), (None, None), "{text}");
+                assert_eq!(clear_call(&text, &words), None, "{text}");
+            }
+            // 동사가 있으면 예전처럼 담거나 판단 모델에 묻는다.
+            let text = format!("{call} 밤편지 틀어줘");
+            let got = decide(&text, &words);
+            assert!(got.intent == Some(Intent::Play("밤편지".into())) || got.ask.is_some(), "{text}: {got:?}");
+            let text = format!("{call} 미쿠 노래 3곡 담아줘");
+            let got = decide(&text, &words);
+            assert!(matches!(got.intent, Some(Intent::Pick(_))) || got.ask.is_some_and(|ask| ask.pick.is_some()), "{text}");
+        }
+    }
+
     /// 멘션 글 — 음성과 같은 명령, 그리고 링크.
     #[test]
     fn typed_commands() {
@@ -1279,6 +1388,52 @@ mod tests {
 
     fn d() -> Vec<String> {
         vec![DEFAULT_WAKE.into()]
+    }
+
+    fn picked(text: &str) -> Option<Pick> {
+        match decide(text, &d()).intent {
+            Some(Intent::Pick(pick)) => Some(pick),
+            _ => None,
+        }
+    }
+
+    /// 「추천해줘」는 목록, 개수나 범위를 말한 「담아줘」는 여러 곡, 「○○ 노래 틀어줘」는 예전처럼 한 곡.
+    #[test]
+    fn several_songs() {
+        let pick = picked("헤이 음악봇, 비 오는 날 듣기 좋은 노래 추천해 줄래?").unwrap();
+        assert_eq!((pick.words.as_str(), pick.count, pick.ask), ("비 오는 날 듣기 좋은 노래", None, true));
+        let pick = picked("헤이 음악봇 요네즈 켄시 노래 3개 틀어줘").unwrap();
+        assert_eq!((pick.words.as_str(), pick.count, pick.ask), ("요네즈 켄시 노래", Some(3), false));
+        // 여러 곡은 지금 곡을 끊지 않는다.
+        assert!(picked("헤이 음악봇 신나는 노래 5곡 바로 틀어줘").is_some_and(|pick| !pick.ask));
+        for (text, title) in [
+            ("헤이 음악봇 신나는 노래 틀어줘", "신나는 노래"),
+            ("헤이 음악봇 아이유 노래 틀어줘", "아이유 노래"),
+            ("헤이 음악봇 신나는 노래 한 곡 담아줘", "신나는 노래 한 곡"),
+            ("헤이 음악봇 신나는 노래 추천해서 틀어줘", "신나는 노래 추천해서"),
+            ("헤이 음악봇 리제 멜트 담아줘", "리제 멜트"),
+        ] {
+            assert_eq!(decide(text, &d()).intent, Some(Intent::Play(title.into())), "{text}");
+        }
+        // 「안」이 들어도 하지 말라는 말이 아니다.
+        assert_eq!(picked("헤이 음악봇 안 유명한 노래 추천해줘").unwrap().words, "안 유명한 노래");
+        assert_eq!(picked("헤이 음악봇 안 유명한 노래 세 곡 담아줘").unwrap().count, Some(3));
+        assert_eq!(picked("헤이 음악봇 노래 추천 안 해줘도 돼"), None);
+        // 헤이가 빠져도 무엇을 고를지 말하면 받는다. 봇을 추천하는 말은 받지 않는다.
+        assert!(picked("음악봇 신나는 노래 추천해줘").is_some());
+        for text in ["음악봇 추천해줘", "헤이 음악도 추천해줘", "헤이 음악봇 노래 추천하지 마", "헤이 음악봇 자동추천 해줘", "노래 추천해줘"] {
+            assert_eq!(picked(text), None, "{text}");
+        }
+        // 기록에 남는 판정 근거에 고를 말이 들지 않는다.
+        assert!(!decide("헤이 음악봇 새벽 감성 노래 추천해줘", &d()).note.unwrap().contains("새벽"));
+        assert!(matches!(
+            decide_typed("미쿠 인기곡 랜덤으로 몇개 담아줘(최신꺼 위주)"),
+            Typed::Command(Intent::Pick(Pick { count: None, ask: false, .. }))
+        ));
+        assert_eq!(
+            decide_typed("https://youtu.be/dQw4w9WgXcQ 노래 5곡 담아줘"),
+            Typed::Command(Intent::Play("https://youtu.be/dQw4w9WgXcQ".into()))
+        );
     }
 
     #[test]
@@ -1619,7 +1774,7 @@ mod tests {
             "멈춰 줄래?", "꺼 줄래?", "그만 들을까?", "불 꺼줘", "티비 꺼줘", "마이크 꺼 줘", "게임 그만하자", "정지 화면이야",
             "다시 해봐", "다시 말해줘", "계속 말해봐", "이어서 하자", "다시 틀어 줄래?", "계속 그러네",
             "뭐야", "뭐야?", "이거 뭐야", "지금 뭐야?", "지금 뭐 해?", "지금 몇 시야", "그 노래 뭐야", "아까 노래 뭐야",
-            "방금 노래 뭐였지", "제일 좋은 노래 뭐야?", "노래 추천해줘", "이 노래 어때?", "이 노래 좋다", "이 노래 뭐가 좋아",
+            "방금 노래 뭐였지", "제일 좋은 노래 뭐야?", "노래 추천하지 마", "이 노래 어때?", "이 노래 좋다", "이 노래 뭐가 좋아",
             "다음 주에 뭐 해?", "다음 판 뭐야", "다음에 하자", "다음 사람 누구야?", "다음 맵 뭐야?", "다음 노래 좋다",
             "소리 들려?", "소리 안 들려", "소리 왜 이렇게 커?", "소리가 작아", "볼륨 좀", "볼륨 몇이야?", "볼륨 50이야?",
             "내 소리 좀 줄여줘", "게임 소리 줄여줘", "마이크 소리 키워줘", "볼륨 오오", "볼륨 십백", "소리 이상해", "소리 지르지 마",
@@ -1903,7 +2058,8 @@ mod tests {
             Some(JudgeAsk {
                 word: "음마구".into(),
                 heard: "헤이 음마구 밤편지 틀어줘".into(),
-                query: "밤편지".into()
+                query: "밤편지".into(),
+                pick: None,
             })
         );
         // 곡명 자리(앞·뒤 글자 수) — 사이드카 곡명 다시 받아쓰기에 쓴다
