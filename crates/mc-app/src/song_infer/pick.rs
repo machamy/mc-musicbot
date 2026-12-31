@@ -704,8 +704,8 @@ async fn heard_in_chart(mut batch: Vec<Song>, today: NaiveDate, runner: &Runner<
     (batch, low)
 }
 
-/// 이 가수의 대표곡이 바닥을 넘나. 넘지 못하는 작은 가수면 바닥 없이 그 안에서 많이 들은 곡을 고른다.
-async fn is_known(curated: &Curated, lists: &[Vec<SearchHit>], all_time: bool, runner: &Runner<'_>) -> bool {
+/// 조회수 바닥을 그대로 둘까(참이면 둔다). 이 가수의 대표곡이 바닥을 넘거나, 유튜브가 답하지 않아 모르면 둔다. 넘지 못하는 작은 가수면 바닥 없이 그 안에서 많이 들은 곡을 고른다.
+async fn keeps_floor(curated: &Curated, lists: &[Vec<SearchHit>], all_time: bool, runner: &Runner<'_>) -> bool {
     let known = |hits: &[SearchHit]| {
         hits.iter().any(|hit| {
             hit.views.is_some_and(|views| views >= FLOOR)
@@ -813,7 +813,7 @@ async fn gather(want: &Want, curated: &Curated, around: &Around, wants: Wants, r
     let lists: Vec<Vec<SearchHit>> = lists.into_iter().flatten().collect();
     let guessed = want.today.checked_sub_days(Days::new(WITHIN_A_YEAR)).and_then(|day| day.and_hms_opt(0, 0, 0)).map(|at| at.and_utc().timestamp());
     let floor = !want.scope.hidden
-        && (curated.singer.trim().is_empty() || is_known(curated, &lists, all_time, runner).await);
+        && (curated.singer.trim().is_empty() || keeps_floor(curated, &lists, all_time, runner).await);
     let mut pool: Vec<Candidate> = rank::rank(&lists, wants, around.max_minutes)
         .kept
         .into_iter()

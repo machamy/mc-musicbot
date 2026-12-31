@@ -196,6 +196,8 @@ fn counts_and_reasons_are_told() {
     let (count, why) = wanted_count(Some(30));
     assert!(count == MAX_COUNT && why.unwrap().contains("10곡까지"));
     let full = || VoiceError::QueueFull("한 사람이 담을 수 있는 5곡을 다 채웠어요.".into());
+    let rule = VoiceError::Blocked("차단 규칙 때문에 담을 수 없어요: 제목 **[나쁜](https://a.b)** ||말||".into());
+    assert_eq!(missed_notes(&[(0, rule)]), ["1곡은 못 담았어요: 차단 규칙 때문에 담을 수 없어요: 제목 (나쁜)(https://a.b) 말"]);
     let notes = missed_notes(&[(0, VoiceError::Duplicate), (1, full()), (2, full())]);
     assert_eq!(notes.len(), 2);
     assert!(notes[0].starts_with("1곡은") && notes[1].starts_with("2곡은") && notes[1].contains("5곡을 다"));

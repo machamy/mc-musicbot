@@ -355,7 +355,17 @@ fn plain_title(track: &TrackRef) -> String {
 }
 
 pub(super) fn plain_text(title: &str) -> String {
-    let title: String = title
+    let title = unmarked(title);
+    if title.chars().count() > 50 {
+        format!("{}…", title.chars().take(49).collect::<String>())
+    } else {
+        title
+    }
+}
+
+/// 꾸밈 글자를 뗀 한 줄.
+fn unmarked(text: &str) -> String {
+    let text: String = text
         .chars()
         .map(|c| match c {
             '[' | '{' => '(',
@@ -366,12 +376,7 @@ pub(super) fn plain_text(title: &str) -> String {
             c => c,
         })
         .collect();
-    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
-    if title.chars().count() > 50 {
-        format!("{}…", title.chars().take(49).collect::<String>())
-    } else {
-        title
-    }
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// 「1.2억」, 「88만」, 「9,300」 — 한눈에 보이는 만큼만.
@@ -475,6 +480,8 @@ fn missed_notes(missed: &[(usize, VoiceError)]) -> Vec<String> {
     for (_, error) in missed {
         let why = match error {
             VoiceError::Duplicate => "이미 나오고 있거나 대기열에 있어요.".to_string(),
+            // 차단 규칙에는 사람이 적은 글자가 그대로 들어 있다.
+            VoiceError::Blocked(why) => unmarked(why),
             other => other.message(),
         };
         match reasons.iter_mut().find(|(known, _)| *known == why) {
