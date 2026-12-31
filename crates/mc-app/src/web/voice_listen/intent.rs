@@ -1018,8 +1018,8 @@ pub(super) fn clear_call(text: &str, words: &[String]) -> Option<String> {
     if !matches!(found[1].to_lowercase().as_str(), "헤이" | "해이" | "헤의" | "해의" | "헤일" | "hey") {
         return None;
     }
-    // 「야, 헤이 음악봇」의 군말까지만.
-    if alnum_count(&text[..found.get(1)?.start()]) > 1 {
+    // 앞에 한 글자라도 있으면 하던 말에 이어진 것일 수 있다.
+    if alnum_count(&text[..found.get(1)?.start()]) > 0 {
         return None;
     }
     after_name(&text[found.get(2)?.end()..]).filter(|(rest, weak)| !weak && !rest.is_empty()).map(|(rest, _)| rest)
@@ -1289,7 +1289,6 @@ mod tests {
         for (text, rest) in [
             ("헤이 음악봇, 보쿠노코토", "보쿠노코토"),
             ("헤이 음악 봇 리제 멜트.", "리제 멜트."),
-            ("야, 헤이 음악봇 밤편지", "밤편지"),
             ("헤이 음악봇아 밤편지", "밤편지"),
         ] {
             assert_eq!(clear_call(text, &words).as_deref(), Some(rest), "{text}");
@@ -1297,7 +1296,7 @@ mod tests {
         }
         for text in [
             "헤이 음악볶 보쿠노코토", "헤이 음악도 보쿠노코토", "음악봇 보쿠노코토", "헤이 음악봇이 보쿠노코토", "헤이 음악봇밤편지", "헤이 음악봇이랑 놀자",
-            "내가 어제 헤이 음악봇 밤편지", "헤이 음악봇", "보쿠노코토", "에이 음악봇 별로야", "해외 음악봇 밤편지", "하이 음악봇 반가워", "페이 음악봇 밤편지",
+            "내가 어제 헤이 음악봇 밤편지", "야, 헤이 음악봇 밤편지", "헤이 음악봇", "보쿠노코토", "에이 음악봇 별로야", "해외 음악봇 밤편지", "하이 음악봇 반가워", "페이 음악봇 밤편지",
         ] {
             assert_eq!(clear_call(text, &words), None, "{text}");
         }
