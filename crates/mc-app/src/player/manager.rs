@@ -77,6 +77,13 @@ pub enum CancelOutcome {
     NotFound,
 }
 
+/// 되돌린 부탁 하나 — 대기열에서 뺀 것과, 나오다 멈춘 것.
+#[derive(Debug, Default)]
+pub struct Undone {
+    pub removed: Vec<QueueItem>,
+    pub stopped: Option<QueueItem>,
+}
+
 impl PlayerManager {
     pub fn new(
         db: Arc<Db>,
@@ -577,30 +584,43 @@ impl PlayerManager {
         Ok(state)
     }
 
-    /// 아직 틀지 않은 항목들만 뺀다 — 「방금 담은 곡 빼기」. 지금 나오는 곡과 이미 튼 곡은 건드리지 않는다.
-    /// 뺀 항목을 돌려준다.
-    pub async fn remove_waiting(&self, guild_id: u64, item_ids: &[String]) -> Vec<QueueItem> {
+    /// 한 부탁으로 담은 항목들을 되돌린다 — 「방금 담은 곡 빼기」. 대기열에 있는 것은 빼고, **지금 곡이 그 항목이면** 멈추고
+    /// 다음 곡으로 넘긴다. 취소([`Self::cancel_by_id`])처럼 전체 반복이어도 돌아오지 않는다. 다른 곡이 됐으면 건드리지 않는다.
+    /// 소리를 끊으려면 `coordinator.swap` 안에서 부른다.
+    pub async fn undo_request(&self, guild_id: u64, item_ids: &[String], by: u64) -> Undone {
         let _g = self.gate.lock().await;
         let eff = self.effective_settings(guild_id);
         let mut state =
             self.db
                 .load_guild_state(guild_id, eff.effective_volume, eff.autoplay_default);
+        // 저장된 순서는 낡았을 수 있다 — 화면에 보이는 순서로 맞춘 뒤에 빼야 보이던 다음 곡이 나온다.
+        self.prepare_scored_queue(&mut state);
         let (removed, kept): (Vec<QueueItem>, Vec<QueueItem>) =
             state.upcoming.drain(..).partition(|item| item_ids.contains(&item.id));
         state.upcoming = kept;
-        if removed.is_empty() {
-            return removed;
-        }
-        for item in &removed {
+        let stopped = state.current_item.take_if(|current| item_ids.contains(&current.id));
+        for item in removed.iter().chain(&stopped) {
             let _ = self.remote.clear_item_runtime(&item.id);
         }
-        self.db.save_guild_state(&state);
-        self.note_queue_len(&state);
-        self.log.info(
-            "Queue",
-            &format!("Removed {} songs of one request for guild {guild_id}.", removed.len()),
-        );
-        removed
+        if let Some(current) = &stopped {
+            self.record_play(guild_id, current, PlayOutcome::Skipped);
+            push_recent(&mut state, current.track.clone());
+            promote_if_idle(&mut state);
+            self.hold_current(&state, Some(by));
+        }
+        if stopped.is_some() || !removed.is_empty() {
+            self.db.save_guild_state(&state);
+            self.note_queue_len(&state);
+            self.log.info(
+                "Queue",
+                &format!(
+                    "Took back one request for guild {guild_id}: {} queued, current {}.",
+                    removed.len(),
+                    if stopped.is_some() { "stopped" } else { "kept" }
+                ),
+            );
+        }
+        Undone { removed, stopped }
     }
 
     /// 특정 QueueItem 을 id 로 취소한다. 대기열에 있으면 제거, 현재 재생 중이면 끈다.
@@ -1771,19 +1791,26 @@ pub(crate) mod tests {
         cleanup(player, remote, root);
     }
 
-    /// 「방금 담은 곡 빼기」 — 나오는 곡과 남의 곡은 그대로다.
+    /// 「방금 담은 곡 빼기」 — 남의 곡은 그대로다. 지금 곡은 그 부탁으로 담은 것일 때만 멈춘다.
     #[tokio::test]
-    async fn remove_waiting_spares_the_current_song() {
-        let (player, remote, root) = temp_player("remove-waiting");
+    async fn undo_takes_back_only_that_request() {
+        let (player, remote, root) = temp_player("undo-request");
         for id in ["a", "b", "c", "d"] {
             player.enqueue(80, user_item(id, 1), false).await;
         }
-        let ids: Vec<String> = ["a", "b", "d", "없음"].map(String::from).to_vec();
-        let removed = player.remove_waiting(80, &ids).await;
-        assert_eq!(removed.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(), vec!["b", "d"]);
+        let ids = |list: &[&str]| list.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+        let undone = player.undo_request(80, &ids(&["b", "없음"]), 1).await;
+        assert_eq!((undone.removed.len(), undone.stopped.is_none()), (1, true));
         let state = player.get_state(80).await;
-        assert_eq!((current_id(&state), queue_ids(&state)), ("a", vec!["c"]));
-        assert!(player.remove_waiting(80, &ids).await.is_empty());
+        assert_eq!((current_id(&state), queue_ids(&state)), ("a", vec!["c", "d"]));
+        // 지금 곡과 대기열에 걸친 부탁 — 남의 곡으로 넘어간다.
+        let undone = player.undo_request(80, &ids(&["a", "d"]), 1).await;
+        assert_eq!(undone.stopped.unwrap().id, "a");
+        let state = player.get_state(80).await;
+        assert_eq!((current_id(&state), queue_ids(&state)), ("c", vec![]));
+        let again = player.undo_request(80, &ids(&["a", "d"]), 1).await;
+        assert!(again.removed.is_empty() && again.stopped.is_none());
+        assert_eq!(current_id(&player.get_state(80).await), "c");
         cleanup(player, remote, root);
     }
 

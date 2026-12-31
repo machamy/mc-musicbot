@@ -585,6 +585,8 @@ fn requests_carry_only_the_ask_and_titles() {
         charts: vec!["한국 인기곡".into()],
         ..around()
     };
+    let judge = judge_request(&want("미쿠 2026 노래", 5), &curated(&[]), &["가".into()], 14);
+    assert_eq!(judge["thinking"]["type"], "disabled", "후보마다 따지다 시간을 넘긴다");
     let body = curate_request(&want("미쿠 2026 노래", 5), &around);
     let user: Value = serde_json::from_str(body["messages"][0]["content"].as_str().unwrap()).unwrap();
     assert_eq!(user["today"], json!("2026-12-26"));
@@ -629,34 +631,36 @@ fn short_titles_match_whole_words_only() {
     assert_eq!(own_title(&track("채널 - 어떤 노래 MV")), "어떤 노래 MV");
 }
 
+struct Real(crate::media::ytdlp::YtDlp);
+impl Sources for Real {
+    fn find<'a>(&'a self, find: &'a Find) -> BoxFuture<'a, Vec<SearchHit>> {
+        Box::pin(self.0.search_dated(&find.query, find.count, find.by_views, find.this_year))
+    }
+    fn dates<'a>(&'a self, ids: &'a [String]) -> BoxFuture<'a, HashMap<String, VideoDates>> {
+        Box::pin(self.0.video_dates(ids))
+    }
+    fn chart<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Vec<TrackRef>> {
+        Box::pin(async { Vec::new() })
+    }
+    fn barred(&self, _: &TrackRef) -> bool {
+        false
+    }
+}
+
+fn real() -> Real {
+    Real(crate::media::ytdlp::YtDlp {
+        exe: std::env::var("YTDLP").unwrap_or_else(|_| "yt-dlp".into()),
+        browser_profile: String::new(),
+        cookie_file: None,
+        retry_rounds: 1,
+    })
+}
+
 /// 실제 유튜브로 고르기. Claude 자리에는 정해 둔 답을 넣는다(거르기는 모두 통과) — 검색·조회수 바닥·시기 확인만 본다.
 /// `YTDLP=… cargo test --release live_picks -- --ignored --nocapture`
 #[tokio::test]
 #[ignore]
 async fn live_picks() {
-    struct Real(crate::media::ytdlp::YtDlp);
-    impl Sources for Real {
-        fn find<'a>(&'a self, find: &'a Find) -> BoxFuture<'a, Vec<SearchHit>> {
-            Box::pin(self.0.search_dated(&find.query, find.count, find.by_views, find.this_year))
-        }
-        fn dates<'a>(&'a self, ids: &'a [String]) -> BoxFuture<'a, HashMap<String, VideoDates>> {
-            Box::pin(self.0.video_dates(ids))
-        }
-        fn chart<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Vec<TrackRef>> {
-            Box::pin(async { Vec::new() })
-        }
-        fn barred(&self, _: &TrackRef) -> bool {
-            false
-        }
-    }
-    let real = || {
-        Real(crate::media::ytdlp::YtDlp {
-            exe: std::env::var("YTDLP").unwrap_or_else(|_| "yt-dlp".into()),
-            browser_profile: String::new(),
-            cookie_file: None,
-            retry_rounds: 1,
-        })
-    };
     let miku = Curated {
         singer: "初音ミク".into(),
         singer_names: vec!["Hatsune Miku".into(), "하츠네 미쿠".into(), "ミク".into()],
@@ -688,5 +692,30 @@ async fn live_picks() {
             assert!(song.views.unwrap_or(0) >= NEW_FLOOR, "무명 곡이 섞였다");
         }
         println!("   모자란 까닭: {short:?}");
+    }
+}
+
+/// 실제 Claude + 유튜브로 여러 곡 고르기. 비용이 든다(묶음마다 두 번씩). `CASE` 로 묶음을 고른다.
+#[tokio::test]
+#[ignore]
+async fn live_v508_picks() {
+    let first = std::env::var("CASE").is_ok_and(|case| case == "0");
+    let words: &[&str] = if first { &["미쿠 2026노래", "최신 위주 미쿠 인기곡 랜덤으로"] } else { &["신나는 노래", "비 오는 날 듣기 좋은 노래", "잔잔한 일본 노래"] };
+    let infer = super::super::tests::live_brain(words.len() * 2);
+    let now = chrono::Utc::now().date_naive();
+    for words in words {
+        let want = Want { scope: Scope::read(words, now), words: words.to_string(), count: 5, whole: None, typed: true, today: now };
+        let around = Around { max_minutes: 10, ..Around::default() };
+        let (picked, notes) = infer.pick(&want, &around, &real(), Instant::now() + PICK_LIMIT).await;
+        println!("== {words}\n   {}", notes.line());
+        match picked {
+            Picked::Songs { songs, short, about } => {
+                for song in &songs {
+                    println!("   * {} | {} | {:?}회 | {:?} | {}", song.track.display_title(), channel(&song.track), song.views, song.when, song.track.content_id);
+                }
+                println!("   한 마디: {about} / 모자란 까닭: {short:?}");
+            }
+            other => println!("   {other:?}"),
+        }
     }
 }

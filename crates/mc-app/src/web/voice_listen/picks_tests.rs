@@ -106,9 +106,11 @@ fn undo_works_once_and_only_for_the_one_who_added() {
     assert_eq!(desk.take_added(ME, &token, now).unwrap_err(), Miss::Gone);
     let token = desk.remember(added());
     assert_eq!(desk.take_added(ME, &token, now + UNDO_TTL).unwrap_err(), Miss::Gone);
-    assert!(undone_text(3, &["가".into(), "나".into()]).contains("나머지 1곡은"));
-    assert!(!undone_text(1, &["가".into()]).contains("나머지"));
-    assert!(undone_text(2, &[]).contains("뺄 곡이 없어요"));
+    assert!(undone_text(3, &["가".into(), "나".into()], None).contains("나머지 1곡은"));
+    assert!(!undone_text(1, &["가".into()], None).contains("나머지"));
+    assert!(undone_text(2, &[], None).contains("뺄 곡이 없어요"));
+    assert_eq!(undone_text(1, &[], Some("가")).trim(), "↩ 나오던 「가」 곡을 껐어요.");
+    assert!(undone_text(3, &["나".into()], Some("가")).contains("대기열에서도 1곡을 뺐어요. 나머지 1곡은"));
 }
 
 /// 곡 이름만 부른 말 — 곡이 아니었으면 글에는 쓰는 법을 답하고, 음성은 곡인지 알기 전의 거절에도 조용하다.

@@ -3049,3 +3049,93 @@ async fn live_bare_titles() {
         println!("{line}");
     }
 }
+
+/// 부른 횟수를 세고 `left` 를 다 쓰면 더 부르지 않는다.
+struct Counted {
+    inner: AnthropicBrain,
+    left: AtomicUsize,
+}
+
+impl Counted {
+    fn take(&self) -> Result<(), String> {
+        self.left.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1)).map(drop).map_err(|_| "시험 호출 수를 다 씀".into())
+    }
+}
+
+impl SongBrain for Counted {
+    fn plan<'a>(&'a self, ask: &'a SongAsk) -> BoxFuture<'a, Result<(Plan, Usage), String>> {
+        Box::pin(async move { self.take()?; self.inner.plan(ask).await })
+    }
+    fn choose<'a>(&'a self, ask: &'a SongAsk, plan: &'a Plan, lines: &'a [String]) -> BoxFuture<'a, Result<(Choice, Usage), String>> {
+        Box::pin(async move { self.take()?; self.inner.choose(ask, plan, lines).await })
+    }
+    fn guess<'a>(&'a self, ask: &'a SongAsk) -> BoxFuture<'a, Result<(Vec<Guess>, Usage), String>> {
+        Box::pin(async move { self.take()?; self.inner.guess(ask).await })
+    }
+    fn curate<'a>(&'a self, want: &'a pick::Want, around: &'a pick::Around) -> BoxFuture<'a, Result<(pick::Curated, Usage), String>> {
+        Box::pin(async move {
+            self.take()?;
+            let got = self.inner.curate(want, around).await;
+            println!("   [{}] AI 가 읽은 것: {:?}", want.words, got.as_ref().map(|(curated, _)| curated));
+            got
+        })
+    }
+    fn judge<'a>(
+        &'a self,
+        want: &'a pick::Want,
+        curated: &'a pick::Curated,
+        lines: &'a [String],
+        limit: usize,
+    ) -> BoxFuture<'a, Result<(Vec<pick::Fit>, Usage), String>> {
+        Box::pin(async move {
+            self.take()?;
+            let got = self.inner.judge(want, curated, lines, limit).await;
+            let fits: Vec<usize> = got.iter().flat_map(|(fits, _)| fits.iter().map(|fit| fit.index)).collect();
+            println!("   [{}] 후보 {}개 가운데 남긴 것 {fits:?}. 뺀 것:", want.words, lines.len());
+            for (index, line) in lines.iter().enumerate().filter(|(index, _)| !fits.contains(index)) {
+                println!("      {index} {line}");
+            }
+            got
+        })
+    }
+}
+
+pub(super) fn live_brain(calls: usize) -> SongInfer {
+    let (key, _) = crate::player::drift_filter::load_api_key(&std::env::temp_dir()).expect("키가 없어요");
+    let inner = AnthropicBrain::new(key).unwrap();
+    SongInfer::with_brain(Arc::new(Counted { inner, left: AtomicUsize::new(calls) }), HARD_CAP)
+}
+
+const LIVE_BARE: [(&str, bool); 14] = [
+    ("보쿠노코토", false), ("리제 멜트", false), ("리제 멜트", true), ("요루니카케루", false), ("아이유 밤편지", false), ("사건의 지평선", true), ("미쿠 노래", false),
+    ("오늘 뭐 먹지", false), ("내일 몇 시에 모여", false), ("이거 진짜 재밌다", false), ("나 먼저 잘게", false), ("어제 그 영화 봤어", true), ("배터리 다 됐다", false), ("비 온다", false),
+];
+
+/// 실제 Claude + 유튜브로 곡 이름만 부르기. 비용이 든다(최대 26번). 실행법은 `live_v505_songs` 와 같다.
+#[tokio::test]
+#[ignore]
+async fn live_v508_bare() {
+    // `SAID=말,말` 을 주면 그 말만 음성으로 들은 것으로 본다.
+    let picked = std::env::var("SAID").unwrap_or_default();
+    let mut said: Vec<(&str, bool)> = picked.split(',').filter(|said| !said.is_empty()).map(|said| (said, false)).collect();
+    let infer = live_brain(if said.is_empty() { 26 } else { 7 });
+    if said.is_empty() {
+        said.extend(LIVE_BARE);
+    }
+    let ytdlp = crate::media::ytdlp::YtDlp {
+        exe: std::env::var("YTDLP").unwrap_or_else(|_| "yt-dlp".into()),
+        browser_profile: String::new(),
+        cookie_file: None,
+        retry_rounds: 1,
+    };
+    for (said, typed) in said {
+        let rule = crate::web::voice_listen::naming::read(said, typed).is_some();
+        let report = infer.infer(&bare(said, typed), &ytdlp).await;
+        let got = match &report.outcome {
+            Outcome::Picked { track, .. } => format!("{} | {} | {}", track.display_title(), track.artist.as_deref().unwrap_or(""), track.content_id),
+            other => format!("{other:?}"),
+        };
+        let plan = report.plan.as_ref().map(|plan| (plan.kind, plan.label.clone(), plan.confidence));
+        println!("{said} (글={typed}, 규칙 통과={rule}) → {got}\n   AI {plan:?} | {:.1}초 {}회", report.elapsed.as_secs_f64(), report.calls);
+    }
+}

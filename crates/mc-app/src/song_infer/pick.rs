@@ -1275,6 +1275,8 @@ pub fn judge_request(want: &Want, curated: &Curated, lines: &[String], limit: us
             "additionalProperties": false
         }),
     );
+    // 후보마다 따지느라 생각이 길어진다 — 2027-01-01 실제로 후보 40개에서 14초를 넘겨 한 곡도 못 골랐다. 한 줄씩 거르기만 하면 된다.
+    body["thinking"] = json!({ "type": "disabled" });
     body["max_tokens"] = json!(4096);
     body
 }

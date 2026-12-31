@@ -1150,19 +1150,25 @@ pub async fn press(ctx: &Context, comp: &ComponentInteraction, guild_id: u64, as
     }
 }
 
-/// 뺀 뒤의 말. 이미 튼 곡은 그대로 둔다.
-fn undone_text(asked: usize, removed: &[String]) -> String {
-    if removed.is_empty() {
-        return "뺄 곡이 없어요. 담은 곡을 이미 틀었거나 누가 먼저 뺐어요. 지금 나오는 곡은 「넘겨줘」로 넘길 수 있어요.".into();
+/// 뺀 뒤의 말. 이미 다 튼 곡은 그대로 둔다. `stopped` 는 나오다 멈춘 곡.
+fn undone_text(asked: usize, removed: &[String], stopped: Option<&str>) -> String {
+    let left = asked.saturating_sub(removed.len() + usize::from(stopped.is_some()));
+    if let Some(title) = stopped {
+        let more = if removed.is_empty() { String::new() } else { format!(" 대기열에서도 {}곡을 뺐어요.", removed.len()) };
+        let rest = if left == 0 { String::new() } else { format!(" 나머지 {left}곡은 이미 틀었거나 대기열에 없어요.") };
+        let titles: String = removed.iter().map(|title| format!("- {title}\n")).collect();
+        return format!("↩ 나오던 「{title}」 곡을 껐어요.{more}{rest}\n{titles}");
     }
-    let left = asked.saturating_sub(removed.len());
+    if removed.is_empty() {
+        return "뺄 곡이 없어요. 담은 곡을 이미 다 틀었거나 누가 먼저 뺐어요.".into();
+    }
     let titles: String = removed.iter().map(|title| format!("- {title}\n")).collect();
     let rest = if left == 0 { String::new() } else { format!(" 나머지 {left}곡은 이미 틀었거나 대기열에 없어서 그대로 뒀어요.") };
     format!("↩ 방금 담은 곡 중 {}곡을 대기열에서 뺐어요.{rest}\n{titles}", removed.len())
 }
 
 impl Hub {
-    /// 「방금 담은 곡 빼기」 — 아직 틀지 않은 것만 뺀다.
+    /// 「방금 담은 곡 빼기」 — 기다리는 것은 빼고, 지금 나오는 곡이 그 부탁으로 담은 것이면 끄고 다음 곡으로 넘어간다.
     async fn press_undo(self: &Arc<Self>, ctx: &Context, comp: &ComponentInteraction, key: Key, token: &str) {
         let (guild_id, user_id) = key;
         let host = AppVoiceHost { state: self.state.clone(), mention: true };
@@ -1176,10 +1182,11 @@ impl Hub {
         };
         let _ = comp.create_response(&ctx.http, CreateInteractionResponse::Acknowledge).await;
         let app = &self.state.app;
-        let removed = app.player.remove_waiting(guild_id, &added.items).await;
+        let undo = app.player.undo_request(guild_id, &added.items, user_id);
+        let crate::player::manager::Undone { removed, stopped } = app.coordinator.swap(app, guild_id, undo).await;
         let titles: Vec<String> = removed.iter().map(|item| plain_title(&item.track)).collect();
         let name = host.display_name_of(guild_id, user_id);
-        for item in &removed {
+        for item in removed.iter().chain(&stopped) {
             crate::web::remote::audit_ok_as(
                 &self.state,
                 guild_id,
@@ -1190,12 +1197,18 @@ impl Hub {
                 Some(if added.mention { "mention" } else { "voice" }),
             );
         }
-        let at = Some((comp.channel_id.get(), comp.message.id.get()));
-        self.change(at, &undone_text(added.items.len(), &titles), Vec::new()).await;
-        if !removed.is_empty() {
-            crate::web::remote::broadcast_queue(&self.state, guild_id).await;
+        // 소리는 이미 끊겼다 — 글을 고치기 전에 다음 곡부터 맞춘다.
+        if stopped.is_some() {
+            crate::commands::handlers::settle_manual_skip(app, guild_id).await;
+        } else if !removed.is_empty() {
             app.coordinator.sync_guild(app, guild_id).await;
         }
+        if stopped.is_some() || !removed.is_empty() {
+            crate::web::remote::broadcast_queue(&self.state, guild_id).await;
+        }
+        let off = stopped.as_ref().map(|item| plain_title(&item.track));
+        let at = Some((comp.channel_id.get(), comp.message.id.get()));
+        self.change(at, &undone_text(added.items.len(), &titles, off.as_deref()), Vec::new()).await;
     }
 }
 

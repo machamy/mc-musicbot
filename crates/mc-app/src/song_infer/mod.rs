@@ -2248,7 +2248,8 @@ if some song happens to have that everyday phrase as its title. Answer \"song\" 
 real song, a singer plus a title, or a garbled or transliterated form of one (보쿠노코토 = 僕のこと). Answer \"recommend\" only when \
 the phrase is just a singer or group name, or describes songs by singer, mood, genre, language or period (\"미쿠 노래\", \
 \"신나는 노래\"); when it names a singer, put that singer in singer. When you hesitate between ordinary talk and a title, \
-answer \"none\". For \"none\" leave every other field empty and confidence low.";
+answer \"none\". For \"song\" always write the title and queries in the original script. For \"none\" leave every other field \
+empty and confidence low.";
 
 const TRANSCRIPT_CHARS: usize = 200;
 /// 후보 한 줄의 상한 — 제목(90자)·채널 뒤의 조회수와 표시가 잘리지 않게.

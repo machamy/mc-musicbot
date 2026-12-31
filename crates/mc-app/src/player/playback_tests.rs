@@ -658,3 +658,92 @@ async fn the_web_clock_does_not_end_the_bots_song() {
     assert_eq!(room.current().await.as_deref(), Some("둘"));
     assert_eq!(room.app.coordinator.virtual_sessions.lock().await[&GUILD].item_id, room.current_id().await.unwrap());
 }
+
+impl Room {
+    /// 「방금 담은 곡 빼기」 버튼과 같은 길. (대기열에서 뺀 수, 나오던 곡을 멈췄나)
+    async fn undo(&self, ids: &[String]) -> (usize, bool) {
+        let undo = self.app.player.undo_request(GUILD, ids, 1);
+        let undone = self.app.coordinator.swap(&self.app, GUILD, undo).await;
+        self.sync().await;
+        (undone.removed.len(), undone.stopped.is_some())
+    }
+
+    async fn queued(&self) -> Vec<String> {
+        self.app.player.get_state(GUILD).await.upcoming.iter().map(|item| item.track.display_title().to_string()).collect()
+    }
+}
+
+/// 비어 있던 대기열에 잘못 담아 바로 나오기 시작한 곡 — 소리가 멎고, 전체 반복이어도 돌아오지 않고, 다시 눌러도 다음 곡은 그대로다.
+#[tokio::test(flavor = "multi_thread")]
+async fn undo_stops_the_song_that_already_started() {
+    for repeat in [crate::models::RepeatMode::Off, crate::models::RepeatMode::Track, crate::models::RepeatMode::Queue] {
+        let room = Room::new(&["잘못"]).await;
+        room.app.player.set_repeat(GUILD, repeat).await;
+        room.sync().await;
+        let ids = vec![room.current_id().await.unwrap()];
+        assert_eq!(room.undo(&ids).await, (0, true), "{repeat:?}");
+        assert_eq!((room.current().await, room.queued().await.len()), (None, 0), "{repeat:?}");
+        assert!(room.songs.sounding().await.is_empty(), "{repeat:?}");
+
+        room.app.player.enqueue(GUILD, song("다음", 2), false).await;
+        room.sync().await;
+        assert_eq!(room.undo(&ids).await, (0, false), "두 번째 누름");
+        assert_eq!(room.current().await.as_deref(), Some("다음"));
+        assert_eq!(room.songs.sounding().await, ["다음"], "{repeat:?}");
+        assert_eq!(room.songs.titles(), ["잘못", "다음"]);
+    }
+}
+
+/// 곡이 끝나는 순간에 누름 — 끝 신호가 먼저든 나중이든 다음 곡은 처음부터 한 번만 나온다.
+#[tokio::test(flavor = "multi_thread")]
+async fn undo_at_the_very_end_leaves_the_next_song_alone() {
+    for end_first in [true, false] {
+        let room = Room::new(&["잘못", "다음", "셋"]).await;
+        room.sync().await;
+        let playing = room.playing().await;
+        let ids = vec![playing.0.clone()];
+        if end_first {
+            room.end(&playing).await;
+            room.sync().await;
+            assert_eq!(room.undo(&ids).await, (0, false));
+        } else {
+            assert_eq!(room.undo(&ids).await, (0, true));
+            room.end(&playing).await;
+            room.sync().await;
+        }
+        assert_eq!(room.current().await.as_deref(), Some("다음"), "끝이 먼저={end_first}");
+        assert_eq!(room.queued().await, ["셋"]);
+        assert_eq!(room.songs.titles(), ["잘못", "다음"]);
+        assert_eq!(room.songs.sounding().await, ["다음"]);
+    }
+    // 정말 겹쳐서.
+    for _ in 0..8 {
+        let room = Room::new(&["잘못", "다음", "셋"]).await;
+        room.sync().await;
+        let playing = room.playing().await;
+        let ids = vec![playing.0.clone()];
+        tokio::join!(room.end(&playing), room.undo(&ids), room.undo(&ids));
+        room.sync().await;
+        assert_eq!(room.current().await.as_deref(), Some("다음"));
+        assert_eq!(room.songs.sounding().await, ["다음"]);
+        assert_eq!(room.songs.titles(), ["잘못", "다음"]);
+    }
+}
+
+/// 받는 중(아직 소리가 안 남)에 누르면 받기가 끝나도 나오지 않는다. 여러 곡이면 나오던 것과 기다리던 것을 함께 거둔다.
+#[tokio::test(flavor = "multi_thread")]
+async fn undo_while_the_song_is_loading() {
+    let room = Room::new(&["잘못", "또잘못", "남의곡"]).await;
+    let gate = room.songs.hold("잘못");
+    let loading = room.sync_later();
+    assert!(wait(Duration::from_secs(3), || room.songs.prepared("잘못") == 1).await);
+    let state = room.app.player.get_state(GUILD).await;
+    let ids = vec![state.current_item.unwrap().id, state.upcoming[0].id.clone()];
+    assert_eq!(room.undo(&ids).await, (1, true));
+    gate.add_permits(5);
+    tokio::time::timeout(Duration::from_secs(5), loading).await.unwrap().unwrap();
+    room.sync().await;
+    assert_eq!(room.current().await.as_deref(), Some("남의곡"));
+    assert_eq!(room.songs.sounding().await, ["남의곡"]);
+    assert_eq!(room.songs.titles(), ["남의곡"]);
+}
