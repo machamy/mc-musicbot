@@ -599,7 +599,7 @@ pub fn decide(text: &str, words: &[String]) -> Decision {
             "헤이+'{word}' — 호출어와 조금 비슷, 곡 담기 꼴 '{}' → 판단 모델에 물음",
             q.chars().take(30).collect::<String>()
         );
-        let span = title_span(text, &q);
+        let span = title_span(text, pick.as_ref().and_then(|pick| pick.whole.as_deref()).unwrap_or(&q));
         return Decision {
             intent: None,
             note: Some(note),

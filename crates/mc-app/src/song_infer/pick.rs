@@ -165,14 +165,15 @@ fn spelled_decades(text: &str) -> String {
 fn named_period(text: &str, today: NaiveDate) -> Option<Period> {
     static DIGITS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\d+").expect("숫자 정규식"));
     static LAST: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?:최근|지난)\s*(?P<n>\d{1,2}|일|이|삼|사|오|십)\s*년(?:\s*(?:간|동안|사이|이내|안))?(?P<after>\s*전|대|생)?").expect("최근 몇 년 정규식")
+        Regex::new(r"(?:최근|지난)\s*(?P<n>\d{1,2}|일|이|삼|사|오|십)\s*년\s*(?P<span>간|동안|사이|이내|안)?(?P<after>\s*전|대|생)?").expect("최근 몇 년 정규식")
     });
     if let Some(found) = LAST.captures(text).filter(|found| found.name("after").is_none()) {
         let told = &found["n"];
         let count = told.parse().ok().or_else(|| {
             [("일", 1), ("이", 2), ("삼", 3), ("사", 4), ("오", 5), ("십", 10)].iter().find(|(word, _)| *word == told).map(|(_, n)| *n)
         })?;
-        if count > 0 {
+        // 「지난 98년」, 「지난 24년」은 해를 말한 것이다.
+        if (1..=if found.name("span").is_some() { 50 } else { 10 }).contains(&count) {
             let from = today.checked_sub_days(Days::new(365 * count))?;
             return Some(Period { from, to: today, label: format!("최근 {count}년") });
         }
@@ -1118,7 +1119,9 @@ async fn in_period(
                 .filter(|hit| {
                     hit.track.content_id != song.track.content_id
                         && holds_title(&hit.track, &song.title)
+                        // 한 글자 이름(「비」)은 누구 곡인지 가릴 수 없다 — 제목이 같으면 증거로 친다(빼는 쪽으로만 틀린다).
                         && (sound::credits(&hit.track, &song.by)
+                            || normalize(&song.by).chars().count() < 2
                             || (!curated.singer.trim().is_empty() && curated.sung_here(&hit.track)))
                 })
                 .collect::<Vec<_>>()

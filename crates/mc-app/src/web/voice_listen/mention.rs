@@ -159,6 +159,8 @@ impl Hub {
         let key = (guild_id, user_id);
         let picked_again = matches!(typed, Typed::Command(Intent::Pick(_)));
         let reply = picking::answer(&call.text)
+            // 「역시 @음악봇 좋아」는 봇 이야기다. 앞에서 부르지 않았으면 담으라는 말이나 번호가 있어야 대답이다.
+            .filter(|answer| call.first || picking::firm(&call.text, answer))
             .filter(|answer| self.desk.waiting(key) || (call.first && !picked_again && self.desk.too_late(key, answer)));
         if reply.is_none() && call.is_chatter() {
             return;
